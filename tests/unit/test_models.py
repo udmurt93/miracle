@@ -1,0 +1,79 @@
+from sqlalchemy import UniqueConstraint
+from sqlalchemy.orm import configure_mappers
+
+from backend.app.models import (
+    Attachment,
+    Base,
+    Completion,
+    Group,
+    HomeworkItem,
+    Subject,
+    User,
+)
+
+
+def test_metadata_has_all_tables() -> None:
+    assert set(Base.metadata.tables) == {
+        "groups",
+        "users",
+        "subjects",
+        "homework_items",
+        "attachments",
+        "completions",
+    }
+
+
+def _unique_column_sets(table_name: str) -> set[frozenset[str]]:
+    table = Base.metadata.tables[table_name]
+    return {
+        frozenset(column.name for column in constraint.columns)
+        for constraint in table.constraints
+        if isinstance(constraint, UniqueConstraint)
+    }
+
+
+def test_unique_constraints() -> None:
+    assert frozenset({"telegram_chat_id"}) in _unique_column_sets("groups")
+    assert frozenset({"telegram_user_id"}) in _unique_column_sets("users")
+    assert frozenset({"group_id", "name"}) in _unique_column_sets("subjects")
+    assert frozenset({"homework_item_id", "user_id"}) in _unique_column_sets(
+        "completions"
+    )
+
+
+def test_foreign_keys() -> None:
+    def fk_targets(table_name: str) -> dict[str, str]:
+        table = Base.metadata.tables[table_name]
+        return {fk.parent.name: fk.target_fullname for fk in table.foreign_keys}
+
+    assert fk_targets("users") == {"group_id": "groups.id"}
+    assert fk_targets("subjects") == {"group_id": "groups.id"}
+    assert fk_targets("homework_items") == {
+        "group_id": "groups.id",
+        "subject_id": "subjects.id",
+        "created_by": "users.id",
+    }
+    assert fk_targets("attachments") == {"homework_item_id": "homework_items.id"}
+    assert fk_targets("completions") == {
+        "homework_item_id": "homework_items.id",
+        "user_id": "users.id",
+    }
+
+
+def test_nullability_rules() -> None:
+    homework_items = Base.metadata.tables["homework_items"]
+    assert homework_items.c.raw_text.nullable is False
+    assert homework_items.c.subject_id.nullable is True
+    assert homework_items.c.deadline.nullable is True
+
+
+def test_relationships_are_configured() -> None:
+    configure_mappers()
+
+    assert Group.users.property.mapper.class_ is User
+    assert Group.subjects.property.mapper.class_ is Subject
+    assert Group.homework_items.property.mapper.class_ is HomeworkItem
+    assert HomeworkItem.attachments.property.mapper.class_ is Attachment
+    assert HomeworkItem.completions.property.mapper.class_ is Completion
+    assert User.group.property.mapper.class_ is Group
+    assert Completion.user.property.mapper.class_ is User

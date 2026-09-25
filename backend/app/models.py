@@ -1,0 +1,134 @@
+from __future__ import annotations
+
+from datetime import date, datetime
+
+from sqlalchemy import (
+    BigInteger,
+    Boolean,
+    Date,
+    DateTime,
+    ForeignKey,
+    String,
+    Text,
+    UniqueConstraint,
+    func,
+)
+from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
+
+
+class Base(DeclarativeBase):
+    pass
+
+
+class Group(Base):
+    __tablename__ = "groups"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    telegram_chat_id: Mapped[int] = mapped_column(BigInteger, unique=True, nullable=False)
+    name: Mapped[str | None] = mapped_column(String, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, server_default=func.now(), nullable=False
+    )
+
+    users: Mapped[list[User]] = relationship(back_populates="group")
+    subjects: Mapped[list[Subject]] = relationship(back_populates="group")
+    homework_items: Mapped[list[HomeworkItem]] = relationship(back_populates="group")
+
+
+class User(Base):
+    __tablename__ = "users"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    telegram_user_id: Mapped[int] = mapped_column(BigInteger, unique=True, nullable=False)
+    full_name: Mapped[str | None] = mapped_column(String, nullable=True)
+    group_id: Mapped[int] = mapped_column(ForeignKey("groups.id"), nullable=False)
+    is_starosta: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, server_default=func.now(), nullable=False
+    )
+
+    group: Mapped[Group] = relationship(back_populates="users")
+    created_homework_items: Mapped[list[HomeworkItem]] = relationship(
+        back_populates="created_by_user"
+    )
+    completions: Mapped[list[Completion]] = relationship(back_populates="user")
+
+
+class Subject(Base):
+    __tablename__ = "subjects"
+    __table_args__ = (
+        UniqueConstraint("group_id", "name", name="uq_subjects_group_id_name"),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    group_id: Mapped[int] = mapped_column(ForeignKey("groups.id"), nullable=False)
+    name: Mapped[str] = mapped_column(String, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, server_default=func.now(), nullable=False
+    )
+
+    group: Mapped[Group] = relationship(back_populates="subjects")
+    homework_items: Mapped[list[HomeworkItem]] = relationship(back_populates="subject")
+
+
+class HomeworkItem(Base):
+    __tablename__ = "homework_items"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    group_id: Mapped[int] = mapped_column(ForeignKey("groups.id"), nullable=False)
+    subject_id: Mapped[int | None] = mapped_column(
+        ForeignKey("subjects.id"), nullable=True
+    )
+    raw_text: Mapped[str] = mapped_column(Text, nullable=False)
+    description: Mapped[str | None] = mapped_column(Text, nullable=True)
+    deadline: Mapped[date | None] = mapped_column(Date, nullable=True)
+    created_by: Mapped[int] = mapped_column(ForeignKey("users.id"), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, server_default=func.now(), nullable=False
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, server_default=func.now(), onupdate=func.now(), nullable=False
+    )
+
+    group: Mapped[Group] = relationship(back_populates="homework_items")
+    subject: Mapped[Subject | None] = relationship(back_populates="homework_items")
+    created_by_user: Mapped[User] = relationship(back_populates="created_homework_items")
+    attachments: Mapped[list[Attachment]] = relationship(back_populates="homework_item")
+    completions: Mapped[list[Completion]] = relationship(back_populates="homework_item")
+
+
+class Attachment(Base):
+    __tablename__ = "attachments"
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    homework_item_id: Mapped[int] = mapped_column(
+        ForeignKey("homework_items.id"), nullable=False
+    )
+    telegram_file_id: Mapped[str] = mapped_column(String, nullable=False)
+    file_type: Mapped[str] = mapped_column(String, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, server_default=func.now(), nullable=False
+    )
+
+    homework_item: Mapped[HomeworkItem] = relationship(back_populates="attachments")
+
+
+class Completion(Base):
+    __tablename__ = "completions"
+    __table_args__ = (
+        UniqueConstraint(
+            "homework_item_id", "user_id", name="uq_completions_homework_item_id_user_id"
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    homework_item_id: Mapped[int] = mapped_column(
+        ForeignKey("homework_items.id"), nullable=False
+    )
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), nullable=False)
+    completed_at: Mapped[datetime] = mapped_column(
+        DateTime, server_default=func.now(), nullable=False
+    )
+
+    homework_item: Mapped[HomeworkItem] = relationship(back_populates="completions")
+    user: Mapped[User] = relationship(back_populates="completions")

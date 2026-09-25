@@ -1,0 +1,16 @@
+services:
+  postgres:
+    image: postgres:15
+    container_name: miracle-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
+      POSTGRES_DB: ${POSTGRES_DB:-miracle}
+    ports:
+      - "5432:5432"
+    volumes:
+      - miracle_pgdata:/var/lib/postgresql/data
+
+volumes:
+  miracle_pgdata:
