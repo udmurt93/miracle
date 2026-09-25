@@ -3,13 +3,72 @@ from __future__ import annotations
 from datetime import date
 
 from google import genai
+from google.genai import errors as genai_errors
 from google.genai import types
 from pydantic import ValidationError
+from tenacity import (
+    retry,
+    retry_if_exception,
+    stop_after_attempt,
+    wait_exponential,
+)
 
 from backend.app.llm.client import get_llm_client
 from backend.app.llm.schemas import ParsedHomework
 
 DEFAULT_MODEL = "gemini-3.1-flash-lite"
+
+# Временные ошибки Gemini, которые имеет смысл повторять:
+# 503 UNAVAILABLE и 429 RESOURCE_EXHAUSTED.
+# В google-genai 2.25 класс исключения выбирается по HTTP-статусу
+# (4xx -> ClientError, 5xx -> ServerError), поэтому 429 приходит как
+# ClientError, а не ServerError. Ориентируемся на код, а не только на тип.
+RETRYABLE_STATUS_CODES = (503, 429)
+
+MAX_TRANSIENT_ATTEMPTS = 3
+
+
+def _is_transient_gemini_error(exc: BaseException) -> bool:
+    """True только для временных ошибок Gemini (503/429).
+
+    400/401/403 — постоянные (плохой запрос, неверный ключ): их повторять
+    бессмысленно, поэтому они сюда не попадают.
+    """
+    return (
+        isinstance(exc, genai_errors.APIError)
+        and exc.code in RETRYABLE_STATUS_CODES
+    )
+
+
+_transient_retry = retry(
+    # reraise=True — после последней попытки поднимаем исходную ошибку,
+    # а не tenacity.RetryError, чтобы отличить её причину.
+    reraise=True,
+    stop=stop_after_attempt(MAX_TRANSIENT_ATTEMPTS),
+    # Экспоненциальная задержка: 1s, 2s (и 4s, если попыток станет больше).
+    wait=wait_exponential(multiplier=1, min=1, max=4),
+    retry=retry_if_exception(_is_transient_gemini_error),
+)
+
+DEFAULT_CLARIFICATION_QUESTION = (
+    "Не могу понять, к какому предмету относится это задание. "
+    "Уточните, пожалуйста, предмет."
+)
+
+
+def _enforce_clarification_contract(parsed: ParsedHomework) -> ParsedHomework:
+    """Гарантировать связку «нет предмета → нужно уточнение».
+
+    Промпт просит модель так делать, но модель не обязана это соблюдать.
+    Если subject=None, а needs_clarification=False — доисправляем ответ кодом.
+    """
+    if parsed.subject is not None or parsed.needs_clarification:
+        return parsed
+
+    question = parsed.clarification_question or DEFAULT_CLARIFICATION_QUESTION
+    return parsed.model_copy(
+        update={"needs_clarification": True, "clarification_question": question}
+    )
 
 
 class LLMParsingError(Exception):
@@ -19,6 +78,18 @@ class LLMParsingError(Exception):
         self.raw_response = raw_response
         self.reason = reason
         super().__init__(f"{reason}. Raw response: {raw_response!r}")
+
+
+class LLMUnavailableError(Exception):
+    """Raised when Gemini stays unavailable after all transient retries.
+
+    Отличается от LLMParsingError: здесь модель не смогла ответить из-за
+    временной недоступности (503/429), а не вернула мусор.
+    """
+
+    def __init__(self, reason: str) -> None:
+        self.reason = reason
+        super().__init__(reason)
 
 
 def _build_system_prompt(known_subjects: list[str], today: date) -> str:
@@ -38,6 +109,37 @@ def _build_system_prompt(known_subjects: list[str], today: date) -> str:
     )
 
 
+@_transient_retry
+def _generate_with_retry(
+    client: genai.Client,
+    raw_text: str,
+    known_subjects: list[str],
+    today: date,
+):
+    """Вызвать Gemini с повтором на временных ошибках (503/429).
+
+    Постоянные ошибки (400/401/403) оборачиваются в LLMUnavailableError сразу,
+    без повторов. После MAX_TRANSIENT_ATTEMPTS временные ошибки поднимаются
+    как исходный google.genai.errors.APIError (reraise=True).
+    """
+    try:
+        return client.models.generate_content(
+            model=DEFAULT_MODEL,
+            contents=raw_text,
+            config=types.GenerateContentConfig(
+                system_instruction=_build_system_prompt(known_subjects, today),
+                response_mime_type="application/json",
+                response_schema=ParsedHomework,
+            ),
+        )
+    except genai_errors.APIError as exc:
+        if _is_transient_gemini_error(exc):
+            raise
+        raise LLMUnavailableError(
+            f"Gemini API error {exc.code} {exc.status}: {exc.message}"
+        ) from exc
+
+
 def parse_homework_text(
     raw_text: str,
     known_subjects: list[str],
@@ -47,23 +149,24 @@ def parse_homework_text(
     if client is None:
         client = get_llm_client()
 
-    response = client.models.generate_content(
-        model=DEFAULT_MODEL,
-        contents=raw_text,
-        config=types.GenerateContentConfig(
-            system_instruction=_build_system_prompt(known_subjects, today),
-            response_mime_type="application/json",
-            response_schema=ParsedHomework,
-        ),
-    )
+    try:
+        response = _generate_with_retry(client, raw_text, known_subjects, today)
+    except genai_errors.APIError as exc:
+        # Здесь остаются только временные ошибки, исчерпавшие все попытки:
+        # постоянные уже превращены в LLMUnavailableError внутри.
+        raise LLMUnavailableError(
+            f"Gemini API error {exc.code} {exc.status}: {exc.message}"
+        ) from exc
 
     raw_response = response.text or ""
     if not raw_response:
         raise LLMParsingError(raw_response, "LLM returned an empty response")
 
     try:
-        return ParsedHomework.model_validate_json(raw_response)
+        parsed = ParsedHomework.model_validate_json(raw_response)
     except ValidationError as exc:
         raise LLMParsingError(
             raw_response, f"LLM response failed validation: {exc}"
         ) from exc
+
+    return _enforce_clarification_contract(parsed)

@@ -2,12 +2,51 @@ import json
 from datetime import date
 
 import pytest
+import tenacity
+from google.genai import errors as genai_errors
 
 from backend.app.llm import parser
-from backend.app.llm.parser import LLMParsingError, parse_homework_text
+from backend.app.llm.parser import (
+    DEFAULT_CLARIFICATION_QUESTION,
+    LLMParsingError,
+    LLMUnavailableError,
+    parse_homework_text,
+)
 from backend.app.llm.schemas import ParsedHomework
 
 TODAY = date(2026, 9, 25)
+
+
+@pytest.fixture(autouse=True)
+def _no_retry_wait(monkeypatch) -> None:
+    """Убрать реальные паузы tenacity в тестах (1s/2s), логику повторов не трогаем."""
+    monkeypatch.setattr(
+        parser._generate_with_retry.retry, "wait", tenacity.wait_none()
+    )
+
+
+def _server_error_503() -> genai_errors.ServerError:
+    """503 UNAVAILABLE — временная ошибка (google-genai отдаёт ServerError)."""
+    return genai_errors.ServerError(
+        503,
+        {"error": {"code": 503, "status": "UNAVAILABLE", "message": "overloaded"}},
+    )
+
+
+def _client_error_429() -> genai_errors.ClientError:
+    """429 RESOURCE_EXHAUSTED — временная ошибка (google-genai отдаёт ClientError)."""
+    return genai_errors.ClientError(
+        429,
+        {"error": {"code": 429, "status": "RESOURCE_EXHAUSTED", "message": "quota"}},
+    )
+
+
+def _client_error_400() -> genai_errors.ClientError:
+    """400 INVALID_ARGUMENT — постоянная ошибка, повторять нельзя."""
+    return genai_errors.ClientError(
+        400,
+        {"error": {"code": 400, "status": "INVALID_ARGUMENT", "message": "bad request"}},
+    )
 
 
 class _FakeResponse:
@@ -28,6 +67,26 @@ class _FakeModels:
 class _FakeClient:
     def __init__(self, text: str | None) -> None:
         self.models = _FakeModels(text)
+
+
+class _ScriptedModels:
+    """Модель с заранее заданным сценарием: исключение или текст на каждый вызов."""
+
+    def __init__(self, script: list) -> None:
+        self._script = script
+        self.calls: list[dict] = []
+
+    def generate_content(self, **kwargs) -> _FakeResponse:
+        self.calls.append(kwargs)
+        item = self._script[len(self.calls) - 1]
+        if isinstance(item, BaseException):
+            raise item
+        return _FakeResponse(item)
+
+
+class _ScriptedClient:
+    def __init__(self, script: list) -> None:
+        self.models = _ScriptedModels(script)
 
 
 def test_parses_valid_response() -> None:
@@ -170,3 +229,153 @@ def test_uses_get_llm_client_when_client_not_injected(monkeypatch) -> None:
 
     assert result.subject == "Информатика"
     assert fake.models.calls
+
+
+def test_forces_clarification_when_subject_missing_but_flag_false() -> None:
+    """Намеренно нарушенный контракт: subject=null, needs_clarification=false."""
+    payload = json.dumps(
+        {
+            "subject": None,
+            "description": "Решить номера 45-48",
+            "deadline": None,
+            "needs_clarification": False,
+            "clarification_question": None,
+        }
+    )
+
+    result = parse_homework_text(
+        "решить номера 45-48",
+        known_subjects=[],
+        today=TODAY,
+        client=_FakeClient(payload),
+    )
+
+    assert result.subject is None
+    assert result.needs_clarification is True
+    assert result.clarification_question == DEFAULT_CLARIFICATION_QUESTION
+
+
+def test_keeps_model_question_when_forcing_clarification() -> None:
+    payload = json.dumps(
+        {
+            "subject": None,
+            "description": "Решить номера 45-48",
+            "deadline": None,
+            "needs_clarification": False,
+            "clarification_question": "Это математика или физика?",
+        }
+    )
+
+    result = parse_homework_text(
+        "решить номера 45-48",
+        known_subjects=[],
+        today=TODAY,
+        client=_FakeClient(payload),
+    )
+
+    assert result.needs_clarification is True
+    assert result.clarification_question == "Это математика или физика?"
+
+
+def test_does_not_touch_valid_result_with_subject() -> None:
+    """Если предмет есть, а флаг false — ничего не меняем."""
+    payload = json.dumps(
+        {
+            "subject": "Математика",
+            "description": "№124–126",
+            "deadline": None,
+            "needs_clarification": False,
+            "clarification_question": None,
+        }
+    )
+
+    result = parse_homework_text(
+        "математика 124-126",
+        known_subjects=["Математика"],
+        today=TODAY,
+        client=_FakeClient(payload),
+    )
+
+    assert result.needs_clarification is False
+    assert result.clarification_question is None
+
+
+def test_retries_transient_503_then_succeeds() -> None:
+    """Первые 2 попытки — 503, третья успешная: результат, а не исключение."""
+    payload = json.dumps(
+        {
+            "subject": "Английский язык",
+            "description": "Стр. 5, №6",
+            "deadline": "2026-10-02",
+            "needs_clarification": False,
+            "clarification_question": None,
+        }
+    )
+    client = _ScriptedClient([_server_error_503(), _server_error_503(), payload])
+
+    result = parse_homework_text(
+        "англ стр 5 номер 6",
+        known_subjects=["Английский язык", "Математика"],
+        today=TODAY,
+        client=client,
+    )
+
+    assert isinstance(result, ParsedHomework)
+    assert result.subject == "Английский язык"
+    assert result.description == "Стр. 5, №6"
+    assert result.deadline == date(2026, 10, 2)
+    assert len(client.models.calls) == 3
+
+
+def test_retries_transient_429_then_succeeds() -> None:
+    """429 RESOURCE_EXHAUSTED тоже повторяется (в google-genai это ClientError)."""
+    payload = json.dumps(
+        {
+            "subject": "Математика",
+            "description": "№124–126",
+            "deadline": None,
+            "needs_clarification": False,
+            "clarification_question": None,
+        }
+    )
+    client = _ScriptedClient([_client_error_429(), payload])
+
+    result = parse_homework_text(
+        "математика 124-126",
+        known_subjects=["Математика"],
+        today=TODAY,
+        client=client,
+    )
+
+    assert result.subject == "Математика"
+    assert len(client.models.calls) == 2
+
+
+def test_all_attempts_503_raise_llm_unavailable_error() -> None:
+    """Если все попытки падают с 503 — поднимается LLMUnavailableError."""
+    client = _ScriptedClient([_server_error_503()] * 3)
+
+    with pytest.raises(LLMUnavailableError):
+        parse_homework_text(
+            "англ стр 5",
+            known_subjects=["Английский язык"],
+            today=TODAY,
+            client=client,
+        )
+
+    assert len(client.models.calls) == 3
+
+
+def test_persistent_400_is_not_retried_and_raises_unavailable() -> None:
+    """400 — постоянная ошибка: одна попытка, без повторов."""
+    client = _ScriptedClient([_client_error_400()])
+
+    with pytest.raises(LLMUnavailableError):
+        parse_homework_text(
+            "англ стр 5",
+            known_subjects=["Английский язык"],
+            today=TODAY,
+            client=client,
+        )
+
+    assert len(client.models.calls) == 1

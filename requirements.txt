@@ -6,5 +6,6 @@ psycopg[binary]
 pydantic-settings
 aiogram>=3.0
 google-genai
+tenacity>=8.2.3,<9.2.0
 python-dotenv
 pytest
