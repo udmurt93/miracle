@@ -9,3 +9,7 @@ class ParsedHomework(BaseModel):
     deadline: date | None
     needs_clarification: bool
     clarification_question: str | None
+
+
+class DuplicateCheckResult(BaseModel):
+    duplicate_of_id: int | None

@@ -24,6 +24,15 @@ def client(session_factory):
     app.dependency_overrides.clear()
 
 
+@pytest.fixture(autouse=True)
+def _no_real_llm(monkeypatch):
+    """По умолчанию замокать проверку дубликатов: без этого POST уходит в сеть.
+
+    Тесты, которым нужен конкретный результат, переопределяют мок сами.
+    """
+    monkeypatch.setattr(homework_router, "check_duplicate", lambda *args, **kwargs: None)
+
+
 def _fake_parse(parsed: ParsedHomework):
     calls: list[dict] = []
 
@@ -165,3 +174,54 @@ def test_get_unknown_chat_returns_empty_list(client) -> None:
     response = client.get("/homework", params={"telegram_chat_id": 123456})
     assert response.status_code == 200
     assert response.json() == []
+
+
+def test_second_identical_post_is_deduplicated(client, monkeypatch, session_factory) -> None:
+    """Второй POST с тем же заданием не создаёт запись, а возвращает первую."""
+    parsed = ParsedHomework(
+        subject="Математика",
+        description="Стр. 10, №5",
+        deadline=date(2026, 10, 1),
+        needs_clarification=False,
+        clarification_question=None,
+    )
+    fake, _ = _fake_parse(parsed)
+    monkeypatch.setattr(homework_router, "parse_homework_text", fake)
+
+    first = _create(client)
+    assert first["is_duplicate"] is False
+
+    def fake_check(raw_text, candidates, client=None):
+        return first["id"]
+
+    monkeypatch.setattr(homework_router, "check_duplicate", fake_check)
+
+    second = _create(client)
+
+    assert second["id"] == first["id"]
+    assert second["is_duplicate"] is True
+
+    with session_factory() as session:
+        from backend.app.models import HomeworkItem
+
+        count = session.query(HomeworkItem).count()
+        assert count == 1
+
+    listed = client.get("/homework", params={"telegram_chat_id": 555})
+    assert len(listed.json()) == 1
+
+
+def test_post_without_duplicate_has_flag_false(client, monkeypatch) -> None:
+    parsed = ParsedHomework(
+        subject="Математика",
+        description="№1",
+        deadline=None,
+        needs_clarification=False,
+        clarification_question=None,
+    )
+    fake, _ = _fake_parse(parsed)
+    monkeypatch.setattr(homework_router, "parse_homework_text", fake)
+
+    created = _create(client)
+
+    assert created["is_duplicate"] is False

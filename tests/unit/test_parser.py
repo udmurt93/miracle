@@ -10,9 +10,10 @@ from backend.app.llm.parser import (
     DEFAULT_CLARIFICATION_QUESTION,
     LLMParsingError,
     LLMUnavailableError,
+    check_duplicate,
     parse_homework_text,
 )
-from backend.app.llm.schemas import ParsedHomework
+from backend.app.llm.schemas import DuplicateCheckResult, ParsedHomework
 
 TODAY = date(2026, 9, 25)
 
@@ -379,3 +380,76 @@ def test_persistent_400_is_not_retried_and_raises_unavailable() -> None:
         )
 
     assert len(client.models.calls) == 1
+
+
+def test_check_duplicate_empty_candidates_returns_none_without_llm() -> None:
+    """Пустой список кандидатов — None, и LLM вообще не вызывается."""
+
+    class _ExplodingClient:
+        @property
+        def models(self):
+            raise AssertionError("LLM must not be called for empty candidates")
+
+    result = check_duplicate(
+        "математика 124-126",
+        candidates=[],
+        client=_ExplodingClient(),
+    )
+
+    assert result is None
+
+
+def test_check_duplicate_returns_valid_id_from_candidates() -> None:
+    payload = json.dumps({"duplicate_of_id": 2})
+    client = _FakeClient(payload)
+    candidates = [
+        {"id": 1, "raw_text": "математика стр 5", "description": "Стр. 5"},
+        {"id": 2, "raw_text": "математика 124-126", "description": "№124–126"},
+    ]
+
+    result = check_duplicate("математика 124 126", candidates, client=client)
+
+    assert result == 2
+    call = client.models.calls[0]
+    assert call["contents"] == "математика 124 126"
+    config = call["config"]
+    assert config.response_mime_type == "application/json"
+    assert config.response_schema is DuplicateCheckResult
+    assert "id=2" in config.system_instruction
+    assert "математика 124 126" in config.system_instruction
+
+
+def test_check_duplicate_returns_none_for_unknown_id() -> None:
+    """Модель вернула id, которого нет среди кандидатов — защита от галлюцинации."""
+    client = _FakeClient(json.dumps({"duplicate_of_id": 999}))
+    candidates = [
+        {"id": 1, "raw_text": "математика стр 5", "description": "Стр. 5"},
+    ]
+
+    result = check_duplicate("математика стр 5", candidates, client=client)
+
+    assert result is None
+
+
+def test_check_duplicate_returns_none_when_model_says_no_duplicate() -> None:
+    client = _FakeClient(json.dumps({"duplicate_of_id": None}))
+    candidates = [
+        {"id": 1, "raw_text": "математика стр 5", "description": "Стр. 5"},
+    ]
+
+    result = check_duplicate("физика стр 10", candidates, client=client)
+
+    assert result is None
+
+
+def test_check_duplicate_retries_transient_503() -> None:
+    payload = json.dumps({"duplicate_of_id": 1})
+    client = _ScriptedClient([_server_error_503(), payload])
+    candidates = [
+        {"id": 1, "raw_text": "математика стр 5", "description": "Стр. 5"},
+    ]
+
+    result = check_duplicate("математика стр 5", candidates, client=client)
+
+    assert result == 1
+    assert len(client.models.calls) == 2

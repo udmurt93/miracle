@@ -1,4 +1,4 @@
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
@@ -172,3 +172,58 @@ def test_toggle_completion_toggles_back_and_forth(session: Session) -> None:
 
     assert crud.toggle_completion(session, item.id, user.id) is True
     assert session.scalar(select(func.count()).select_from(Completion)) == 1
+
+
+def test_get_recent_homework_for_subject_returns_empty_for_none(session: Session) -> None:
+    group = crud.get_or_create_group(session, telegram_chat_id=100)
+    user = crud.get_or_create_user(session, group, 42, "Иван")
+    crud.create_homework(session, group, user, _parsed(subject=None), "без предмета")
+    session.flush()
+
+    assert crud.get_recent_homework_for_subject(session, group.id, None) == []
+
+
+def test_get_recent_homework_for_subject_filters_by_subject_and_group(
+    session: Session,
+) -> None:
+    group = crud.get_or_create_group(session, telegram_chat_id=100)
+    other_group = crud.get_or_create_group(session, telegram_chat_id=200)
+    user = crud.get_or_create_user(session, group, 42, "Иван")
+    other_user = crud.get_or_create_user(session, other_group, 43, "Пётр")
+
+    math = crud.get_or_create_subject(session, group, "Математика")
+    assert math is not None
+    crud.create_homework(session, group, user, _parsed(description="math"), "math")
+    crud.create_homework(
+        session, group, user, _parsed(subject="Физика", description="physics"), "physics"
+    )
+    crud.create_homework(
+        session, other_group, other_user, _parsed(description="other"), "other"
+    )
+    session.flush()
+
+    recent = crud.get_recent_homework_for_subject(session, group.id, math.id)
+
+    assert [item.description for item in recent] == ["math"]
+
+
+def test_get_recent_homework_for_subject_respects_limit_and_recency(
+    session: Session,
+) -> None:
+    group = crud.get_or_create_group(session, telegram_chat_id=100)
+    user = crud.get_or_create_user(session, group, 42, "Иван")
+    subject = crud.get_or_create_subject(session, group, "Математика")
+    assert subject is not None
+
+    for index in range(3):
+        item = crud.create_homework(
+            session, group, user, _parsed(description=f"n{index}"), f"n{index}"
+        )
+        item.created_at = datetime(2026, 1, 1, 10, 0) + timedelta(minutes=index)
+    session.flush()
+
+    recent = crud.get_recent_homework_for_subject(
+        session, group.id, subject.id, days=3650, limit=2
+    )
+
+    assert [item.description for item in recent] == ["n2", "n1"]

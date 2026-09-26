@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 
 from backend.app import crud
 from backend.app.db import get_db
-from backend.app.llm.parser import parse_homework_text
+from backend.app.llm.parser import check_duplicate, parse_homework_text
 from backend.app.llm.schemas import ParsedHomework
 from backend.app.models import Group, HomeworkItem, Subject, User
 from backend.app.schemas import HomeworkCreate, HomeworkOut
@@ -17,7 +17,9 @@ router = APIRouter(prefix="/homework", tags=["homework"])
 
 
 def _to_homework_out(
-    item: HomeworkItem, parsed: ParsedHomework | None = None
+    item: HomeworkItem,
+    parsed: ParsedHomework | None = None,
+    is_duplicate: bool = False,
 ) -> HomeworkOut:
     """Собрать ответ API из модели.
 
@@ -35,6 +37,7 @@ def _to_homework_out(
         ),
         created_at=item.created_at,
         completed_by=[c.user.telegram_user_id for c in item.completions],
+        is_duplicate=is_duplicate,
     )
 
 
@@ -55,6 +58,29 @@ def create_homework_endpoint(
         session.scalars(select(Subject.name).where(Subject.group_id == group.id))
     )
     parsed = parse_homework_text(payload.raw_text, known_subjects, date.today())
+
+    subject = crud.get_or_create_subject(session, group, parsed.subject)
+    candidates_items = crud.get_recent_homework_for_subject(
+        session,
+        group.id,
+        subject.id if subject is not None else None,
+    )
+    if candidates_items:
+        candidates = [
+            {
+                "id": candidate.id,
+                "raw_text": candidate.raw_text,
+                "description": candidate.description or "",
+            }
+            for candidate in candidates_items
+        ]
+        duplicate_of_id = check_duplicate(payload.raw_text, candidates)
+        if duplicate_of_id is not None:
+            existing = session.get(HomeworkItem, duplicate_of_id)
+            if existing is not None:
+                session.commit()
+                session.refresh(existing)
+                return _to_homework_out(existing, is_duplicate=True)
 
     item = crud.create_homework(session, group, user, parsed, payload.raw_text)
     session.commit()

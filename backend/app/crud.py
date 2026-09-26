@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
+
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -99,6 +101,35 @@ def list_homework(session: Session, group_id: int) -> list[HomeworkItem]:
             HomeworkItem.deadline.asc().nulls_last(),
             HomeworkItem.created_at.asc(),
         )
+    )
+    return list(session.scalars(stmt).all())
+
+
+def get_recent_homework_for_subject(
+    session: Session,
+    group_id: int,
+    subject_id: int | None,
+    days: int = 14,
+    limit: int = 10,
+) -> list[HomeworkItem]:
+    """Недавние задания по предмету для проверки дубликатов.
+
+    subject_id=None → пустой список: дедуп применяем только к заданиям
+    с определённым предметом.
+    """
+    if subject_id is None:
+        return []
+
+    since = datetime.now(timezone.utc) - timedelta(days=days)
+    stmt = (
+        select(HomeworkItem)
+        .where(
+            HomeworkItem.group_id == group_id,
+            HomeworkItem.subject_id == subject_id,
+            HomeworkItem.created_at >= since,
+        )
+        .order_by(HomeworkItem.created_at.desc())
+        .limit(limit)
     )
     return list(session.scalars(stmt).all())
 

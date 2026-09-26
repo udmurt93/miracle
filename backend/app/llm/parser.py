@@ -14,7 +14,7 @@ from tenacity import (
 )
 
 from backend.app.llm.client import get_llm_client
-from backend.app.llm.schemas import ParsedHomework
+from backend.app.llm.schemas import DuplicateCheckResult, ParsedHomework
 
 DEFAULT_MODEL = "gemini-3.1-flash-lite"
 
@@ -49,6 +49,15 @@ _transient_retry = retry(
     wait=wait_exponential(multiplier=1, min=1, max=4),
     retry=retry_if_exception(_is_transient_gemini_error),
 )
+
+
+def _retry_transient(func):
+    """Общий декоратор: повторять функцию на временных ошибках Gemini (503/429).
+
+    Используется и парсером ДЗ, и проверкой дубликатов, чтобы retry-политика
+    (3 попытки, экспоненциальная задержка, только 503/429) была ровно одна.
+    """
+    return _transient_retry(func)
 
 DEFAULT_CLARIFICATION_QUESTION = (
     "Не могу понять, к какому предмету относится это задание. "
@@ -109,7 +118,7 @@ def _build_system_prompt(known_subjects: list[str], today: date) -> str:
     )
 
 
-@_transient_retry
+@_retry_transient
 def _generate_with_retry(
     client: genai.Client,
     raw_text: str,
@@ -170,3 +179,93 @@ def parse_homework_text(
         ) from exc
 
     return _enforce_clarification_contract(parsed)
+
+
+def _build_duplicate_prompt(raw_text: str, candidates: list[dict]) -> str:
+    candidates_text = "; ".join(
+        f"id={candidate['id']}, текст={candidate['raw_text']!r}"
+        for candidate in candidates
+    )
+    return (
+        "Ты проверяешь, не является ли новое сообщение дубликатом уже "
+        "существующего домашнего задания по тому же предмету. "
+        f"Вот существующие задания (id и как они были сформулированы): "
+        f"{candidates_text}. Новое сообщение: '{raw_text}'. "
+        "Если оно описывает РОВНО ТО ЖЕ САМОЕ задание (возможно, другими "
+        "словами, от другого человека) — верни duplicate_of_id с id этого "
+        "задания. Если это новое или заметно другое задание по этому же "
+        "предмету — верни null. Будь консервативен: если не уверен — считай, "
+        "что это НЕ дубликат."
+    )
+
+
+@_retry_transient
+def _check_duplicate_with_retry(
+    client: genai.Client,
+    raw_text: str,
+    candidates: list[dict],
+):
+    """Вызвать Gemini для проверки дубликата с повтором на 503/429.
+
+    Retry-политика и обработка постоянных ошибок — те же, что у парсера ДЗ:
+    постоянные ошибки (400/401/403) сразу дают LLMUnavailableError, временные
+    повторяются до MAX_TRANSIENT_ATTEMPTS.
+    """
+    try:
+        return client.models.generate_content(
+            model=DEFAULT_MODEL,
+            contents=raw_text,
+            config=types.GenerateContentConfig(
+                system_instruction=_build_duplicate_prompt(raw_text, candidates),
+                response_mime_type="application/json",
+                response_schema=DuplicateCheckResult,
+            ),
+        )
+    except genai_errors.APIError as exc:
+        if _is_transient_gemini_error(exc):
+            raise
+        raise LLMUnavailableError(
+            f"Gemini API error {exc.code} {exc.status}: {exc.message}"
+        ) from exc
+
+
+def check_duplicate(
+    raw_text: str,
+    candidates: list[dict],
+    client: genai.Client | None = None,
+) -> int | None:
+    """Вернуть id существующего задания, если новое сообщение — его дубликат.
+
+    candidates — список {"id": int, "raw_text": str, "description": str}.
+    Пустой список кандидатов — сразу None, без вызова LLM.
+    """
+    if not candidates:
+        return None
+
+    if client is None:
+        client = get_llm_client()
+
+    try:
+        response = _check_duplicate_with_retry(client, raw_text, candidates)
+    except genai_errors.APIError as exc:
+        # Здесь остаются только временные ошибки, исчерпавшие все попытки.
+        raise LLMUnavailableError(
+            f"Gemini API error {exc.code} {exc.status}: {exc.message}"
+        ) from exc
+
+    raw_response = response.text or ""
+    if not raw_response:
+        raise LLMParsingError(raw_response, "LLM returned an empty response")
+
+    try:
+        result = DuplicateCheckResult.model_validate_json(raw_response)
+    except ValidationError as exc:
+        raise LLMParsingError(
+            raw_response, f"LLM response failed validation: {exc}"
+        ) from exc
+
+    # Защита от галлюцинации: id, которого нет среди кандидатов, не принимаем.
+    known_ids = {candidate["id"] for candidate in candidates}
+    if result.duplicate_of_id not in known_ids:
+        return None
+    return result.duplicate_of_id

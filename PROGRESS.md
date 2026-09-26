@@ -53,6 +53,19 @@
 | `tests/unit/test_parser.py` | (в рамках шага) + нарушенный контракт (subject=null, flag=false) форсит уточнение; вопрос модели сохраняется; валидный ответ не трогается; 2×503 → успех на 3-й попытке; 429 тоже ретраится; все 503 → `LLMUnavailableError`; 400 — один вызов без повторов |
 | `requirements.txt` | (в рамках шага) + `tenacity>=8.2.3,<9.2.0` — прямой импорт в parser.py (раньше была только транзитивной через google-genai) |
 
+### Шаг 5 — дедупликация домашних заданий ✅
+| Файл | Что делает |
+|---|---|
+| `backend/app/llm/schemas.py` | + `DuplicateCheckResult`: одно поле `duplicate_of_id: int | None` |
+| `backend/app/llm/parser.py` | + `check_duplicate(raw_text, candidates, client=None)`: пустые candidates → `None` без вызова LLM; `response_schema=DuplicateCheckResult`; retry вынесен в общий декоратор `_retry_transient` (используют и парсер, и дедуп — код не дублируется); защита от галлюцинации: id не из candidates → `None` |
+| `backend/app/crud.py` | + `get_recent_homework_for_subject(session, group_id, subject_id, days=14, limit=10)`: `subject_id=None` → пустой список (дедуп только для заданий с определённым предметом) |
+| `backend/app/schemas.py` | + `HomeworkOut.is_duplicate: bool = False` |
+| `backend/app/routers/homework.py` | В `POST /homework` после парсинга и до `create_homework`: получаем candidates, вызываем `check_duplicate`; при попадании возвращаем существующий item с `is_duplicate=True`, новую запись не создаём |
+| `tests/unit/test_parser.py` | + пустые candidates → `None` и LLM не вызван (клиент-«взрыватель»); корректный id; id вне списка → `None`; `duplicate_of_id=None`; ретрай 503 |
+| `tests/unit/test_crud.py` | + `get_recent_homework_for_subject`: `None` → `[]`; фильтр по subject и group; лимит и порядок по свежести |
+| `tests/integration/test_homework_api.py` | + autouse-фикстура `_no_real_llm` (по умолчанию мокает `check_duplicate`, чтобы POST не уходил в сеть); + тест дедупа (два POST → одна запись, второй ответ `is_duplicate=True` с id первой); + `is_duplicate=False` для обычного POST |
+
+
 ## Важные решения
 
 - **Sync SQLAlchemy** — по обоснованию из `AGENTS.md` (малая нагрузка, простота).
@@ -71,21 +84,27 @@
 - **CRUD без глобального состояния**: каждая функция принимает `Session` аргументом, коммит делает роутер — так проще тестировать на SQLite.
 - **Сортировка списка** — `subject.name NULLS LAST`, `deadline NULLS LAST`, затем `created_at`; задания без предмета уезжают в конец.
 - **`get_or_create_user` обновляет `full_name`/`group_id`** у существующего пользователя, если пришли новые данные.
+- **Retry вынесен в общий декоратор `_retry_transient`**: парсер ДЗ и проверка дубликатов используют одну retry-политику (3 попытки, экспоненциальная задержка, только 503/429), код не дублируется.
+- **Дедуп только для заданий с определённым предметом**: `get_recent_homework_for_subject` с `subject_id=None` сразу возвращает `[]`, чтобы не сравнивать задания без предмета.
+- **Пустые candidates → LLM не вызывается**: экономия токенов и латентности на первом задании по предмету.
+- **Защита от галлюцинации в `check_duplicate`**: `duplicate_of_id`, которого нет среди candidates, трактуется как `None`.
+- **`is_duplicate` — поле ответа, не БД**: флаг выставляется только в ответе POST при дедупе; `GET /homework` всегда отдаёт `false` (схема `HomeworkOut`).
+- **Интеграционные тесты изолируют LLM по умолчанию**: autouse-фикстура `_no_real_llm` мокает `check_duplicate`, чтобы POST не уходил в сеть.
 
 ## Текущий статус
 
 - Контейнер `miracle-postgres` (PostgreSQL 15.19) поднят, миграция применена, `alembic check` — без расхождений.
-- `pytest tests -q` → **35 passed** (тесты Шагов 2–4, включая фиксы парсера).
+- `pytest tests -q` → **45 passed** (тесты Шагов 2–5, включая фиксы парсера и дедупликацию).
 - Версии: SQLAlchemy 2.1.0, Alembic 1.20.0, google-genai 2.25.0, tenacity 9.1.4.
 
 ## Что дальше (предложение)
 
 1. **Персистенция `needs_clarification`/`clarification_question`** — новая Alembic-миграция, чтобы `GET /homework` отдавал реальные значения.
-2. **Сопоставление предметов** с существующими в группе (нормализация, не плодить дубли) + дедупликация заданий.
+2. **Сопоставление предметов** с существующими в группе (нормализация, не плодить дубли).
 3. **Проверка ролей** (starosta/admin) на уровне сервиса, `STAROSTA_SECRET_CODE`.
 4. **Хендлеры бота**: староста присылает ДЗ → парсинг → подтверждение; студенты получают список по предметам.
 5. **Уточняющий диалог** при `needs_clarification=True`.
 6. **Вложения** (фото/документы) — сохранение Telegram file_id.
 7. **Интеграционные тесты** полного pipeline создания ДЗ (сейчас LLM замокан).
 
-> Пункты 1–8 — предложение по декомпозиции; порядок и состав уточняются перед реализацией (правило «один шаг за раз»).
+> Пункты 1–7 — предложение по декомпозиции; порядок и состав уточняются перед реализацией (правило «один шаг за раз»).

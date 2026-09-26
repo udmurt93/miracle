@@ -50,3 +50,4 @@ class HomeworkOut(BaseModel):
     clarification_question: str | None
     created_at: datetime
     completed_by: list[int]
+    is_duplicate: bool = False
