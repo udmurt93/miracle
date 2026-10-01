@@ -1,11 +1,12 @@
 from datetime import date, datetime, timedelta
 
+import pytest
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from backend.app import crud
 from backend.app.llm.schemas import ParsedHomework
-from backend.app.models import Completion, Group, Subject, User
+from backend.app.models import Completion, Group, ScheduleEntry, Subject, User
 
 
 def _parsed(
@@ -22,19 +23,193 @@ def _parsed(
     )
 
 
-def test_get_or_create_group_is_idempotent(session: Session) -> None:
-    first = crud.get_or_create_group(session, telegram_chat_id=100)
-    second = crud.get_or_create_group(session, telegram_chat_id=100)
+# --- группы, инвайт-коды, права ---
+
+
+def test_create_group_makes_owner_can_post_and_unique_code(session: Session) -> None:
+    group, owner = crud.create_group(session, owner_telegram_user_id=42, owner_full_name="Иван")
+
+    assert group.id is not None
+    assert group.owner_user_id == owner.id
+    assert group.invite_code
+    assert len(group.invite_code) == crud.INVITE_CODE_LENGTH
+    assert group.posting_policy == crud.POSTING_POLICY_OWNER_ONLY
+    assert owner.group_id == group.id
+    assert owner.can_post is True
+
+    second_group, _ = crud.create_group(session, owner_telegram_user_id=43)
+    assert second_group.invite_code != group.invite_code
+
+
+def test_join_group_by_code_success_sets_membership(session: Session) -> None:
+    group, owner = crud.create_group(session, owner_telegram_user_id=42)
+
+    joined = crud.join_group_by_code(session, group.invite_code, 99, "Пётр")
+
+    assert joined is not None and joined.id == group.id
+    member = session.scalar(select(User).where(User.telegram_user_id == 99))
+    assert member is not None
+    assert member.group_id == group.id
+    # Политика по умолчанию owner_only: новый участник публиковать не может.
+    assert member.can_post is False
+    assert owner.can_post is True
+
+
+def test_join_group_by_code_unknown_returns_none(session: Session) -> None:
+    assert crud.join_group_by_code(session, "NOPE123", 99) is None
+    assert session.scalar(select(func.count()).select_from(User)) == 0
+
+
+def test_join_group_replaces_previous_membership(session: Session) -> None:
+    group_a, _ = crud.create_group(session, owner_telegram_user_id=1)
+    group_b, _ = crud.create_group(session, owner_telegram_user_id=2)
+
+    crud.join_group_by_code(session, group_a.invite_code, 99, "Пётр")
+    crud.join_group_by_code(session, group_b.invite_code, 99, "Пётр")
+
+    member = session.scalar(select(User).where(User.telegram_user_id == 99))
+    assert member is not None
+    assert member.group_id == group_b.id
+
+
+def test_user_can_post_owner_true_regardless_of_flag(session: Session) -> None:
+    _group, owner = crud.create_group(session, owner_telegram_user_id=42)
+
+    owner.can_post = False
+    session.flush()
+
+    assert crud.user_can_post(session, owner) is True
+
+
+def test_user_can_post_uses_flag_for_non_owner(session: Session) -> None:
+    group, _owner = crud.create_group(session, owner_telegram_user_id=42)
+    crud.join_group_by_code(session, group.invite_code, 99, "Пётр")
+    member = session.scalar(select(User).where(User.telegram_user_id == 99))
+    assert member is not None
+
+    assert crud.user_can_post(session, member) is False
+
+    member.can_post = True
+    session.flush()
+    assert crud.user_can_post(session, member) is True
+
+
+def test_user_can_post_false_without_group(session: Session) -> None:
+    user = crud.get_or_create_bare_user(session, 42, "Иван")
+    assert crud.user_can_post(session, user) is False
+
+
+def test_set_member_can_post_updates_member(session: Session) -> None:
+    group, _owner = crud.create_group(session, owner_telegram_user_id=42)
+    crud.join_group_by_code(session, group.invite_code, 99, "Пётр")
+
+    assert crud.set_member_can_post(session, group.id, 99, True) is True
+    member = session.scalar(select(User).where(User.telegram_user_id == 99))
+    assert member is not None and member.can_post is True
+
+    # Участника нет в группе / нет вовсе → False.
+    assert crud.set_member_can_post(session, group.id, 100500, True) is False
+
+
+def test_leave_group_clears_membership_and_permission(session: Session) -> None:
+    group, _owner = crud.create_group(session, owner_telegram_user_id=42)
+    crud.join_group_by_code(session, group.invite_code, 99, "Пётр")
+    crud.set_member_can_post(session, group.id, 99, True)
+    member = session.scalar(select(User).where(User.telegram_user_id == 99))
+    assert member is not None and member.can_post is True
+
+    assert crud.leave_group(session, 99) is True
+
+    assert member.group_id is None
+    assert member.can_post is False
+
+
+def test_leave_group_owner_keeps_group_intact(session: Session) -> None:
+    """Выход владельца не удаляет группу и не сбрасывает owner_user_id."""
+    group, owner = crud.create_group(session, owner_telegram_user_id=42)
+    group_id, owner_user_id = group.id, group.owner_user_id
+
+    assert crud.leave_group(session, 42) is True
+
+    assert owner.group_id is None
+    assert owner.can_post is False
+
+    surviving = session.get(Group, group_id)
+    assert surviving is not None
+    assert surviving.owner_user_id == owner_user_id
+    assert surviving.invite_code == group.invite_code
+
+
+def test_leave_group_returns_false_when_not_in_group(session: Session) -> None:
+    crud.get_or_create_bare_user(session, 42, "Иван")
+
+    # Юзер без группы.
+    assert crud.leave_group(session, 42) is False
+    # Юзера вовсе нет.
+    assert crud.leave_group(session, 100500) is False
+
+
+def test_set_posting_policy_validation(session: Session) -> None:
+    group, _owner = crud.create_group(session, owner_telegram_user_id=42)
+
+    crud.set_posting_policy(session, group.id, crud.POSTING_POLICY_EVERYONE)
+    assert group.posting_policy == crud.POSTING_POLICY_EVERYONE
+
+    with pytest.raises(ValueError):
+        crud.set_posting_policy(session, group.id, "nonsense")
+
+    with pytest.raises(ValueError):
+        crud.set_posting_policy(session, 999999, crud.POSTING_POLICY_OWNER_ONLY)
+
+
+def test_grant_can_post_to_all_members(session: Session) -> None:
+    group, _owner = crud.create_group(session, owner_telegram_user_id=42)
+    crud.join_group_by_code(session, group.invite_code, 99, "Пётр")
+    crud.join_group_by_code(session, group.invite_code, 100, "Аня")
+
+    crud.grant_can_post_to_all_members(session, group.id)
+
+    members = session.scalars(
+        select(User).where(User.group_id == group.id)
+    ).all()
+    assert {member.telegram_user_id for member in members} == {42, 99, 100}
+    assert all(member.can_post for member in members)
+
+
+def test_upsert_schedule_entry_is_idempotent(session: Session) -> None:
+    group, _owner = crud.create_group(session, owner_telegram_user_id=42)
+    subject = crud.get_or_create_subject(session, group, "Математика")
+    assert subject is not None
+
+    first = crud.upsert_schedule_entry(session, group.id, weekday=0, subject_id=subject.id)
+    second = crud.upsert_schedule_entry(session, group.id, weekday=0, subject_id=subject.id)
 
     assert first.id == second.id
-    assert session.scalar(select(func.count()).select_from(Group)) == 1
+    assert session.scalar(select(func.count()).select_from(ScheduleEntry)) == 1
 
 
-def test_get_or_create_user_is_idempotent_and_updates_name(session: Session) -> None:
-    group = crud.get_or_create_group(session, telegram_chat_id=100)
+def test_list_schedule_orders_by_weekday_then_subject(session: Session) -> None:
+    group, _owner = crud.create_group(session, owner_telegram_user_id=42)
+    math = crud.get_or_create_subject(session, group, "Математика")
+    physics = crud.get_or_create_subject(session, group, "Физика")
+    assert math is not None and physics is not None
 
-    first = crud.get_or_create_user(session, group, 42, "Иван")
-    second = crud.get_or_create_user(session, group, 42, "Иван Петров")
+    crud.upsert_schedule_entry(session, group.id, weekday=2, subject_id=math.id)
+    crud.upsert_schedule_entry(session, group.id, weekday=0, subject_id=physics.id)
+
+    entries = crud.list_schedule(session, group.id)
+    assert [(entry.weekday, entry.subject_id) for entry in entries] == [
+        (0, physics.id),
+        (2, math.id),
+    ]
+
+
+# --- предметы и задания ---
+
+
+def test_get_or_create_bare_user_is_idempotent_and_updates_name(session: Session) -> None:
+    first = crud.get_or_create_bare_user(session, 42, "Иван")
+    second = crud.get_or_create_bare_user(session, 42, "Иван Петров")
 
     assert first.id == second.id
     assert second.full_name == "Иван Петров"
@@ -42,7 +217,7 @@ def test_get_or_create_user_is_idempotent_and_updates_name(session: Session) -> 
 
 
 def test_get_or_create_subject_handles_none_and_is_idempotent(session: Session) -> None:
-    group = crud.get_or_create_group(session, telegram_chat_id=100)
+    group, _owner = crud.create_group(session, owner_telegram_user_id=42)
 
     assert crud.get_or_create_subject(session, group, None) is None
 
@@ -55,8 +230,8 @@ def test_get_or_create_subject_handles_none_and_is_idempotent(session: Session) 
 
 
 def test_same_subject_name_allowed_in_different_groups(session: Session) -> None:
-    group_a = crud.get_or_create_group(session, telegram_chat_id=1)
-    group_b = crud.get_or_create_group(session, telegram_chat_id=2)
+    group_a, _owner_a = crud.create_group(session, owner_telegram_user_id=1)
+    group_b, _owner_b = crud.create_group(session, owner_telegram_user_id=2)
 
     subject_a = crud.get_or_create_subject(session, group_a, "Математика")
     subject_b = crud.get_or_create_subject(session, group_b, "Математика")
@@ -66,8 +241,7 @@ def test_same_subject_name_allowed_in_different_groups(session: Session) -> None
 
 
 def test_create_homework_links_subject_and_author(session: Session) -> None:
-    group = crud.get_or_create_group(session, telegram_chat_id=100)
-    user = crud.get_or_create_user(session, group, 42, "Иван")
+    group, user = crud.create_group(session, owner_telegram_user_id=42, owner_full_name="Иван")
 
     item = crud.create_homework(
         session,
@@ -88,8 +262,7 @@ def test_create_homework_links_subject_and_author(session: Session) -> None:
 
 
 def test_create_homework_without_subject(session: Session) -> None:
-    group = crud.get_or_create_group(session, telegram_chat_id=100)
-    user = crud.get_or_create_user(session, group, 42, "Иван")
+    group, user = crud.create_group(session, owner_telegram_user_id=42)
 
     item = crud.create_homework(session, group, user, _parsed(subject=None), "текст")
 
@@ -100,8 +273,7 @@ def test_create_homework_without_subject(session: Session) -> None:
 def test_list_homework_orders_by_subject_deadline_and_created_at(
     session: Session,
 ) -> None:
-    group = crud.get_or_create_group(session, telegram_chat_id=100)
-    user = crud.get_or_create_user(session, group, 42, "Иван")
+    group, user = crud.create_group(session, owner_telegram_user_id=42)
 
     def add(description: str, subject: str | None, deadline: date | None, created: datetime):
         item = crud.create_homework(
@@ -130,8 +302,7 @@ def test_list_homework_orders_by_subject_deadline_and_created_at(
 
 
 def test_list_homework_uses_created_at_as_tiebreaker(session: Session) -> None:
-    group = crud.get_or_create_group(session, telegram_chat_id=100)
-    user = crud.get_or_create_user(session, group, 42, "Иван")
+    group, user = crud.create_group(session, owner_telegram_user_id=42)
 
     second = crud.create_homework(session, group, user, _parsed(description="b"), "b")
     second.created_at = datetime(2026, 1, 2, 10, 0)
@@ -145,10 +316,8 @@ def test_list_homework_uses_created_at_as_tiebreaker(session: Session) -> None:
 
 
 def test_list_homework_is_scoped_to_group(session: Session) -> None:
-    group_a = crud.get_or_create_group(session, telegram_chat_id=1)
-    group_b = crud.get_or_create_group(session, telegram_chat_id=2)
-    user_a = crud.get_or_create_user(session, group_a, 42, "Иван")
-    user_b = crud.get_or_create_user(session, group_b, 43, "Пётр")
+    group_a, user_a = crud.create_group(session, owner_telegram_user_id=42)
+    group_b, user_b = crud.create_group(session, owner_telegram_user_id=43)
 
     crud.create_homework(session, group_a, user_a, _parsed(description="a"), "a")
     crud.create_homework(session, group_b, user_b, _parsed(description="b"), "b")
@@ -160,8 +329,7 @@ def test_list_homework_is_scoped_to_group(session: Session) -> None:
 
 
 def test_toggle_completion_toggles_back_and_forth(session: Session) -> None:
-    group = crud.get_or_create_group(session, telegram_chat_id=100)
-    user = crud.get_or_create_user(session, group, 42, "Иван")
+    group, user = crud.create_group(session, owner_telegram_user_id=42)
     item = crud.create_homework(session, group, user, _parsed(), "текст")
 
     assert crud.toggle_completion(session, item.id, user.id) is True
@@ -175,8 +343,7 @@ def test_toggle_completion_toggles_back_and_forth(session: Session) -> None:
 
 
 def test_get_recent_homework_for_subject_returns_empty_for_none(session: Session) -> None:
-    group = crud.get_or_create_group(session, telegram_chat_id=100)
-    user = crud.get_or_create_user(session, group, 42, "Иван")
+    group, user = crud.create_group(session, owner_telegram_user_id=42)
     crud.create_homework(session, group, user, _parsed(subject=None), "без предмета")
     session.flush()
 
@@ -186,10 +353,8 @@ def test_get_recent_homework_for_subject_returns_empty_for_none(session: Session
 def test_get_recent_homework_for_subject_filters_by_subject_and_group(
     session: Session,
 ) -> None:
-    group = crud.get_or_create_group(session, telegram_chat_id=100)
-    other_group = crud.get_or_create_group(session, telegram_chat_id=200)
-    user = crud.get_or_create_user(session, group, 42, "Иван")
-    other_user = crud.get_or_create_user(session, other_group, 43, "Пётр")
+    group, user = crud.create_group(session, owner_telegram_user_id=42)
+    other_group, other_user = crud.create_group(session, owner_telegram_user_id=43)
 
     math = crud.get_or_create_subject(session, group, "Математика")
     assert math is not None
@@ -210,8 +375,7 @@ def test_get_recent_homework_for_subject_filters_by_subject_and_group(
 def test_get_recent_homework_for_subject_respects_limit_and_recency(
     session: Session,
 ) -> None:
-    group = crud.get_or_create_group(session, telegram_chat_id=100)
-    user = crud.get_or_create_user(session, group, 42, "Иван")
+    group, user = crud.create_group(session, owner_telegram_user_id=42)
     subject = crud.get_or_create_subject(session, group, "Математика")
     assert subject is not None
 

@@ -5,13 +5,32 @@ from datetime import date, datetime
 from pydantic import BaseModel, ConfigDict
 
 
+class CreateGroupRequest(BaseModel):
+    telegram_user_id: int
+    full_name: str | None = None
+
+
 class GroupOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: int
-    telegram_chat_id: int
-    name: str | None
-    created_at: datetime
+    invite_code: str
+    posting_policy: str
+
+
+class JoinGroupRequest(BaseModel):
+    telegram_user_id: int
+    full_name: str | None = None
+    invite_code: str
+
+
+class LeaveGroupRequest(BaseModel):
+    telegram_user_id: int
+
+
+class RegisterUserRequest(BaseModel):
+    telegram_user_id: int
+    full_name: str | None = None
 
 
 class UserOut(BaseModel):
@@ -20,9 +39,21 @@ class UserOut(BaseModel):
     id: int
     telegram_user_id: int
     full_name: str | None
-    group_id: int
-    is_starosta: bool
+    # Пользователь может существовать вне группы: group_id бывает None.
+    group_id: int | None
+    can_post: bool
     created_at: datetime
+
+
+class SetMemberPermissionRequest(BaseModel):
+    requester_telegram_user_id: int
+    target_telegram_user_id: int
+    can_post: bool
+
+
+class SetPolicyRequest(BaseModel):
+    requester_telegram_user_id: int
+    policy: str
 
 
 class SubjectOut(BaseModel):
@@ -35,9 +66,7 @@ class SubjectOut(BaseModel):
 
 
 class HomeworkCreate(BaseModel):
-    telegram_chat_id: int
     telegram_user_id: int
-    user_full_name: str | None = None
     raw_text: str
 
 

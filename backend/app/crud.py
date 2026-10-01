@@ -139,6 +139,25 @@ def user_can_post(session: Session, user: User) -> bool:
     return group is not None and group.owner_user_id == user.id
 
 
+def leave_group(session: Session, telegram_user_id: int) -> bool:
+    """Выйти из текущей группы.
+
+    False, если пользователя нет или он и так не в группе.
+    Выход владельца разрешён: группа не удаляется и не теряет owner_user_id,
+    она может остаться «осиротевшей» — для MVP это ожидаемо, не усложняем.
+    """
+    user = session.scalar(
+        select(User).where(User.telegram_user_id == telegram_user_id)
+    )
+    if user is None or user.group_id is None:
+        return False
+
+    user.group_id = None
+    user.can_post = False
+    session.flush()
+    return True
+
+
 def set_member_can_post(
     session: Session,
     group_id: int,

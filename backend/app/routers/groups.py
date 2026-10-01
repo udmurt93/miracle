@@ -1,0 +1,175 @@
+from __future__ import annotations
+
+from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from backend.app import crud
+from backend.app.db import get_db
+from backend.app.models import Group, User
+from backend.app.schemas import (
+    CreateGroupRequest,
+    GroupOut,
+    JoinGroupRequest,
+    LeaveGroupRequest,
+    RegisterUserRequest,
+    SetMemberPermissionRequest,
+    SetPolicyRequest,
+    UserOut,
+)
+
+router = APIRouter(tags=["groups"])
+
+
+def _get_user_or_404(session: Session, telegram_user_id: int) -> User:
+    user = session.scalar(
+        select(User).where(User.telegram_user_id == telegram_user_id)
+    )
+    if user is None:
+        raise HTTPException(status_code=404, detail="User not found")
+    return user
+
+
+def _require_owner(session: Session, requester: User) -> Group:
+    """Вернуть группу, владельцем которой является requester, иначе 403."""
+    if requester.group_id is None:
+        raise HTTPException(status_code=403, detail="Requester is not in a group")
+
+    group = session.get(Group, requester.group_id)
+    if group is None:
+        raise HTTPException(status_code=403, detail="Requester is not in a group")
+    if group.owner_user_id != requester.id:
+        raise HTTPException(
+            status_code=403, detail="Only the group owner can do this"
+        )
+    return group
+
+
+@router.post("/groups", response_model=GroupOut)
+def create_group_endpoint(
+    payload: CreateGroupRequest,
+    session: Session = Depends(get_db),
+) -> Group:
+    existing = session.scalar(
+        select(User).where(User.telegram_user_id == payload.telegram_user_id)
+    )
+    if existing is not None and existing.group_id is not None:
+        current_group = session.get(Group, existing.group_id)
+        code = current_group.invite_code if current_group is not None else "?"
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"Вы уже состоите в группе {code}, сначала покиньте её"
+            ),
+        )
+
+    group, _owner = crud.create_group(
+        session, payload.telegram_user_id, payload.full_name
+    )
+    session.commit()
+    session.refresh(group)
+    return group
+
+
+@router.post("/groups/join", response_model=GroupOut)
+def join_group_endpoint(
+    payload: JoinGroupRequest,
+    session: Session = Depends(get_db),
+) -> Group:
+    group = crud.join_group_by_code(
+        session,
+        payload.invite_code,
+        payload.telegram_user_id,
+        payload.full_name,
+    )
+    if group is None:
+        raise HTTPException(
+            status_code=404, detail=f"Invite code {payload.invite_code!r} not found"
+        )
+    session.commit()
+    session.refresh(group)
+    return group
+
+
+@router.get("/groups/me", response_model=GroupOut)
+def get_my_group_endpoint(
+    telegram_user_id: int,
+    session: Session = Depends(get_db),
+) -> Group:
+    user = _get_user_or_404(session, telegram_user_id)
+    if user.group_id is None:
+        raise HTTPException(status_code=404, detail="User is not in a group")
+
+    group = session.get(Group, user.group_id)
+    if group is None:
+        raise HTTPException(status_code=404, detail="User is not in a group")
+    return group
+
+
+@router.post("/groups/leave")
+def leave_group_endpoint(
+    payload: LeaveGroupRequest,
+    session: Session = Depends(get_db),
+) -> dict[str, bool]:
+    left = crud.leave_group(session, payload.telegram_user_id)
+    if not left:
+        raise HTTPException(
+            status_code=404, detail="User not found or not in a group"
+        )
+    session.commit()
+    return {"left": True}
+
+
+@router.post("/groups/members/permission")
+def set_member_permission_endpoint(
+    payload: SetMemberPermissionRequest,
+    session: Session = Depends(get_db),
+) -> dict[str, bool]:
+    requester = _get_user_or_404(session, payload.requester_telegram_user_id)
+    group = _require_owner(session, requester)
+
+    updated = crud.set_member_can_post(
+        session,
+        group.id,
+        payload.target_telegram_user_id,
+        payload.can_post,
+    )
+    if not updated:
+        raise HTTPException(
+            status_code=404, detail="Target user is not a member of this group"
+        )
+    session.commit()
+    return {"can_post": payload.can_post}
+
+
+@router.post("/groups/policy")
+def set_policy_endpoint(
+    payload: SetPolicyRequest,
+    session: Session = Depends(get_db),
+) -> dict[str, str]:
+    requester = _get_user_or_404(session, payload.requester_telegram_user_id)
+    group = _require_owner(session, requester)
+
+    try:
+        crud.set_posting_policy(session, group.id, payload.policy)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    if payload.policy == crud.POSTING_POLICY_EVERYONE:
+        crud.grant_can_post_to_all_members(session, group.id)
+
+    session.commit()
+    return {"posting_policy": payload.policy}
+
+
+@router.post("/users/register", response_model=UserOut)
+def register_user_endpoint(
+    payload: RegisterUserRequest,
+    session: Session = Depends(get_db),
+) -> User:
+    user = crud.get_or_create_bare_user(
+        session, payload.telegram_user_id, payload.full_name
+    )
+    session.commit()
+    session.refresh(user)
+    return user

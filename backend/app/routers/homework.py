@@ -41,18 +41,47 @@ def _to_homework_out(
     )
 
 
+def _resolve_group_for_user(session: Session, telegram_user_id: int) -> tuple[User, Group]:
+    """Найти пользователя и его группу.
+
+    404, если пользователя нет; 404, если он ещё не вступил ни в одну группу.
+    """
+    user = session.scalar(
+        select(User).where(User.telegram_user_id == telegram_user_id)
+    )
+    if user is None:
+        raise HTTPException(status_code=404, detail="User not found")
+    if user.group_id is None:
+        raise HTTPException(status_code=404, detail="User is not in a group")
+
+    group = session.get(Group, user.group_id)
+    if group is None:
+        raise HTTPException(status_code=404, detail="User is not in a group")
+    return user, group
+
+
 @router.post("", response_model=HomeworkOut)
 def create_homework_endpoint(
     payload: HomeworkCreate,
     session: Session = Depends(get_db),
 ) -> HomeworkOut:
-    group = crud.get_or_create_group(session, payload.telegram_chat_id)
-    user = crud.get_or_create_user(
-        session,
-        group,
-        payload.telegram_user_id,
-        payload.user_full_name,
+    user = session.scalar(
+        select(User).where(User.telegram_user_id == payload.telegram_user_id)
     )
+    if user is None:
+        raise HTTPException(status_code=404, detail="User not found")
+    if user.group_id is None:
+        raise HTTPException(status_code=400, detail="User is not in a group")
+
+    group = session.get(Group, user.group_id)
+    if group is None:
+        raise HTTPException(status_code=400, detail="User is not in a group")
+
+    if not crud.user_can_post(session, user):
+        raise HTTPException(
+            status_code=403,
+            detail="Only members allowed to post can submit homework",
+        )
 
     known_subjects = list(
         session.scalars(select(Subject.name).where(Subject.group_id == group.id))
@@ -90,14 +119,10 @@ def create_homework_endpoint(
 
 @router.get("", response_model=list[HomeworkOut])
 def list_homework_endpoint(
-    telegram_chat_id: int,
+    telegram_user_id: int,
     session: Session = Depends(get_db),
 ) -> list[HomeworkOut]:
-    group = session.scalar(
-        select(Group).where(Group.telegram_chat_id == telegram_chat_id)
-    )
-    if group is None:
-        return []
+    _user, group = _resolve_group_for_user(session, telegram_user_id)
     return [_to_homework_out(item) for item in crud.list_homework(session, group.id)]
 
 
