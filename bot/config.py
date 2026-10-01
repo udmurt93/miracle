@@ -9,6 +9,8 @@ class Settings(BaseSettings):
     )
 
     telegram_bot_token: str = ""
+    # Базовый URL FastAPI-бэкенда, к которому ходит бот.
+    backend_url: str = "http://localhost:8000"
 
 
 settings = Settings()

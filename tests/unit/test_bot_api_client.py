@@ -1,0 +1,233 @@
+"""Тесты тонкого HTTP-клиента бота (bot/api_client.py).
+
+Реальные запросы не уходят: методы `httpx.AsyncClient.get/post` подменяются
+фикстурой `fake_http`, которая отдаёт заранее подготовленные `httpx.Response`
+и записывает, что именно бот попытался отправить.
+"""
+
+from __future__ import annotations
+
+import httpx
+import pytest
+
+from bot import api_client
+from bot.api_client import ApiError
+
+
+@pytest.fixture
+def anyio_backend() -> str:
+    """Гоняем только asyncio-backend: trio в проекте не используется."""
+    return "asyncio"
+
+
+@pytest.fixture(scope="module", autouse=True)
+def _shared_client():
+    """Один AsyncClient на весь модуль.
+
+    Транспорт в этих тестах подменён (`fake_http`), поэтому клиент не делает
+    реальных запросов и не привязывается к конкретному event loop — держать
+    его общим безопасно, а создавать заново на каждый тест дорого: httpx
+    строит SSL-контекст (~1 с на Windows).
+    """
+    api_client.get_client()
+    yield
+    api_client._client = None
+
+
+class _Recorder:
+    """Заглушка транспорта: очередь ответов + журнал вызовов."""
+
+    def __init__(self) -> None:
+        self.calls: list[dict] = []
+        self._responses: list[httpx.Response] = []
+
+    def queue(self, response: httpx.Response) -> None:
+        self._responses.append(response)
+
+    def handle(self, method: str, url: str, kwargs: dict) -> httpx.Response:
+        self.calls.append({"method": method, "url": url, "kwargs": kwargs})
+        if not self._responses:
+            raise AssertionError(f"Не подготовлен ответ для {method} {url}")
+        return self._responses.pop(0)
+
+
+@pytest.fixture
+def fake_http(monkeypatch: pytest.MonkeyPatch) -> _Recorder:
+    """Подменить сетевые методы httpx.AsyncClient на заглушку."""
+    recorder = _Recorder()
+
+    async def fake_get(self, url, **kwargs):
+        return recorder.handle("GET", url, kwargs)
+
+    async def fake_post(self, url, **kwargs):
+        return recorder.handle("POST", url, kwargs)
+
+    monkeypatch.setattr(httpx.AsyncClient, "get", fake_get)
+    monkeypatch.setattr(httpx.AsyncClient, "post", fake_post)
+    return recorder
+
+
+def _json_response(status_code: int, payload=None, text: str | None = None) -> httpx.Response:
+    """Собрать httpx.Response: с JSON-телом либо с сырым текстом."""
+    if payload is not None:
+        return httpx.Response(status_code, json=payload)
+    return httpx.Response(status_code, text=text or "")
+
+
+@pytest.mark.anyio
+async def test_get_my_group_returns_none_on_404(fake_http: _Recorder) -> None:
+    fake_http.queue(_json_response(404, {"detail": "User is not in a group"}))
+
+    result = await api_client.get_my_group(telegram_user_id=555)
+
+    assert result is None
+    call = fake_http.calls[0]
+    assert call["method"] == "GET"
+    assert call["url"] == "/groups/me"
+    assert call["kwargs"]["params"] == {"telegram_user_id": 555}
+
+
+@pytest.mark.anyio
+async def test_get_my_group_returns_dict_on_200(fake_http: _Recorder) -> None:
+    group = {"id": 1, "invite_code": "ABCDEFG", "posting_policy": "owner_only"}
+    fake_http.queue(_json_response(200, group))
+
+    result = await api_client.get_my_group(telegram_user_id=555)
+
+    assert result == group
+
+
+@pytest.mark.anyio
+async def test_create_group_raises_409_with_detail(fake_http: _Recorder) -> None:
+    fake_http.queue(_json_response(409, {"detail": "Вы уже состоите в группе ABCDEFG"}))
+
+    with pytest.raises(ApiError) as exc_info:
+        await api_client.create_group(telegram_user_id=555, full_name="Иван")
+
+    assert exc_info.value.status_code == 409
+    assert exc_info.value.detail == "Вы уже состоите в группе ABCDEFG"
+
+
+@pytest.mark.anyio
+async def test_post_homework_propagates_403(fake_http: _Recorder) -> None:
+    fake_http.queue(
+        _json_response(
+            403, {"detail": "Only members allowed to post can submit homework"}
+        )
+    )
+
+    with pytest.raises(ApiError) as exc_info:
+        await api_client.post_homework(telegram_user_id=555, raw_text="ДЗ по матану")
+
+    assert exc_info.value.status_code == 403
+    assert exc_info.value.detail == "Only members allowed to post can submit homework"
+
+
+@pytest.mark.anyio
+async def test_post_homework_returns_parsed_dict(fake_http: _Recorder) -> None:
+    item = {"id": 42, "subject": "Матан", "is_duplicate": False}
+    fake_http.queue(_json_response(200, item))
+
+    result = await api_client.post_homework(telegram_user_id=555, raw_text="ДЗ")
+
+    assert result == item
+    call = fake_http.calls[0]
+    assert call["method"] == "POST"
+    assert call["url"] == "/homework"
+    assert call["kwargs"]["json"] == {"telegram_user_id": 555, "raw_text": "ДЗ"}
+
+
+@pytest.mark.anyio
+async def test_error_detail_falls_back_to_raw_text(fake_http: _Recorder) -> None:
+    """Если тело не JSON — detail = сырой текст ответа."""
+    fake_http.queue(_json_response(500, text="Internal Server Error"))
+
+    with pytest.raises(ApiError) as exc_info:
+        await api_client.register_user(telegram_user_id=555)
+
+    assert exc_info.value.status_code == 500
+    assert exc_info.value.detail == "Internal Server Error"
+
+
+@pytest.mark.anyio
+async def test_join_group_propagates_404(fake_http: _Recorder) -> None:
+    fake_http.queue(_json_response(404, {"detail": "Invite code 'ZZZ' not found"}))
+
+    with pytest.raises(ApiError) as exc_info:
+        await api_client.join_group(555, full_name="Иван", invite_code="ZZZ")
+
+    assert exc_info.value.status_code == 404
+    assert "ZZZ" in exc_info.value.detail
+
+
+@pytest.mark.anyio
+async def test_join_group_positional_order_and_payload(fake_http: _Recorder) -> None:
+    """Порядок аргументов: (telegram_user_id, full_name, invite_code)."""
+    fake_http.queue(
+        _json_response(200, {"id": 1, "invite_code": "ZZZ", "posting_policy": "owner_only"})
+    )
+
+    await api_client.join_group(555, "Иван", "ZZZ")
+
+    assert fake_http.calls[0]["kwargs"]["json"] == {
+        "telegram_user_id": 555,
+        "invite_code": "ZZZ",
+        "full_name": "Иван",
+    }
+
+
+@pytest.mark.anyio
+async def test_leave_group_true_on_200_and_false_on_404(fake_http: _Recorder) -> None:
+    fake_http.queue(_json_response(200, {"left": True}))
+    fake_http.queue(_json_response(404, {"detail": "User not found or not in a group"}))
+
+    assert await api_client.leave_group(555) is True
+    assert await api_client.leave_group(555) is False
+
+
+@pytest.mark.anyio
+async def test_list_homework_none_on_404_and_list_on_200(
+    fake_http: _Recorder,
+) -> None:
+    fake_http.queue(_json_response(404, {"detail": "User is not in a group"}))
+    fake_http.queue(_json_response(200, [{"id": 1}, {"id": 2}]))
+
+    assert await api_client.list_homework(555) is None
+    assert await api_client.list_homework(555) == [{"id": 1}, {"id": 2}]
+
+
+@pytest.mark.anyio
+async def test_toggle_completion_posts_to_item_path(fake_http: _Recorder) -> None:
+    fake_http.queue(_json_response(200, {"completed": True}))
+
+    result = await api_client.toggle_completion(homework_id=7, telegram_user_id=555)
+
+    assert result == {"completed": True}
+    call = fake_http.calls[0]
+    assert call["url"] == "/homework/7/toggle-completion"
+    assert call["kwargs"]["params"] == {"telegram_user_id": 555}
+
+
+@pytest.mark.anyio
+async def test_set_policy_and_permission_send_expected_payloads(
+    fake_http: _Recorder,
+) -> None:
+    fake_http.queue(_json_response(200, {"posting_policy": "everyone"}))
+    fake_http.queue(_json_response(200, {"can_post": True}))
+
+    assert await api_client.set_policy(requester_id=1, policy="everyone") == {
+        "posting_policy": "everyone"
+    }
+    assert await api_client.set_member_permission(
+        requester_id=1, target_id=2, can_post=True
+    ) == {"can_post": True}
+
+    assert fake_http.calls[0]["kwargs"]["json"] == {
+        "requester_telegram_user_id": 1,
+        "policy": "everyone",
+    }
+    assert fake_http.calls[1]["kwargs"]["json"] == {
+        "requester_telegram_user_id": 1,
+        "target_telegram_user_id": 2,
+        "can_post": True,
+    }

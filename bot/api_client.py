@@ -1,0 +1,211 @@
+"""Тонкий HTTP-клиент бота к FastAPI-бэкенду Miracle.
+
+Все вызовы к бэкенду идут отсюда: хендлеры бота не должны сами собирать
+URL и разбирать ответы. На любой не-2xx ответ (кроме явно ожидаемых,
+см. ниже) поднимается ApiError — тихо глотать ошибки нельзя.
+"""
+
+from __future__ import annotations
+
+import httpx
+
+from bot.config import settings
+
+
+_client: httpx.AsyncClient | None = None
+
+
+def get_client() -> httpx.AsyncClient:
+    """Общий httpx-клиент на всё время работы бота (ленивый, переиспользуемый).
+
+    Заводить клиент на каждый запрос нельзя: httpx при инициализации строит
+    SSL-контекст (`load_verify_locations`), что на Windows стоит больше
+    секунды. Плюс переиспользование даёт пул соединений.
+    """
+    global _client
+    if _client is None or _client.is_closed:
+        _client = httpx.AsyncClient(base_url=settings.backend_url)
+    return _client
+
+
+async def close_client() -> None:
+    """Закрыть общий клиент — вызвать при остановке бота."""
+    global _client
+    if _client is not None and not _client.is_closed:
+        await _client.aclose()
+    _client = None
+
+
+class ApiError(Exception):
+    """Ошибка ответа бэкенда: HTTP-статус и человекочитаемая причина.
+
+    `status_code` нужен вызывающему коду, чтобы различать ожидаемые кейсы
+    (например, 409 «уже в группе» или 403 «нет права публиковать»).
+    """
+
+    def __init__(self, status_code: int, detail: str) -> None:
+        self.status_code = status_code
+        self.detail = detail
+        super().__init__(f"Backend API error {status_code}: {detail}")
+
+
+def _extract_detail(response: httpx.Response) -> str:
+    """Достать поле "detail" из тела ответа FastAPI, иначе — текст целиком."""
+    try:
+        body = response.json()
+    except ValueError:
+        return response.text
+    if isinstance(body, dict) and "detail" in body:
+        return str(body["detail"])
+    return response.text
+
+
+async def _request(
+    method: str,
+    path: str,
+    *,
+    allowed_statuses: tuple[int, ...] = (),
+    **kwargs,
+) -> httpx.Response:
+    """Выполнить запрос и вернуть ответ.
+
+    ApiError поднимается для любого не-2xx ответа, кроме перечисленных в
+    `allowed_statuses` — их вызывающий код обрабатывает сам (404 «не в
+    группе» и подобные ожидаемые случаи).
+    """
+    client = get_client()
+    if method == "GET":
+        response = await client.get(path, **kwargs)
+    elif method == "POST":
+        response = await client.post(path, **kwargs)
+    else:  # pragma: no cover — защита от опечатки в вызове
+        raise ValueError(f"Unsupported HTTP method: {method}")
+
+    if not response.is_success and response.status_code not in allowed_statuses:
+        raise ApiError(response.status_code, _extract_detail(response))
+    return response
+
+
+async def register_user(telegram_user_id: int, full_name: str | None = None) -> dict:
+    """POST /users/register — создать/обновить пользователя без группы."""
+    response = await _request(
+        "POST",
+        "/users/register",
+        json={"telegram_user_id": telegram_user_id, "full_name": full_name},
+    )
+    return response.json()
+
+
+async def create_group(telegram_user_id: int, full_name: str | None = None) -> dict:
+    """POST /groups — создать группу; 409, если юзер уже состоит в группе."""
+    response = await _request(
+        "POST",
+        "/groups",
+        json={"telegram_user_id": telegram_user_id, "full_name": full_name},
+    )
+    return response.json()
+
+
+async def join_group(
+    telegram_user_id: int,
+    full_name: str | None = None,
+    invite_code: str = "",
+) -> dict:
+    """POST /groups/join — вступить по инвайт-коду; 404 при неверном коде."""
+    response = await _request(
+        "POST",
+        "/groups/join",
+        json={
+            "telegram_user_id": telegram_user_id,
+            "invite_code": invite_code,
+            "full_name": full_name,
+        },
+    )
+    return response.json()
+
+
+async def get_my_group(telegram_user_id: int) -> dict | None:
+    """GET /groups/me — группа пользователя; None, если он ещё не в группе."""
+    response = await _request(
+        "GET",
+        "/groups/me",
+        params={"telegram_user_id": telegram_user_id},
+        allowed_statuses=(404,),
+    )
+    if response.status_code == 404:
+        return None
+    return response.json()
+
+
+async def leave_group(telegram_user_id: int) -> bool:
+    """POST /groups/leave — выйти из группы. True при успехе, False при 404."""
+    response = await _request(
+        "POST",
+        "/groups/leave",
+        json={"telegram_user_id": telegram_user_id},
+        allowed_statuses=(404,),
+    )
+    return response.status_code == 200
+
+
+async def set_member_permission(
+    requester_id: int, target_id: int, can_post: bool
+) -> dict:
+    """POST /groups/members/permission — владелец меняет право участника."""
+    response = await _request(
+        "POST",
+        "/groups/members/permission",
+        json={
+            "requester_telegram_user_id": requester_id,
+            "target_telegram_user_id": target_id,
+            "can_post": can_post,
+        },
+    )
+    return response.json()
+
+
+async def set_policy(requester_id: int, policy: str) -> dict:
+    """POST /groups/policy — владелец меняет политику публикации."""
+    response = await _request(
+        "POST",
+        "/groups/policy",
+        json={"requester_telegram_user_id": requester_id, "policy": policy},
+    )
+    return response.json()
+
+
+async def post_homework(telegram_user_id: int, raw_text: str) -> dict:
+    """POST /homework — опубликовать ДЗ.
+
+    ApiError 403/400 пробрасывается как есть: хендлер сам решит, что показать
+    пользователю (нет права публикации, юзер не в группе и т.п.).
+    """
+    response = await _request(
+        "POST",
+        "/homework",
+        json={"telegram_user_id": telegram_user_id, "raw_text": raw_text},
+    )
+    return response.json()
+
+
+async def list_homework(telegram_user_id: int) -> list[dict] | None:
+    """GET /homework — список ДЗ группы; None, если юзер ещё не в группе."""
+    response = await _request(
+        "GET",
+        "/homework",
+        params={"telegram_user_id": telegram_user_id},
+        allowed_statuses=(404,),
+    )
+    if response.status_code == 404:
+        return None
+    return response.json()
+
+
+async def toggle_completion(homework_id: int, telegram_user_id: int) -> dict:
+    """POST /homework/{id}/toggle-completion — переключить отметку выполнения."""
+    response = await _request(
+        "POST",
+        f"/homework/{homework_id}/toggle-completion",
+        params={"telegram_user_id": telegram_user_id},
+    )
+    return response.json()
