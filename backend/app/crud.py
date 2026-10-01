@@ -1,54 +1,222 @@
 from __future__ import annotations
 
+import secrets
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import select
+from sqlalchemy import select, update
 from sqlalchemy.orm import Session
 
 from backend.app.llm.schemas import ParsedHomework
-from backend.app.models import Completion, Group, HomeworkItem, Subject, User
+from backend.app.models import (
+    Completion,
+    Group,
+    HomeworkItem,
+    ScheduleEntry,
+    Subject,
+    User,
+)
 
 
-def get_or_create_group(session: Session, telegram_chat_id: int) -> Group:
-    """Вернуть группу по chat_id, создав её при первом обращении."""
-    group = session.scalar(
-        select(Group).where(Group.telegram_chat_id == telegram_chat_id)
+# Алфавит инвайт-кода без похожих символов: нет O/0, I/1/L.
+INVITE_CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
+INVITE_CODE_LENGTH = 7
+
+# Сколько раз пытаться сгенерировать код, прежде чем сдаться.
+MAX_INVITE_CODE_ATTEMPTS = 25
+
+POSTING_POLICY_OWNER_ONLY = "owner_only"
+POSTING_POLICY_EVERYONE = "everyone"
+POSTING_POLICIES = (POSTING_POLICY_OWNER_ONLY, POSTING_POLICY_EVERYONE)
+
+
+def generate_invite_code() -> str:
+    """Случайный инвайт-код: 7 символов, алфавит без похожих букв/цифр.
+
+    secrets, а не random: код — это фактически пропуск в группу.
+    """
+    return "".join(
+        secrets.choice(INVITE_CODE_ALPHABET) for _ in range(INVITE_CODE_LENGTH)
     )
-    if group is None:
-        group = Group(telegram_chat_id=telegram_chat_id)
-        session.add(group)
-        session.flush()
-    return group
 
 
-def get_or_create_user(
+def _generate_unique_invite_code(session: Session) -> str:
+    """Инвайт-код, которого ещё нет в БД (ретрай при коллизии)."""
+    for _ in range(MAX_INVITE_CODE_ATTEMPTS):
+        code = generate_invite_code()
+        taken = session.scalar(select(Group.id).where(Group.invite_code == code))
+        if taken is None:
+            return code
+    raise RuntimeError(
+        f"Не удалось сгенерировать уникальный инвайт-код за "
+        f"{MAX_INVITE_CODE_ATTEMPTS} попыток"
+    )
+
+
+def get_or_create_bare_user(
     session: Session,
-    group: Group,
     telegram_user_id: int,
     full_name: str | None = None,
 ) -> User:
     """Вернуть пользователя по telegram_user_id, создав его при необходимости.
 
-    Имя и группу существующего пользователя обновляем, если пришло новое.
+    Пользователь создаётся без группы: он может существовать до того, как
+    вступит в группу или создаст свою.
     """
     user = session.scalar(
         select(User).where(User.telegram_user_id == telegram_user_id)
     )
     if user is None:
-        user = User(
-            telegram_user_id=telegram_user_id,
-            full_name=full_name,
-            group_id=group.id,
-        )
+        user = User(telegram_user_id=telegram_user_id, full_name=full_name)
         session.add(user)
         session.flush()
         return user
 
     if full_name is not None and user.full_name != full_name:
         user.full_name = full_name
-    if user.group_id != group.id:
-        user.group_id = group.id
     return user
+
+
+def create_group(
+    session: Session,
+    owner_telegram_user_id: int,
+    owner_full_name: str | None = None,
+) -> tuple[Group, User]:
+    """Создать группу, сделав её владельцем указанного пользователя.
+
+    Пользователь становится владельцем и получает право публиковать ДЗ.
+    """
+    owner = get_or_create_bare_user(
+        session, owner_telegram_user_id, owner_full_name
+    )
+    group = Group(
+        invite_code=_generate_unique_invite_code(session),
+        owner_user_id=owner.id,
+    )
+    session.add(group)
+    session.flush()
+
+    owner.group_id = group.id
+    owner.can_post = True
+    session.flush()
+    return group, owner
+
+
+def join_group_by_code(
+    session: Session,
+    invite_code: str,
+    telegram_user_id: int,
+    full_name: str | None = None,
+) -> Group | None:
+    """Присоединить пользователя к группе по инвайт-коду.
+
+    None, если код не найден. Право публикации зависит от posting_policy:
+    при "everyone" новый участник сразу может публиковать.
+
+    Модель «один юзер — одна группа»: новое членство замещает старое,
+    поэтому group_id перезаписывается всегда, даже если юзер уже состоял
+    в другой группе.
+    """
+    group = session.scalar(select(Group).where(Group.invite_code == invite_code))
+    if group is None:
+        return None
+
+    user = get_or_create_bare_user(session, telegram_user_id, full_name)
+    # Осознанно замещаем группу: это миграция членства, а не то, что
+    # get_or_create_bare_user мог бы сделать «случайно».
+    user.group_id = group.id
+    user.can_post = group.posting_policy == POSTING_POLICY_EVERYONE
+    session.flush()
+    return group
+
+
+def user_can_post(session: Session, user: User) -> bool:
+    """True, если пользователь может публиковать ДЗ: он владелец или ему разрешили."""
+    if user.can_post:
+        return True
+    if user.group_id is None:
+        return False
+    group = session.get(Group, user.group_id)
+    return group is not None and group.owner_user_id == user.id
+
+
+def set_member_can_post(
+    session: Session,
+    group_id: int,
+    target_telegram_user_id: int,
+    can_post: bool,
+) -> bool:
+    """Выдать/снять право публикации участнику группы.
+
+    False, если такого пользователя в этой группе нет.
+    """
+    user = session.scalar(
+        select(User).where(
+            User.telegram_user_id == target_telegram_user_id,
+            User.group_id == group_id,
+        )
+    )
+    if user is None:
+        return False
+
+    user.can_post = can_post
+    session.flush()
+    return True
+
+
+def set_posting_policy(session: Session, group_id: int, policy: str) -> None:
+    """Сменить политику публикации ДЗ в группе.
+
+    ValueError на невалидное значение политики или отсутствующую группу.
+    """
+    if policy not in POSTING_POLICIES:
+        raise ValueError(
+            f"Unknown posting policy {policy!r}; expected one of {POSTING_POLICIES}"
+        )
+
+    group = session.get(Group, group_id)
+    if group is None:
+        raise ValueError(f"Group {group_id} not found")
+
+    group.posting_policy = policy
+    session.flush()
+
+
+def grant_can_post_to_all_members(session: Session, group_id: int) -> None:
+    """Разрешить публикацию всем текущим участникам группы."""
+    session.execute(
+        update(User).where(User.group_id == group_id).values(can_post=True)
+    )
+    session.flush()
+
+
+def upsert_schedule_entry(
+    session: Session, group_id: int, weekday: int, subject_id: int
+) -> ScheduleEntry:
+    """Добавить предмет в расписание дня (идемпотентно)."""
+    entry = session.scalar(
+        select(ScheduleEntry).where(
+            ScheduleEntry.group_id == group_id,
+            ScheduleEntry.weekday == weekday,
+            ScheduleEntry.subject_id == subject_id,
+        )
+    )
+    if entry is None:
+        entry = ScheduleEntry(
+            group_id=group_id, weekday=weekday, subject_id=subject_id
+        )
+        session.add(entry)
+        session.flush()
+    return entry
+
+
+def list_schedule(session: Session, group_id: int) -> list[ScheduleEntry]:
+    """Расписание группы: по дню недели, затем по предмету."""
+    stmt = (
+        select(ScheduleEntry)
+        .where(ScheduleEntry.group_id == group_id)
+        .order_by(ScheduleEntry.weekday.asc(), ScheduleEntry.subject_id.asc())
+    )
+    return list(session.scalars(stmt).all())
 
 
 def get_or_create_subject(

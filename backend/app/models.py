@@ -8,6 +8,7 @@ from sqlalchemy import (
     Date,
     DateTime,
     ForeignKey,
+    Integer,
     String,
     Text,
     UniqueConstraint,
@@ -24,15 +25,36 @@ class Group(Base):
     __tablename__ = "groups"
 
     id: Mapped[int] = mapped_column(primary_key=True)
-    telegram_chat_id: Mapped[int] = mapped_column(BigInteger, unique=True, nullable=False)
+    # Группа — виртуальное пространство: присоединение по инвайт-коду,
+    # а не по конкретному чату мессенджера.
+    invite_code: Mapped[str] = mapped_column(String, unique=True, nullable=False)
+    owner_user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id"), nullable=False
+    )
     name: Mapped[str | None] = mapped_column(String, nullable=True)
+    # Кто может публиковать ДЗ: "owner_only" или "everyone".
+    posting_policy: Mapped[str] = mapped_column(
+        String, nullable=False, server_default="owner_only"
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime, server_default=func.now(), nullable=False
     )
 
-    users: Mapped[list[User]] = relationship(back_populates="group")
+    # Между groups и users две FK (users.group_id и groups.owner_user_id):
+    # foreign_keys обязателен, иначе SQLAlchemy не выберет join-путь.
+    owner: Mapped[User] = relationship(
+        back_populates="owned_groups",
+        foreign_keys="Group.owner_user_id",
+    )
+    users: Mapped[list[User]] = relationship(
+        back_populates="group",
+        foreign_keys="User.group_id",
+    )
     subjects: Mapped[list[Subject]] = relationship(back_populates="group")
     homework_items: Mapped[list[HomeworkItem]] = relationship(back_populates="group")
+    schedule_entries: Mapped[list[ScheduleEntry]] = relationship(
+        back_populates="group"
+    )
 
 
 class User(Base):
@@ -41,13 +63,25 @@ class User(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     telegram_user_id: Mapped[int] = mapped_column(BigInteger, unique=True, nullable=False)
     full_name: Mapped[str | None] = mapped_column(String, nullable=True)
-    group_id: Mapped[int] = mapped_column(ForeignKey("groups.id"), nullable=False)
-    is_starosta: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    # Пользователь существует и вне группы (например, владелец её ещё не создал).
+    group_id: Mapped[int | None] = mapped_column(
+        ForeignKey("groups.id"), nullable=True
+    )
+    can_post: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default="false", nullable=False
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime, server_default=func.now(), nullable=False
     )
 
-    group: Mapped[Group] = relationship(back_populates="users")
+    group: Mapped[Group | None] = relationship(
+        back_populates="users",
+        foreign_keys="User.group_id",
+    )
+    owned_groups: Mapped[list[Group]] = relationship(
+        back_populates="owner",
+        foreign_keys="Group.owner_user_id",
+    )
     created_homework_items: Mapped[list[HomeworkItem]] = relationship(
         back_populates="created_by_user"
     )
@@ -69,6 +103,33 @@ class Subject(Base):
 
     group: Mapped[Group] = relationship(back_populates="subjects")
     homework_items: Mapped[list[HomeworkItem]] = relationship(back_populates="subject")
+    schedule_entries: Mapped[list[ScheduleEntry]] = relationship(
+        back_populates="subject"
+    )
+
+
+class ScheduleEntry(Base):
+    __tablename__ = "schedule_entries"
+    __table_args__ = (
+        UniqueConstraint(
+            "group_id", "weekday", "subject_id",
+            name="uq_schedule_entries_group_id_weekday_subject_id",
+        ),
+    )
+
+    id: Mapped[int] = mapped_column(primary_key=True)
+    group_id: Mapped[int] = mapped_column(ForeignKey("groups.id"), nullable=False)
+    # 0 = понедельник, 6 = воскресенье.
+    weekday: Mapped[int] = mapped_column(Integer, nullable=False)
+    subject_id: Mapped[int] = mapped_column(
+        ForeignKey("subjects.id"), nullable=False
+    )
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime, server_default=func.now(), nullable=False
+    )
+
+    group: Mapped[Group] = relationship(back_populates="schedule_entries")
+    subject: Mapped[Subject] = relationship(back_populates="schedule_entries")
 
 
 class HomeworkItem(Base):
