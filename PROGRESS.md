@@ -108,6 +108,22 @@
 | `bot/api_client.py` | `ApiError(status_code, detail)` — поднимается на любой не-2xx. `get_client()`/`close_client()`: один общий ленивый `httpx.AsyncClient(base_url=settings.backend_url)`. `_request(method, path, allowed_statuses=…, **kwargs)` — общая обёртка + `_extract_detail` (поле `detail` из FastAPI, иначе сырой текст). Функции: `register_user`, `create_group` (409 наверх), `join_group` (404 наверх), `get_my_group` (**404 → None**), `leave_group` (True/False), `set_member_permission`, `set_policy`, `post_homework` (403/400 наверх), `list_homework` (**404 → None**), `toggle_completion` |
 | `tests/unit/test_bot_api_client.py` | Новый: monkeypatch `httpx.AsyncClient.get/post` (respx в проекте нет), `@pytest.mark.anyio` + локальная фикстура `anyio_backend="asyncio"` (trio не установлен). Кейсы: `get_my_group` None/404 и dict/200; `create_group` → ApiError(409) с `detail` из тела; `post_homework` → ApiError(403) как есть; успешный POST возвращает распарсенный dict и верный payload; `_extract_detail` на не-JSON теле; `join_group` → 404; порядок аргументов `(telegram_user_id, full_name, invite_code)`; `leave_group` True/False; `list_homework` None/список; путь и params у `toggle_completion`; payload'ы `set_policy`/`set_member_permission` |
 
+### Шаг 8.2 — онбординг бота (создание группы, вступление по коду, deep-link, выход) ✅
+Онбординг пользователя: `/start` (обычный и deep-link с инвайт-кодом), создание группы инлайн-кнопкой,
+ввод инвайт-кода текстом через FSM, выход из группы `/leave` с подтверждением. Бэкенд расширен схемой
+`GroupStatusOut`, чтобы бот сразу получал роль и права пользователя в группе.
+
+| Файл | Что делает |
+|---|---|
+| `backend/app/schemas.py` | `GroupStatusOut` (`id`, `invite_code`, `posting_policy`, `is_owner`, `can_post`). Устаревший `GroupOut` удалён |
+| `backend/app/routers/groups.py` | Эндпоинты `POST /groups`, `POST /groups/join`, `GET /groups/me` переведены на `GroupStatusOut`. Хелпер `_to_group_status(session, user, group)` |
+| `tests/integration/test_groups_api.py` | Проверка полей `is_owner` и `can_post` при создании, вступлении, смене политики (`everyone`) и выдаче прав |
+| `bot/states.py` | Новый: FSM-состояния `OnboardingStates` с состоянием `waiting_for_code` |
+| `bot/keyboards.py` | Новый: инлайн-клавиатура `onboarding_keyboard()` («Создать группу» / `onboarding:create`, «Присоединиться по коду» / `onboarding:join`), `leave_confirmation_keyboard()` («Да, выйти» / `leave:confirm`, «Отмена» / `leave:cancel`) |
+| `bot/handlers/start.py` | Новый: `/start` (регистрация пользователя, deep-link join, статус текущей группы, 404 на устаревший код); callback `onboarding:create` (создание, 409 с показом текущей группы); callback `onboarding:join` (перевод в FSM); хендлер текста в `waiting_for_code` (нормализация `upper()`, сохранение FSM при 404); `/leave` + подтверждение/отмена; `format_group_status` с deep-link ссылкой через `bot_username` |
+| `bot/main.py` | Минимальные правки: добавлен `MemoryStorage` в `Dispatcher`, подключён роутер `start_handlers.router`, получение `me = await bot.get_me()` и передача `bot_username=me.username` в `dp.start_polling` |
+| `tests/unit/test_bot_start_handler.py` | Новый: 11 тестов на `FakeSession` aiogram и замоканном `bot.api_client` (все ветки `/start`, deep-link, create, 409, FSM ввод кода, 404 с сохранением состояния, `/leave`, отмена) |
+
 ## Архитектурные решения
 
 Раздел собирает сквозные решения, а не историю по шагам: до Шага 6 архитектура
@@ -159,7 +175,7 @@
 - **`POST /groups/leave` / `crud.leave_group` не удаляет группу**, даже если выходит владелец: `owner_user_id` сохраняется, группа может осиротеть. Для MVP осознанно (нет передачи владения/каскада). `leave_group` возвращает `False`, а не исключение.
 - **`GET /homework` отдаёт 404, а не `[]`** при неизвестном юзере/без группы — явная ошибка честнее пустого списка.
 
-### Слой бота (Шаг 8.1)
+### Слой бота (Шаги 8.1, 8.2)
 
 - **Бот ходит в API только через `bot/api_client.py`** — хендлеры не собирают URL и не разбирают ответы; бот async (aiogram 3), клиент тоже async, бэкенд остаётся sync (общение по HTTP, а не в процессе).
 - **Клиент тонкий и без логики ветвления**: он различает лишь «исключение» и «особое значение». Ожидаемые состояния → значения (`get_my_group`/`list_homework`: 404 → `None`, `leave_group`: 404 → `False`), всё остальное (409, 403, 400, 404 неверного кода) → `ApiError(status_code, detail)`; текст для пользователя выбирает хендлер.
@@ -167,6 +183,10 @@
 - **Клиент тестируется monkeypatch'ем `httpx.AsyncClient.get/post`** (respx в проекте нет); фикстура держит один клиент на модуль по той же SSL-причине.
 - **Порядок аргументов `join_group` — `(telegram_user_id, full_name, invite_code)`**; ошибку в порядке поймал smoke на живых роутерах и закрепил тестом на payload.
 - **Контракт клиента проверяется на реальных роутерах** (`httpx.ASGITransport(app)`), а не только на моках: совпадение имён полей запросов со схемами FastAPI на заглушках не ловится.
+- **Онбординг через единый `/start` хендлер**: `CommandStart()` обрабатывает и обычный запуск, и deep-link (`command.args`). Пользователь всегда регистрируется через `register_user`, если уже состоит в группе — deep-link код игнорируется и выводится статус.
+- **Единый статус группы `GroupStatusOut`**: бэкенд возвращает статус с флагами `is_owner` и `can_post` глазами запросившего пользователя, избавляя бота от лишних запросов за профилем пользователя.
+- **Инъекция `bot_username` через aiogram workflow_data**: имя бота запрашивается один раз при старте через `bot.get_me()` и пробрасывается в polling, откуда aiogram передаёт его параметром в хендлеры без хардкода.
+- **Изолированное тестирование aiogram без сети**: `FakeSession(BaseSession)` логирует отправки `SendMessage`, `EditMessageText` и callback-ответы, позволяя тестировать хендлеры через настоящий `dp.feed_update` с реальной валидацией фильтров и FSM-хранилища.
 
 ### Исторические заметки
 
@@ -204,15 +224,14 @@
 - Контейнер `miracle-postgres` (PostgreSQL 15.19) пересоздан с нуля, миграции `4832d721fdac` + `fb9e1642b2b9` применены на чистую БД, `alembic check` — без расхождений; `downgrade -1` → `upgrade head` проходят чисто.
 - Live-Postgres smoke (create_group / join / замещение членства / upsert расписания) пройден; констрейнты `uq_groups_invite_code` и `uq_schedule_entries_*` реально ловятся как `IntegrityError`. БД после smoke очищена.
 - Красный набор Шага 6 (22 падения) закрыт в Шаге 7: API-слой, схемы и тесты приведены к новой модели.
-- `pytest tests -q` → **93 passed** (units: models/crud/parser/bot_api_client; integration: homework, groups — включая жизненный цикл группы: создать → join → права → policy → leave).
+- `pytest tests -q` → **104 passed** (units: models/crud/parser/bot_api_client/bot_start_handler; integration: homework, groups — включая жизненный цикл группы: создать → join → права → policy → leave).
 - Версии: SQLAlchemy 2.1.0, Alembic 1.20.0, google-genai 2.25.0, tenacity 9.1.4.
 
 ## Что дальше (предложение)
 
-0. **Шаг 8 (в работе)**: 8.1 — HTTP-клиент — сделан (см. выше). Дальше 8.2–8.4:
-   `/start` и регистрация; создание группы и присоединение по инвайт-коду;
-   публикация ДЗ с проверкой `can_post` и вывод списка по предметам. Состав
-   и границы подшагов уточняются перед реализацией.
+0. **Шаг 8 (в работе)**: 8.1 и 8.2 сделаны (см. выше). Дальше 8.3–8.4:
+   публикация ДЗ с проверкой `can_post` и вывод списка по предметам (8.3);
+   graceful shutdown `close_client()` в `bot/main.py` и финальная полировка (8.4).
 1. **Эндпоинты расписания** (`ScheduleEntry` в модели есть, CRUD `upsert_schedule_entry`/
    `list_schedule` готовы, HTTP-роутера пока нет).
 2. **Персистенция `needs_clarification`/`clarification_question`** — новая Alembic-миграция, чтобы `GET /homework` отдавал реальные значения.

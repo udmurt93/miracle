@@ -9,7 +9,7 @@ from backend.app.db import get_db
 from backend.app.models import Group, User
 from backend.app.schemas import (
     CreateGroupRequest,
-    GroupOut,
+    GroupStatusOut,
     JoinGroupRequest,
     LeaveGroupRequest,
     RegisterUserRequest,
@@ -45,11 +45,22 @@ def _require_owner(session: Session, requester: User) -> Group:
     return group
 
 
-@router.post("/groups", response_model=GroupOut)
+def _to_group_status(session: Session, user: User, group: Group) -> GroupStatusOut:
+    """Собрать статус группы глазами пользователя для ответа API."""
+    return GroupStatusOut(
+        id=group.id,
+        invite_code=group.invite_code,
+        posting_policy=group.posting_policy,
+        is_owner=user.id == group.owner_user_id,
+        can_post=crud.user_can_post(session, user),
+    )
+
+
+@router.post("/groups", response_model=GroupStatusOut)
 def create_group_endpoint(
     payload: CreateGroupRequest,
     session: Session = Depends(get_db),
-) -> Group:
+) -> GroupStatusOut:
     existing = session.scalar(
         select(User).where(User.telegram_user_id == payload.telegram_user_id)
     )
@@ -63,19 +74,20 @@ def create_group_endpoint(
             ),
         )
 
-    group, _owner = crud.create_group(
+    group, owner = crud.create_group(
         session, payload.telegram_user_id, payload.full_name
     )
     session.commit()
     session.refresh(group)
-    return group
+    session.refresh(owner)
+    return _to_group_status(session, owner, group)
 
 
-@router.post("/groups/join", response_model=GroupOut)
+@router.post("/groups/join", response_model=GroupStatusOut)
 def join_group_endpoint(
     payload: JoinGroupRequest,
     session: Session = Depends(get_db),
-) -> Group:
+) -> GroupStatusOut:
     group = crud.join_group_by_code(
         session,
         payload.invite_code,
@@ -88,14 +100,15 @@ def join_group_endpoint(
         )
     session.commit()
     session.refresh(group)
-    return group
+    user = _get_user_or_404(session, payload.telegram_user_id)
+    return _to_group_status(session, user, group)
 
 
-@router.get("/groups/me", response_model=GroupOut)
+@router.get("/groups/me", response_model=GroupStatusOut)
 def get_my_group_endpoint(
     telegram_user_id: int,
     session: Session = Depends(get_db),
-) -> Group:
+) -> GroupStatusOut:
     user = _get_user_or_404(session, telegram_user_id)
     if user.group_id is None:
         raise HTTPException(status_code=404, detail="User is not in a group")
@@ -103,7 +116,7 @@ def get_my_group_endpoint(
     group = session.get(Group, user.group_id)
     if group is None:
         raise HTTPException(status_code=404, detail="User is not in a group")
-    return group
+    return _to_group_status(session, user, group)
 
 
 @router.post("/groups/leave")

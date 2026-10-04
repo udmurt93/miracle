@@ -10,12 +10,18 @@ class CreateGroupRequest(BaseModel):
     full_name: str | None = None
 
 
-class GroupOut(BaseModel):
-    model_config = ConfigDict(from_attributes=True)
+class GroupStatusOut(BaseModel):
+    """Статус группы глазами конкретного пользователя (для онбординга бота).
+
+    Ответ несёт роль и право публикации именно запросившего: боту не нужно
+    отдельно спрашивать /users/me.
+    """
 
     id: int
     invite_code: str
     posting_policy: str
+    is_owner: bool
+    can_post: bool
 
 
 class JoinGroupRequest(BaseModel):

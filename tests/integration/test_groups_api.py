@@ -29,6 +29,9 @@ def test_create_group_returns_invite_code(client) -> None:
     assert group["id"] > 0
     assert isinstance(group["invite_code"], str) and group["invite_code"]
     assert group["posting_policy"] == "owner_only"
+    # Создатель — владелец и по умолчанию имеет право публикации.
+    assert group["is_owner"] is True
+    assert group["can_post"] is True
 
 
 def test_create_group_twice_returns_409(client) -> None:
@@ -46,6 +49,8 @@ def test_create_group_twice_returns_409(client) -> None:
     me = client.get("/groups/me", params={"telegram_user_id": 1001})
     assert me.status_code == 200, me.text
     assert me.json()["id"] == first["id"]
+    assert me.json()["invite_code"] == first["invite_code"]
+    assert me.json()["is_owner"] is True
 
 
 def test_create_group_after_leaving_is_allowed(client) -> None:
@@ -99,6 +104,7 @@ def test_member_leave_does_not_delete_group_for_owner(client) -> None:
     me = client.get("/groups/me", params={"telegram_user_id": 1001})
     assert me.status_code == 200
     assert me.json()["id"] == group["id"]
+    assert me.json()["invite_code"] == group["invite_code"]
 
 
 def test_join_with_valid_code_sets_policy_based_permission(client) -> None:
@@ -107,9 +113,15 @@ def test_join_with_valid_code_sets_policy_based_permission(client) -> None:
     joined = _join(client, group["invite_code"], 1002, "Пётр")
     assert joined.status_code == 200, joined.text
     assert joined.json()["id"] == group["id"]
+    assert joined.json()["invite_code"] == group["invite_code"]
+    # Участник по чужому коду — не владелец; при owner_only публиковать нельзя.
+    assert joined.json()["is_owner"] is False
+    assert joined.json()["can_post"] is False
 
     me = client.get("/groups/me", params={"telegram_user_id": 1002})
     assert me.status_code == 200
+    assert me.json()["is_owner"] is False
+    assert me.json()["can_post"] is False
 
     # owner_only → участник без права публикации.
     response = client.post(
@@ -174,6 +186,12 @@ def test_owner_can_grant_permission_and_member_can_then_post(
     )
     assert granted.status_code == 200, granted.text
     assert granted.json() == {"can_post": True}
+
+    # Выданное право видно и в статусе группы участника.
+    me = client.get("/groups/me", params={"telegram_user_id": 1002})
+    assert me.status_code == 200, me.text
+    assert me.json()["is_owner"] is False
+    assert me.json()["can_post"] is True
 
     allowed = client.post(
         "/homework", json={"telegram_user_id": 1002, "raw_text": "математика стр 1"}
@@ -247,6 +265,13 @@ def test_set_policy_everyone_grants_post_to_all_members(client, monkeypatch) -> 
     )
     assert response.status_code == 200, response.text
     assert response.json() == {"posting_policy": "everyone"}
+
+    # Политика everyone сразу выдаёт право публикации участникам.
+    member = client.get("/groups/me", params={"telegram_user_id": 1002})
+    assert member.status_code == 200, member.text
+    assert member.json()["posting_policy"] == "everyone"
+    assert member.json()["can_post"] is True
+    assert member.json()["is_owner"] is False
 
     for member_tg_id in (1002, 1003):
         posted = client.post(
