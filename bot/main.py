@@ -5,6 +5,7 @@ from aiogram import Bot, Dispatcher
 from aiogram.fsm.storage.memory import MemoryStorage
 
 from bot.config import settings
+from bot.handlers import homework as homework_handlers
 from bot.handlers import start as start_handlers
 
 logging.basicConfig(level=logging.INFO)
@@ -13,6 +14,7 @@ logger = logging.getLogger("miracle.bot")
 # FSM нужен для онбординга (ожидание инвайт-кода текстом).
 dp = Dispatcher(storage=MemoryStorage())
 dp.include_router(start_handlers.router)
+dp.include_router(homework_handlers.router)
 
 
 async def main() -> None:

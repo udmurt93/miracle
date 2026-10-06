@@ -1,137 +1,19 @@
 """Тесты онбординг-хендлеров бота (bot/handlers/start.py).
 
-Сеть не используется вообще: подменяются и HTTP-клиент бэкенда
-(`bot.api_client`), и Telegram-сессия aiogram (`FakeSession` вместо
-`AiohttpSession`). Хендлеры прогоняются через настоящий `Dispatcher`,
-поэтому фильтры, FSM и регистрация роутера проверяются как в продакшене.
+Сеть не используется: HTTP-клиент бэкенда (`bot.api_client`) и Telegram-сессия
+aiogram подменяются заглушками из `tests/unit/conftest.py`. Хендлеры
+прогоняются через настоящий `Dispatcher`, поэтому фильтры, FSM и регистрация
+роутера проверяются как в продакшене.
 """
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
-
 import pytest
-from aiogram import Bot, Dispatcher
-from aiogram.client.session.base import BaseSession
-from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.fsm.storage.base import StorageKey
-from aiogram.types import CallbackQuery, Chat, Message, Update, User
 
 from bot import api_client
 from bot.api_client import ApiError
-from bot.handlers import start as start_handlers
-
-
-@pytest.fixture
-def anyio_backend() -> str:
-    """Гоняем только asyncio-backend: trio в проекте не используется."""
-    return "asyncio"
-
-
-class FakeSession(BaseSession):
-    """Заглушка сессии aiogram: записывает методы, ничего не отправляет."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.sent: list[dict] = []
-        self.edits: list[dict] = []
-        self.answered: int = 0
-
-    async def close(self) -> None:  # pragma: no cover — в тестах не зовётся
-        pass
-
-    async def make_request(self, bot, method, timeout=None):
-        name = type(method).__name__
-        if name == "SendMessage":
-            self.sent.append(
-                {
-                    "chat_id": method.chat_id,
-                    "text": method.text,
-                    "reply_markup": method.reply_markup,
-                }
-            )
-            return None
-        if name == "EditMessageText":
-            self.edits.append(
-                {"text": method.text, "reply_markup": method.reply_markup}
-            )
-            return None
-        if name == "AnswerCallbackQuery":
-            self.answered += 1
-            return None
-        if name == "GetMe":
-            return User(id=42, is_bot=True, first_name="Miracle", username="miracle_bot")
-        raise AssertionError(f"Unexpected Telegram method: {name}")
-
-    async def stream_content(self, *args, **kwargs):  # pragma: no cover
-        yield b""
-
-
-@pytest.fixture(scope="module")
-def session_fake() -> FakeSession:
-    return FakeSession()
-
-
-@pytest.fixture(scope="module")
-def bot(session_fake: FakeSession) -> Bot:
-    return Bot(token="42:TEST", session=session_fake)
-
-
-@pytest.fixture(scope="module")
-def dp() -> Dispatcher:
-    """Dispatcher — один на модуль.
-
-    aiogram запрещает подключать один и тот же Router к двум Dispatcher'ам,
-    а `bot/handlers/start.py` держит роутер модульной константой. Поэтому
-    Dispatcher создаётся один раз, а между тестами сбрасывается только
-    накопленный мусор (журнал отправок и состояния FSM).
-    """
-    dispatcher = Dispatcher(storage=MemoryStorage())
-    dispatcher.include_router(start_handlers.router)
-    # bot_username обычно кладётся в workflow_data при старте polling.
-    dispatcher.workflow_data["bot_username"] = "miracle_bot"
-    return dispatcher
-
-
-@pytest.fixture(autouse=True)
-def _reset_state(session_fake: FakeSession, dp: Dispatcher):
-    session_fake.sent.clear()
-    session_fake.edits.clear()
-    session_fake.answered = 0
-    dp.fsm.storage.storage.clear()
-    yield
-
-
-def make_message(text: str, user_id: int, message_id: int = 1) -> Message:
-    return Message(
-        message_id=message_id,
-        date=datetime.now(timezone.utc),
-        chat=Chat(id=user_id, type="private"),
-        from_user=User(id=user_id, is_bot=False, first_name="Иван"),
-        text=text,
-    )
-
-
-def make_callback(data: str, user_id: int, message: Message) -> CallbackQuery:
-    return CallbackQuery(
-        id="cb-1",
-        from_user=User(id=user_id, is_bot=False, first_name="Иван"),
-        chat_instance="ci-1",
-        message=message,
-        data=data,
-    )
-
-
-async def feed_message(dp: Dispatcher, bot: Bot, text: str, user_id: int) -> None:
-    update = Update(update_id=1, message=make_message(text, user_id))
-    await dp.feed_update(bot, update)
-
-
-async def feed_callback(
-    dp: Dispatcher, bot: Bot, data: str, user_id: int, text: str = "исходное"
-) -> None:
-    callback = make_callback(data, user_id, make_message(text, user_id))
-    await dp.feed_update(bot, Update(update_id=2, callback_query=callback))
+from tests.unit.conftest import feed_callback, feed_message
 
 
 STATUS = {
@@ -268,7 +150,7 @@ async def test_callback_create_group_success_shows_owner_status(
     last = session_fake.edits[-1]["text"]
     assert "ABC1234" in last
     assert "владелец" in last
-    assert session_fake.answered == 1
+    assert len(session_fake.answered) == 1
 
 
 @pytest.mark.anyio
@@ -326,15 +208,11 @@ async def test_waiting_for_code_unknown_keeps_state(
     assert "Код не найден" in session_fake.sent[-1]["text"]
     # Состояние сохранилось: повторный ввод снова обрабатывается как код.
     key = StorageKey(bot_id=bot.id, chat_id=1007, user_id=1007)
-    assert (
-        await dp.fsm.storage.get_state(key) == "OnboardingStates:waiting_for_code"
-    )
+    assert await dp.fsm.storage.get_state(key) == "OnboardingStates:waiting_for_code"
 
 
 @pytest.mark.anyio
-async def test_leave_without_group(
-    dp, bot, session_fake, monkeypatch
-) -> None:
+async def test_leave_without_group(dp, bot, session_fake, monkeypatch) -> None:
     async def fake_get(*args, **kwargs):
         return None
 
@@ -346,9 +224,7 @@ async def test_leave_without_group(
 
 
 @pytest.mark.anyio
-async def test_leave_confirm_calls_backend(
-    dp, bot, session_fake, monkeypatch
-) -> None:
+async def test_leave_confirm_calls_backend(dp, bot, session_fake, monkeypatch) -> None:
     left_ids: list[int] = []
 
     async def fake_get(*args, **kwargs) -> dict:

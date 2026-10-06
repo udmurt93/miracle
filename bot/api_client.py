@@ -24,7 +24,15 @@ def get_client() -> httpx.AsyncClient:
     """
     global _client
     if _client is None or _client.is_closed:
-        _client = httpx.AsyncClient(base_url=settings.backend_url)
+        # trust_env=False: не пускать запросы к локальному бэкенду через системный
+        # прокси Windows (v2ray/VPN), который не умеет резолвить localhost.
+        # timeout 30s: парсинг ДЗ через Gemini занимает 5-15 секунд, дефолтные 5s
+        # приводили к httpx.ReadTimeout и заглушке «Сервис временно недоступен».
+        _client = httpx.AsyncClient(
+            base_url=settings.backend_url,
+            trust_env=False,
+            timeout=httpx.Timeout(30.0, connect=5.0),
+        )
     return _client
 
 

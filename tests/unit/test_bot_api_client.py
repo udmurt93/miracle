@@ -231,3 +231,10 @@ async def test_set_policy_and_permission_send_expected_payloads(
         "target_telegram_user_id": 2,
         "can_post": True,
     }
+
+
+def test_client_disables_trust_env() -> None:
+    """Клиент должен игнорировать системный прокси (trust_env=False) и иметь таймаут >= 30s."""
+    client = api_client.get_client()
+    assert client.trust_env is False
+    assert client.timeout.read == 30.0
