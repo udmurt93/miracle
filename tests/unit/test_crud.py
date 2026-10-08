@@ -149,6 +149,43 @@ def test_leave_group_returns_false_when_not_in_group(session: Session) -> None:
     assert crud.leave_group(session, 100500) is False
 
 
+def test_list_group_members_puts_owner_first_then_by_created_at(
+    session: Session,
+) -> None:
+    group, owner = crud.create_group(
+        session, owner_telegram_user_id=42, owner_full_name="Иван"
+    )
+    crud.join_group_by_code(session, group.invite_code, 99, "Пётр")
+    crud.join_group_by_code(session, group.invite_code, 100, "Аня")
+
+    # Владелец «вступил» позже всех — порядок всё равно начинается с него.
+    owner.created_at = datetime(2026, 1, 3, 10, 0)
+    later = session.scalar(select(User).where(User.telegram_user_id == 99))
+    earlier = session.scalar(select(User).where(User.telegram_user_id == 100))
+    assert later is not None and earlier is not None
+    later.created_at = datetime(2026, 1, 2, 10, 0)
+    earlier.created_at = datetime(2026, 1, 1, 10, 0)
+    session.flush()
+
+    members = crud.list_group_members(session, group.id)
+
+    assert [member.telegram_user_id for member in members] == [42, 100, 99]
+
+
+def test_list_group_members_is_scoped_to_group(session: Session) -> None:
+    group_a, _owner_a = crud.create_group(session, owner_telegram_user_id=1)
+    group_b, _owner_b = crud.create_group(session, owner_telegram_user_id=2)
+    crud.join_group_by_code(session, group_a.invite_code, 99, "Пётр")
+    crud.join_group_by_code(session, group_b.invite_code, 100, "Аня")
+    # Вышедший участник в составе не остаётся.
+    crud.join_group_by_code(session, group_a.invite_code, 101, "Гость")
+    crud.leave_group(session, 101)
+
+    members = crud.list_group_members(session, group_a.id)
+
+    assert [member.telegram_user_id for member in members] == [1, 99]
+
+
 def test_set_posting_policy_validation(session: Session) -> None:
     group, _owner = crud.create_group(session, owner_telegram_user_id=42)
 

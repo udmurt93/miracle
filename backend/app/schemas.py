@@ -51,6 +51,19 @@ class UserOut(BaseModel):
     created_at: datetime
 
 
+class MemberOut(BaseModel):
+    """Участник группы глазами владельца (для управления правами из бота).
+
+    can_post — фактическая возможность публиковать: у владельца она есть всегда,
+    даже если его собственный флаг сброшен.
+    """
+
+    telegram_user_id: int
+    full_name: str | None
+    is_owner: bool
+    can_post: bool
+
+
 class SetMemberPermissionRequest(BaseModel):
     requester_telegram_user_id: int
     target_telegram_user_id: int

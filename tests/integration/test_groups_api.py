@@ -149,6 +149,82 @@ def test_get_me_returns_404_without_group(client) -> None:
     assert response.status_code == 404
 
 
+def test_owner_lists_group_members_with_roles(client) -> None:
+    group = _create_group(client, 1001, "Иван")
+    _join(client, group["invite_code"], 1002, "Пётр")
+    _join(client, group["invite_code"], 1003, "Аня")
+
+    response = client.get("/groups/members", params={"telegram_user_id": 1001})
+
+    assert response.status_code == 200, response.text
+    assert response.json() == [
+        {
+            "telegram_user_id": 1001,
+            "full_name": "Иван",
+            "is_owner": True,
+            "can_post": True,
+        },
+        {
+            "telegram_user_id": 1002,
+            "full_name": "Пётр",
+            "is_owner": False,
+            "can_post": False,
+        },
+        {
+            "telegram_user_id": 1003,
+            "full_name": "Аня",
+            "is_owner": False,
+            "can_post": False,
+        },
+    ]
+
+
+def test_members_list_reflects_granted_permission(client) -> None:
+    group = _create_group(client, 1001)
+    _join(client, group["invite_code"], 1002, "Пётр")
+    granted = client.post(
+        "/groups/members/permission",
+        json={
+            "requester_telegram_user_id": 1001,
+            "target_telegram_user_id": 1002,
+            "can_post": True,
+        },
+    )
+    assert granted.status_code == 200, granted.text
+
+    response = client.get("/groups/members", params={"telegram_user_id": 1001})
+
+    assert response.status_code == 200, response.text
+    member = next(
+        item for item in response.json() if item["telegram_user_id"] == 1002
+    )
+    assert member["is_owner"] is False
+    assert member["can_post"] is True
+
+
+def test_member_cannot_list_group_members(client) -> None:
+    group = _create_group(client, 1001)
+    _join(client, group["invite_code"], 1002, "Пётр")
+
+    response = client.get("/groups/members", params={"telegram_user_id": 1002})
+
+    assert response.status_code == 403
+
+
+def test_members_list_without_group_returns_404(client) -> None:
+    client.post("/users/register", json={"telegram_user_id": 5002})
+
+    response = client.get("/groups/members", params={"telegram_user_id": 5002})
+
+    assert response.status_code == 404
+
+
+def test_members_list_unknown_user_returns_404(client) -> None:
+    response = client.get("/groups/members", params={"telegram_user_id": 999999})
+
+    assert response.status_code == 404
+
+
 def test_owner_can_grant_permission_and_member_can_then_post(
     client, monkeypatch
 ) -> None:

@@ -12,6 +12,7 @@ from backend.app.schemas import (
     GroupStatusOut,
     JoinGroupRequest,
     LeaveGroupRequest,
+    MemberOut,
     RegisterUserRequest,
     SetMemberPermissionRequest,
     SetPolicyRequest,
@@ -131,6 +132,33 @@ def leave_group_endpoint(
         )
     session.commit()
     return {"left": True}
+
+
+@router.get("/groups/members", response_model=list[MemberOut])
+def list_group_members_endpoint(
+    telegram_user_id: int,
+    session: Session = Depends(get_db),
+) -> list[MemberOut]:
+    """Состав группы: виден только её владельцу.
+
+    404 — если запросившего нет в базе или он не состоит в группе;
+    403 — если он не владелец своей группы.
+    """
+    requester = _get_user_or_404(session, telegram_user_id)
+    if requester.group_id is None:
+        raise HTTPException(status_code=404, detail="User is not in a group")
+
+    group = _require_owner(session, requester)
+    return [
+        MemberOut(
+            telegram_user_id=member.telegram_user_id,
+            full_name=member.full_name,
+            is_owner=member.id == group.owner_user_id,
+            # Фактическое право: владелец публикует всегда (см. crud.user_can_post).
+            can_post=member.can_post or member.id == group.owner_user_id,
+        )
+        for member in crud.list_group_members(session, group.id)
+    ]
 
 
 @router.post("/groups/members/permission")

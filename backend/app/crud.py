@@ -3,7 +3,7 @@ from __future__ import annotations
 import secrets
 from datetime import datetime, timedelta, timezone
 
-from sqlalchemy import select, update
+from sqlalchemy import case, select, update
 from sqlalchemy.orm import Session
 
 from backend.app.llm.schemas import ParsedHomework
@@ -156,6 +156,25 @@ def leave_group(session: Session, telegram_user_id: int) -> bool:
     user.can_post = False
     session.flush()
     return True
+
+
+def list_group_members(session: Session, group_id: int) -> list[User]:
+    """Участники группы: сначала владелец, затем остальные по времени вступления.
+
+    Порядок при одинаковом created_at добивается по id: у SQLite CURRENT_TIMESTAMP
+    секундная точность, и без этого состав был бы недетерминированным.
+    """
+    stmt = (
+        select(User)
+        .join(Group, User.group_id == Group.id)
+        .where(User.group_id == group_id)
+        .order_by(
+            case((User.id == Group.owner_user_id, 0), else_=1),
+            User.created_at.asc(),
+            User.id.asc(),
+        )
+    )
+    return list(session.scalars(stmt).all())
 
 
 def set_member_can_post(
