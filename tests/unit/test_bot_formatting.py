@@ -6,9 +6,11 @@ from datetime import date
 
 from bot.formatting import (
     DESCRIPTION_TEXT_LIMIT,
+    MEMBER_NAME_BUTTON_LIMIT,
     TEXT_LIMIT,
     format_deadline,
     format_homework_list,
+    format_members,
 )
 
 
@@ -159,3 +161,122 @@ def test_format_deadline_variants() -> None:
     assert format_deadline(date(2026, 1, 9)) == "09.01"
     assert format_deadline(None) is None
     assert format_deadline("не дата") is None
+
+
+# --- состав группы и права ---
+
+
+def _member(
+    telegram_user_id: int,
+    full_name: str | None,
+    is_owner: bool = False,
+    can_post: bool = False,
+) -> dict:
+    return {
+        "telegram_user_id": telegram_user_id,
+        "full_name": full_name,
+        "is_owner": is_owner,
+        "can_post": can_post,
+    }
+
+
+def test_members_owner_marked_and_has_no_button() -> None:
+    members = [
+        _member(1001, "Иван", is_owner=True, can_post=True),
+        _member(1002, "Пётр"),
+    ]
+
+    text, keyboard = format_members(members, "owner_only")
+
+    assert "1. Иван (владелец)" in text
+    assert "2. Пётр" in text
+    # У владельца кнопки нет: его право снять нельзя. Остаются кнопка Петра и
+    # кнопка политики.
+    labels = [row[0].text for row in keyboard.inline_keyboard]
+    assert labels == ["🚫 Пётр", "Новым участникам: разрешить добавлять"]
+    assert all("Иван" not in label for label in labels)
+
+
+def test_members_button_carries_new_permission_value() -> None:
+    members = [
+        _member(1001, "Иван", is_owner=True, can_post=True),
+        _member(1002, "Пётр", can_post=True),
+        _member(1003, "Аня", can_post=False),
+    ]
+
+    _, keyboard = format_members(members, "owner_only")
+
+    buttons = {row[0].callback_data: row[0].text for row in keyboard.inline_keyboard}
+    # Кнопка показывает текущее состояние, а callback_data — НОВОЕ значение.
+    assert buttons["perm:1002:0"] == "✅ Пётр"
+    assert buttons["perm:1003:1"] == "🚫 Аня"
+
+
+def test_members_missing_name_uses_placeholder() -> None:
+    members = [_member(1001, None, is_owner=True)]
+
+    text, keyboard = format_members(members, "owner_only")
+
+    assert "1. Участник 1001 (владелец)" in text
+    # Владелец без кнопки: в клавиатуре только кнопка политики.
+    assert len(keyboard.inline_keyboard) == 1
+
+
+def test_members_html_escaped_in_text() -> None:
+    members = [_member(1001, "<b>Иван & Co</b>", is_owner=True)]
+
+    text, _ = format_members(members, "owner_only")
+
+    assert "&lt;b&gt;Иван &amp; Co&lt;/b&gt;" in text
+    assert "<b>Иван & Co</b>" not in text
+
+
+def test_members_policy_button_and_line_for_owner_only() -> None:
+    members = [_member(1001, "Иван", is_owner=True, can_post=True)]
+
+    text, keyboard = format_members(members, "owner_only")
+
+    assert "Новые участники сразу могут добавлять задания: нет" in text
+    policy_button = keyboard.inline_keyboard[-1][0]
+    assert policy_button.text == "Новым участникам: разрешить добавлять"
+    assert policy_button.callback_data == "policy:everyone"
+
+
+def test_members_policy_button_and_line_for_everyone() -> None:
+    members = [_member(1001, "Иван", is_owner=True, can_post=True)]
+
+    text, keyboard = format_members(members, "everyone")
+
+    assert "Новые участники сразу могут добавлять задания: да" in text
+    policy_button = keyboard.inline_keyboard[-1][0]
+    assert policy_button.text == "Новым участникам: запретить"
+    assert policy_button.callback_data == "policy:owner_only"
+
+
+def test_members_limit_truncates_and_shows_counter() -> None:
+    members = [_member(1001, "Иван", is_owner=True, can_post=True)] + [
+        _member(2000 + index, f"Участник {index}") for index in range(1, 5)
+    ]
+
+    text, keyboard = format_members(members, "owner_only", limit=2)
+
+    assert "1. Иван (владелец)" in text
+    assert "2. Участник 1" in text
+    assert "Участник 2" not in text
+    assert "Показаны первые 2 из 5" in text
+    # Показаны владелец и «Участник 1»; кнопка есть только у второго,
+    # плюс кнопка политики.
+    assert len(keyboard.inline_keyboard) == 2
+
+
+def test_members_long_name_truncated_in_button_only() -> None:
+    long_name = "И" * 100
+    members = [_member(1001, "Иван", is_owner=True), _member(1002, long_name)]
+
+    text, keyboard = format_members(members, "owner_only")
+
+    # В тексте имя целиком, в подписи кнопки — обрезано.
+    assert long_name in text
+    button_label = keyboard.inline_keyboard[0][0].text
+    assert button_label.endswith("…")
+    assert len(button_label) <= MEMBER_NAME_BUTTON_LIMIT + 3

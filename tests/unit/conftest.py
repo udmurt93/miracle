@@ -6,7 +6,7 @@
 поэтому фильтры, FSM и регистрация роутеров проверяются как в продакшене.
 
 aiogram запрещает привязывать один `Router` к двум `Dispatcher`'ам, а роутеры —
-модульные константы. Поэтому единый `dp` (scope="session") с обоими роутерами
+модульные константы. Поэтому единый `dp` (scope="session") со всеми роутерами
 собирается здесь, а не в отдельных тест-модулях.
 """
 
@@ -22,6 +22,7 @@ from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import CallbackQuery, Chat, Message, Update, User
 
 from bot.handlers import homework as homework_handlers
+from bot.handlers import members as members_handlers
 from bot.handlers import start as start_handlers
 
 
@@ -42,6 +43,8 @@ class FakeSession(BaseSession):
         self.answered: list[dict] = []
         # Если задано, EditMessageText падает с TelegramBadRequest(text).
         self.edit_error: str | None = None
+        # Если задано, SendMessage падает с TelegramBadRequest(text).
+        self.send_error: str | None = None
 
     async def close(self) -> None:  # pragma: no cover — в тестах не зовётся
         pass
@@ -49,6 +52,8 @@ class FakeSession(BaseSession):
     async def make_request(self, bot, method, timeout=None):
         name = type(method).__name__
         if name == "SendMessage":
+            if self.send_error is not None:
+                raise TelegramBadRequest(method=method, message=self.send_error)
             self.sent.append(
                 {
                     "chat_id": method.chat_id,
@@ -99,15 +104,16 @@ def bot(session_fake: FakeSession) -> Bot:
 
 @pytest.fixture(scope="session")
 def dp() -> Dispatcher:
-    """Единый Dispatcher с обоими роутерами в продакшен-порядке.
+    """Единый Dispatcher со всеми роутерами в продакшен-порядке.
 
     Один на всю сессию: aiogram запрещает привязывать один и тот же `Router`
     (а он модульная константа) к разным `Dispatcher`. Порядок повторяет
-    `bot/main.py`: сначала онбординг, затем приём ДЗ.
+    `bot/main.py`: сначала онбординг, затем приём ДЗ, затем управление группой.
     """
     dispatcher = Dispatcher(storage=MemoryStorage())
     dispatcher.include_router(start_handlers.router)
     dispatcher.include_router(homework_handlers.router)
+    dispatcher.include_router(members_handlers.router)
     # bot_username обычно кладётся в workflow_data при старте polling.
     dispatcher.workflow_data["bot_username"] = "miracle_bot"
     return dispatcher

@@ -197,6 +197,29 @@ async def test_list_homework_none_on_404_and_list_on_200(
 
 
 @pytest.mark.anyio
+async def test_list_members_none_on_404_and_403_propagates(
+    fake_http: _Recorder,
+) -> None:
+    fake_http.queue(_json_response(404, {"detail": "User is not in a group"}))
+    fake_http.queue(_json_response(200, [{"telegram_user_id": 1, "is_owner": True}]))
+    fake_http.queue(_json_response(403, {"detail": "Only the group owner can do this"}))
+
+    assert await api_client.list_members(555) is None
+    assert await api_client.list_members(555) == [
+        {"telegram_user_id": 1, "is_owner": True}
+    ]
+    # 403 (не владелец) — это ошибка для хендлера, а не «пустой список».
+    with pytest.raises(ApiError) as exc_info:
+        await api_client.list_members(555)
+    assert exc_info.value.status_code == 403
+
+    call = fake_http.calls[0]
+    assert call["method"] == "GET"
+    assert call["url"] == "/groups/members"
+    assert call["kwargs"]["params"] == {"telegram_user_id": 555}
+
+
+@pytest.mark.anyio
 async def test_toggle_completion_posts_to_item_path(fake_http: _Recorder) -> None:
     fake_http.queue(_json_response(200, {"completed": True}))
 

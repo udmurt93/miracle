@@ -1,4 +1,4 @@
-"""Чистое форматирование списка ДЗ для Telegram.
+"""Чистое форматирование сообщений бота для Telegram.
 
 Никаких обращений к бэкенду и Telegram: функции принимают уже полученные
 данные и возвращают готовый HTML-текст и клавиатуру. Вынесено отдельно,
@@ -6,7 +6,8 @@
 
 Формат ответа бэкенда (`HomeworkOut`): id, subject, description, deadline,
 needs_clarification, clarification_question, created_at, completed_by,
-is_duplicate.
+is_duplicate. Для состава группы — `MemberOut`: telegram_user_id, full_name,
+is_owner, can_post.
 """
 
 from __future__ import annotations
@@ -26,6 +27,14 @@ TEXT_LIMIT = 4096
 DESCRIPTION_TEXT_LIMIT = 100
 DESCRIPTION_BUTTON_LIMIT = 30
 ELLIPSIS = "…"
+
+# Политика публикации: значения совпадают с бэкендом (crud.POSTING_POLICY_*).
+POSTING_POLICY_OWNER_ONLY = "owner_only"
+POSTING_POLICY_EVERYONE = "everyone"
+
+# Список участников: заголовок и лимит длины имени в подписи кнопки.
+MEMBER_LIST_HEADER = "Участники группы"
+MEMBER_NAME_BUTTON_LIMIT = 30
 
 
 def _truncate(text: str, limit: int) -> str:
@@ -158,3 +167,75 @@ def format_homework_list(
         if len(text) <= TEXT_LIMIT or shown <= 1:
             return text, keyboard
         shown -= 1
+
+
+def format_members(
+    members: list[dict],
+    posting_policy: str,
+    limit: int = 30,
+) -> tuple[str, InlineKeyboardMarkup]:
+    """Собрать список участников группы и клавиатуру управления правами.
+
+    `members` — ответ бэкенда (`MemberOut`): telegram_user_id, full_name,
+    is_owner, can_post. Клавиатура непустая всегда: внизу кнопка смены
+    политики для новых участников. У владельца кнопки нет — его собственное
+    право публикации снять нельзя. Если участников больше `limit`, показываем
+    первых `limit` и подписываем, сколько всего.
+    """
+    total = len(members)
+    shown = max(0, min(total, limit))
+
+    lines: list[str] = [f"<b>{MEMBER_LIST_HEADER}</b>"]
+    rows: list[list[InlineKeyboardButton]] = []
+
+    for number, member in enumerate(members[:shown], start=1):
+        telegram_user_id = member["telegram_user_id"]
+        # Имя приходит из Telegram, поэтому экранируем его для HTML.
+        raw_name = member.get("full_name") or f"Участник {telegram_user_id}"
+        is_owner = bool(member.get("is_owner"))
+
+        line = f"{number}. {_escape(raw_name)}"
+        if is_owner:
+            lines.append(f"{line} (владелец)")
+            continue
+        lines.append(line)
+
+        can_post = bool(member.get("can_post"))
+        marker = "✅" if can_post else "🚫"
+        # В подписи кнопки имя не экранируем: Telegram не разбирает HTML в
+        # тексте инлайн-кнопок, и «&amp;» показался бы пользователю буквально.
+        button_name = _truncate(raw_name, MEMBER_NAME_BUTTON_LIMIT)
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=f"{marker} {button_name}",
+                    # callback_data несёт НОВОЕ значение права, а не текущее.
+                    callback_data=f"perm:{telegram_user_id}:{0 if can_post else 1}",
+                )
+            ]
+        )
+
+    if shown < total:
+        lines.append("")
+        lines.append(f"Показаны первые {shown} из {total}")
+
+    if posting_policy == POSTING_POLICY_EVERYONE:
+        policy_text = "Новым участникам: запретить"
+        policy_value = POSTING_POLICY_OWNER_ONLY
+    else:
+        policy_text = "Новым участникам: разрешить добавлять"
+        policy_value = POSTING_POLICY_EVERYONE
+
+    can_add = "да" if posting_policy == POSTING_POLICY_EVERYONE else "нет"
+    lines.append("")
+    lines.append(f"Новые участники сразу могут добавлять задания: {can_add}")
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text=policy_text,
+                callback_data=f"policy:{policy_value}",
+            )
+        ]
+    )
+
+    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)

@@ -156,6 +156,23 @@ async def leave_group(telegram_user_id: int) -> bool:
     return response.status_code == 200
 
 
+async def list_members(telegram_user_id: int) -> list[dict] | None:
+    """GET /groups/members — состав группы; None, если юзера нет в группе.
+
+    ApiError 403 (запросивший не владелец) пробрасывается как есть: хендлер
+    сам решает, что показать.
+    """
+    response = await _request(
+        "GET",
+        "/groups/members",
+        params={"telegram_user_id": telegram_user_id},
+        allowed_statuses=(404,),
+    )
+    if response.status_code == 404:
+        return None
+    return response.json()
+
+
 async def set_member_permission(
     requester_id: int, target_id: int, can_post: bool
 ) -> dict:
