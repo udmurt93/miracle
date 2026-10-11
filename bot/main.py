@@ -3,31 +3,78 @@ import logging
 
 from aiogram import Bot, Dispatcher
 from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.types import BotCommand, BotCommandScopeAllPrivateChats
 
+from bot import api_client
 from bot.config import settings
+from bot.handlers import errors as errors_handlers
 from bot.handlers import homework as homework_handlers
 from bot.handlers import members as members_handlers
 from bot.handlers import start as start_handlers
 
-logging.basicConfig(level=logging.INFO)
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
+)
 logger = logging.getLogger("miracle.bot")
 
 # FSM нужен для онбординга (ожидание инвайт-кода текстом).
 dp = Dispatcher(storage=MemoryStorage())
+
+# Роутер ошибок подключается первым: у ошибок отдельный канал (они не
+# конкурируют с обычными хендлерами за апдейты), но первым он идёт, чтобы его
+# обработчик рассматривался раньше прочих обработчиков ошибок.
+dp.include_router(errors_handlers.router)
+# Порядок важен: онбординг-команды перехватываются первыми, затем управление
+# группой, затем приём ДЗ (у него broad-хендлер свободного текста).
 dp.include_router(start_handlers.router)
-dp.include_router(homework_handlers.router)
-# Управление группой: команда /members и колбэки прав/политики.
 dp.include_router(members_handlers.router)
+dp.include_router(homework_handlers.router)
+
+# Команды в меню Telegram (кнопка «/»).
+BOT_COMMANDS = [
+    BotCommand(command="start", description="Начало"),
+    BotCommand(command="list", description="Список заданий"),
+    BotCommand(command="leave", description="Выйти из группы"),
+    BotCommand(command="members", description="Участники и права"),
+]
+
+
+async def setup_bot_commands(bot: Bot) -> None:
+    """Опубликовать список команд бота — только для личных чатов."""
+    await bot.set_my_commands(BOT_COMMANDS, scope=BotCommandScopeAllPrivateChats())
 
 
 async def main() -> None:
     if not settings.telegram_bot_token:
         raise RuntimeError("TELEGRAM_BOT_TOKEN is not set")
+
     bot = Bot(token=settings.telegram_bot_token)
-    me = await bot.get_me()
-    logger.info("Starting Miracle bot as @%s", me.username)
-    # bot_username прокидывается в хендлеры для сборки deep-link ссылок.
-    await dp.start_polling(bot, bot_username=me.username)
+    try:
+        me = await bot.get_me()
+        logger.info("Starting Miracle bot as @%s", me.username)
+
+        if await api_client.ping_backend():
+            logger.info("Backend is reachable at %s", settings.backend_url)
+        else:
+            # Не падаем: бэкенд может подняться позже, а конкретный запрос
+            # ответит пользователю понятной ошибкой.
+            logger.warning(
+                "Backend at %s is not reachable; will retry on demand",
+                settings.backend_url,
+            )
+
+        await setup_bot_commands(bot)
+        # bot_username прокидывается в хендлеры для сборки deep-link ссылок.
+        await dp.start_polling(
+            bot,
+            bot_username=me.username,
+            allowed_updates=dp.resolve_used_update_types(),
+        )
+    finally:
+        # Останавливаем общий httpx-клиент бэкенда и сессию Telegram.
+        await api_client.close_client()
+        await bot.session.close()
 
 
 if __name__ == "__main__":

@@ -348,11 +348,15 @@ async def test_toggle_ignores_message_not_modified(
 
 
 @pytest.mark.anyio
-async def test_toggle_propagates_other_bad_request(
+async def test_toggle_unexpected_bad_request_goes_to_global_handler(
     dp, bot, session_fake, monkeypatch
 ) -> None:
-    """Прочие TelegramBadRequest не глотаем — они должны прорваться наружу."""
-    from aiogram.exceptions import TelegramBadRequest
+    """Неожиданный TelegramBadRequest ловит глобальный обработчик (errors.py).
+
+    Сам хендлер отметки его не глотает (глотается только «message is not
+    modified»), поэтому проверяем, что до пользователя доходит общий текст
+    ошибки, а наружу ничего не летит.
+    """
 
     async def fake_toggle(*args, **kwargs) -> dict:
         return {"completed": True}
@@ -363,8 +367,14 @@ async def test_toggle_propagates_other_bad_request(
     _patch(monkeypatch, toggle_completion=fake_toggle, list_homework=fake_list)
 
     session_fake.edit_error = "Bad Request: chat not found"
-    with pytest.raises(TelegramBadRequest):
-        await feed_callback(dp, bot, "toggle:7", 2107)
+    await feed_callback(dp, bot, "toggle:7", 2107)
+
+    # Сначала — обычный ответ колбэка, затем сообщение от обработчика ошибок.
+    assert session_fake.answered[0]["text"] == "Отмечено ✅"
+    assert (
+        session_fake.answered[-1]["text"] == "Что-то пошло не так, попробуйте позже"
+    )
+    assert session_fake.answered[-1]["show_alert"] is True
 
 
 @pytest.mark.anyio

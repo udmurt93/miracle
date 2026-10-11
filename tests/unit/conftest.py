@@ -6,8 +6,8 @@
 поэтому фильтры, FSM и регистрация роутеров проверяются как в продакшене.
 
 aiogram запрещает привязывать один `Router` к двум `Dispatcher`'ам, а роутеры —
-модульные константы. Поэтому единый `dp` (scope="session") со всеми роутерами
-собирается здесь, а не в отдельных тест-модулях.
+модульные константы. Поэтому тесты используют тот же `Dispatcher`, что собирает
+`bot/main.py` (см. фикстуру `dp`), а не собственную копию.
 """
 
 from __future__ import annotations
@@ -18,12 +18,9 @@ import pytest
 from aiogram import Bot, Dispatcher
 from aiogram.client.session.base import BaseSession
 from aiogram.exceptions import TelegramBadRequest
-from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import CallbackQuery, Chat, Message, Update, User
 
-from bot.handlers import homework as homework_handlers
-from bot.handlers import members as members_handlers
-from bot.handlers import start as start_handlers
+from bot import main as bot_main
 
 
 @pytest.fixture
@@ -41,16 +38,24 @@ class FakeSession(BaseSession):
         self.edits: list[dict] = []
         self.actions: list[dict] = []
         self.answered: list[dict] = []
+        self.commands: list[dict] = []
+        # True после close(): проверяется в тестах остановки бота.
+        self.closed = False
         # Если задано, EditMessageText падает с TelegramBadRequest(text).
         self.edit_error: str | None = None
         # Если задано, SendMessage падает с TelegramBadRequest(text).
         self.send_error: str | None = None
 
-    async def close(self) -> None:  # pragma: no cover — в тестах не зовётся
-        pass
+    async def close(self) -> None:
+        self.closed = True
 
     async def make_request(self, bot, method, timeout=None):
         name = type(method).__name__
+        if name == "SetMyCommands":
+            self.commands.append(
+                {"commands": method.commands, "scope": method.scope}
+            )
+            return None
         if name == "SendMessage":
             if self.send_error is not None:
                 raise TelegramBadRequest(method=method, message=self.send_error)
@@ -104,19 +109,16 @@ def bot(session_fake: FakeSession) -> Bot:
 
 @pytest.fixture(scope="session")
 def dp() -> Dispatcher:
-    """Единый Dispatcher со всеми роутерами в продакшен-порядке.
+    """Боевой Dispatcher бота — ровно тот, что собирает `bot/main.py`.
 
-    Один на всю сессию: aiogram запрещает привязывать один и тот же `Router`
-    (а он модульная константа) к разным `Dispatcher`. Порядок повторяет
-    `bot/main.py`: сначала онбординг, затем приём ДЗ, затем управление группой.
+    Собственную копию собрать нельзя: aiogram запрещает привязывать один и тот
+    же `Router` (а он модульная константа) к двум `Dispatcher`'ам, и `bot.main`
+    при импорте уже привязывает их к своему. Заодно тесты идут через настоящую
+    сборку роутеров, включая глобальный обработчик ошибок.
     """
-    dispatcher = Dispatcher(storage=MemoryStorage())
-    dispatcher.include_router(start_handlers.router)
-    dispatcher.include_router(homework_handlers.router)
-    dispatcher.include_router(members_handlers.router)
     # bot_username обычно кладётся в workflow_data при старте polling.
-    dispatcher.workflow_data["bot_username"] = "miracle_bot"
-    return dispatcher
+    bot_main.dp.workflow_data["bot_username"] = "miracle_bot"
+    return bot_main.dp
 
 
 @pytest.fixture(autouse=True)

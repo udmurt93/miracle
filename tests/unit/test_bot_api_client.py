@@ -39,16 +39,23 @@ class _Recorder:
 
     def __init__(self) -> None:
         self.calls: list[dict] = []
-        self._responses: list[httpx.Response] = []
+        self._responses: list[httpx.Response | Exception] = []
 
     def queue(self, response: httpx.Response) -> None:
         self._responses.append(response)
+
+    def queue_error(self, error: Exception) -> None:
+        """Следующий запрос упадёт этой ошибкой (имитация сетевого сбоя)."""
+        self._responses.append(error)
 
     def handle(self, method: str, url: str, kwargs: dict) -> httpx.Response:
         self.calls.append({"method": method, "url": url, "kwargs": kwargs})
         if not self._responses:
             raise AssertionError(f"Не подготовлен ответ для {method} {url}")
-        return self._responses.pop(0)
+        result = self._responses.pop(0)
+        if isinstance(result, Exception):
+            raise result
+        return result
 
 
 @pytest.fixture
@@ -261,3 +268,29 @@ def test_client_disables_trust_env() -> None:
     client = api_client.get_client()
     assert client.trust_env is False
     assert client.timeout.read == 30.0
+
+
+@pytest.mark.anyio
+async def test_ping_backend_true_on_200(fake_http: _Recorder) -> None:
+    fake_http.queue(_json_response(200, {"status": "ok"}))
+
+    assert await api_client.ping_backend() is True
+
+    call = fake_http.calls[0]
+    assert call["method"] == "GET"
+    assert call["url"] == "/health"
+
+
+@pytest.mark.anyio
+async def test_ping_backend_false_on_network_error(fake_http: _Recorder) -> None:
+    """Недоступный бэкенд — это False, а не исключение: бот должен стартовать."""
+    fake_http.queue_error(httpx.ConnectError("connection refused"))
+
+    assert await api_client.ping_backend() is False
+
+
+@pytest.mark.anyio
+async def test_ping_backend_false_on_server_error(fake_http: _Recorder) -> None:
+    fake_http.queue(_json_response(500, text="Internal Server Error"))
+
+    assert await api_client.ping_backend() is False

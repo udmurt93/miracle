@@ -126,7 +126,10 @@ def _render(
             lines.append(line)
 
             marker = "↩️" if completed else "✅"
-            button_label = _escape(_truncate(raw_description, DESCRIPTION_BUTTON_LIMIT))
+            # В подписи кнопки HTML не экранируем: Telegram не разбирает
+            # разметку в тексте инлайн-кнопок, поэтому «&amp;» показался бы
+            # пользователю буквально.
+            button_label = _truncate(raw_description, DESCRIPTION_BUTTON_LIMIT)
             rows.append(
                 [
                     InlineKeyboardButton(

@@ -94,6 +94,19 @@ async def _request(
     return response
 
 
+async def ping_backend() -> bool:
+    """GET /health — True, если бэкенд отвечает.
+
+    Это проверка на старте бота: и сетевая ошибка, и любой не-2xx ответ дают
+    False, чтобы недоступный бэкенд не мешал боту запуститься.
+    """
+    try:
+        response = await get_client().get("/health")
+    except httpx.HTTPError:
+        return False
+    return response.is_success
+
+
 async def register_user(telegram_user_id: int, full_name: str | None = None) -> dict:
     """POST /users/register — создать/обновить пользователя без группы."""
     response = await _request(

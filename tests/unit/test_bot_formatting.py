@@ -112,8 +112,9 @@ def test_html_escaped_in_subject_and_description() -> None:
 
     assert "<b>&lt;b&gt;&amp;x&lt;/b&gt;</b>" in text
     assert "5 &lt; 6 &amp; 7 &gt; 3" in text
-    # В подписи кнопки тоже нет сырого HTML.
-    assert "<" not in keyboard.inline_keyboard[0][0].text
+    # Текст инлайн-кнопки Telegram не разбирает как HTML, поэтому подпись
+    # получает сырое описание: иначе «&amp;» показывался бы буквально.
+    assert keyboard.inline_keyboard[0][0].text == "✅ 1. 5 < 6 & 7 > 3"
 
 
 def test_limit_truncates_and_shows_counter() -> None:
