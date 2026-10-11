@@ -17,6 +17,7 @@ from datetime import datetime, timezone
 import pytest
 from aiogram import Bot, Dispatcher
 from aiogram.client.session.base import BaseSession
+from aiogram.enums import ChatType
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import CallbackQuery, Chat, Message, Update, User
 
@@ -45,6 +46,10 @@ class FakeSession(BaseSession):
         self.edit_error: str | None = None
         # Если задано, SendMessage падает с TelegramBadRequest(text).
         self.send_error: str | None = None
+        # id для следующих отправленных сообщений: как в Telegram, у каждого
+        # сообщения он свой. Нужен там, где код различает сообщения (кнопки
+        # подтверждения ДЗ привязаны к конкретному предпросмотру).
+        self.next_message_id = 1
 
     async def close(self) -> None:
         self.closed = True
@@ -59,15 +64,25 @@ class FakeSession(BaseSession):
         if name == "SendMessage":
             if self.send_error is not None:
                 raise TelegramBadRequest(method=method, message=self.send_error)
+            # Настоящий Telegram отвечает объектом Message — заглушка тоже,
+            # иначе код не смог бы узнать id отправленного сообщения.
+            sent_message = Message(
+                message_id=self.next_message_id,
+                date=datetime.now(timezone.utc),
+                chat=Chat(id=method.chat_id, type=ChatType.PRIVATE),
+                text=method.text,
+            )
+            self.next_message_id += 1
             self.sent.append(
                 {
+                    "message_id": sent_message.message_id,
                     "chat_id": method.chat_id,
                     "text": method.text,
                     "reply_markup": method.reply_markup,
                     "parse_mode": method.parse_mode,
                 }
             )
-            return None
+            return sent_message
         if name == "EditMessageText":
             if self.edit_error is not None:
                 raise TelegramBadRequest(method=method, message=self.edit_error)
@@ -182,6 +197,15 @@ async def feed_callback(
     user_id: int,
     text: str = "исходное",
     update_id: int = 2,
+    message_id: int = 1,
 ) -> None:
-    callback = make_callback(data, user_id, make_message(text, user_id))
+    """Скормить диспетчеру нажатие кнопки.
+
+    `message_id` — сообщение, к которому привязана кнопка. По умолчанию 1, но
+    там, где код сверяет сообщение с сохранённым (кнопки подтверждения ДЗ),
+    нужно передавать реальный id предпросмотра из `session_fake.sent`.
+    """
+    callback = make_callback(
+        data, user_id, make_message(text, user_id, message_id=message_id)
+    )
     await dp.feed_update(bot, Update(update_id=update_id, callback_query=callback))

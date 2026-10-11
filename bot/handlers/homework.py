@@ -11,6 +11,12 @@
 (`StateFilter(None)`) — новое задание; текст в `waiting_for_clarification` —
 уточнение к текущему черновику. В `confirming` текст не обрабатывается вообще:
 там ждём нажатия кнопки.
+
+Кнопки подтверждения привязаны к конкретному сообщению-предпросмотру: его id
+лежит в FSM (`draft_message_id`). После повторного разбора предыдущий предпросмотр
+остаётся в чате с живыми на вид кнопками, и без такой привязки нажатие на них
+сработало бы по НОВОМУ черновику. Число раундов уточнения ограничено
+`MAX_CLARIFICATION_ROUNDS`.
 """
 
 from __future__ import annotations
@@ -44,6 +50,14 @@ GENERIC_ERROR_TEXT = "Что-то пошло не так. Попробуйте �
 STALE_CONFIRMATION_TEXT = "Это подтверждение устарело, отправьте задание заново"
 CLARIFICATION_PROMPT_TEXT = "Напишите уточнение: предмет, дату или что уточнить."
 CANCELLED_TEXT = "Отменено, задание не записано"
+CLARIFICATION_LIMIT_TEXT = (
+    "Слишком много уточнений. Подтвердите черновик или отправьте задание заново."
+)
+
+# Сколько раундов уточнения допускаем на один черновик. Каждый раунд — это
+# повторный разбор в LLM, а в промпт уходит исходный текст плюс ВЕСЬ список
+# уточнений, поэтому без предела пользователь мог бы гонять «Уточнить» вечно.
+MAX_CLARIFICATION_ROUNDS = 5
 
 
 async def _is_not_command(message: Message) -> bool:
@@ -138,6 +152,22 @@ async def _edit_message(callback: CallbackQuery, text: str) -> None:
             raise
 
 
+def _is_current_draft_message(callback: CallbackQuery, data: dict) -> bool:
+    """Нажата ли кнопка на сообщении актуального черновика.
+
+    Предыдущий предпросмотр остаётся в чате вместе с кнопками, поэтому сверяем
+    id сообщения с сохранённым в FSM: иначе «✅ Всё верно» на старом сообщении
+    сохранило бы (а «❌ Отменить» — отменило) новый черновик, которого на этом
+    сообщении пользователь не видел.
+    """
+    draft_message_id = data.get("draft_message_id")
+    if draft_message_id is None or callback.message is None:
+        # Сохранённого id нет (состояние выставлено не этим кодом) или
+        # сообщение недоступно — не мешаем нажатию.
+        return True
+    return callback.message.message_id == draft_message_id
+
+
 async def _start_draft(
     message: Message,
     state: FSMContext,
@@ -149,6 +179,9 @@ async def _start_draft(
     Состояние выставляется ТОЛЬКО при успешном разборе. При ошибке состояние
     сбрасывается: иначе после неудачного уточнения пользователь залип бы в
     `waiting_for_clarification`, а черновика для подтверждения у него нет.
+    Предпросмотр отправляется до записи состояния: id этого сообщения хранится
+    в FSM (`draft_message_id`) и отличает кнопки актуального черновика от кнопок
+    предыдущего.
     """
     await message.bot.send_chat_action(message.chat.id, ChatAction.TYPING)
     try:
@@ -170,16 +203,20 @@ async def _start_draft(
         await message.answer(GENERIC_ERROR_TEXT)
         return
 
+    # Сообщение отправляем ДО записи состояния: его id нужен, чтобы отличать
+    # кнопки актуального предпросмотра от кнопок предыдущего. Заодно падение
+    # отправки не оставит пользователя в `confirming` без предпросмотра.
+    sent = await message.answer(
+        format_homework_draft(draft),
+        parse_mode="HTML",
+        reply_markup=homework_confirmation_keyboard(),
+    )
     await state.set_state(HomeworkStates.confirming)
     await state.update_data(
         raw_text=raw_text,
         clarifications=clarifications,
         draft=draft,
-    )
-    await message.answer(
-        format_homework_draft(draft),
-        parse_mode="HTML",
-        reply_markup=homework_confirmation_keyboard(),
+        draft_message_id=sent.message_id,
     )
 
 
@@ -263,7 +300,12 @@ async def handle_homework_text(message: Message, state: FSMContext) -> None:
     _is_not_command,
 )
 async def handle_clarification_text(message: Message, state: FSMContext) -> None:
-    """Уточнение к черновику: переразбираем исходный текст вместе с уточнениями."""
+    """Уточнение к черновику: переразбираем исходный текст вместе с уточнениями.
+
+    Предел `MAX_CLARIFICATION_ROUNDS` проверяется на входе в это состояние
+    (`hw:clarify`) — это единственный способ в него попасть, поэтому здесь
+    список уточнений не может вырасти выше предела.
+    """
     text = (message.text or "").strip()
     if not text:
         return
@@ -301,9 +343,20 @@ async def handle_homework_callback(callback: CallbackQuery, state: FSMContext) -
         await callback.answer(STALE_CONFIRMATION_TEXT, show_alert=True)
         return
 
+    if not _is_current_draft_message(callback, data):
+        # Кнопка нажата на предыдущем предпросмотре (бот уже прислал новый).
+        await callback.answer(STALE_CONFIRMATION_TEXT, show_alert=True)
+        return
+
     if action == "confirm":
         await _confirm_draft(callback, state, draft, raw_text)
     elif action == "clarify":
+        clarifications = data.get("clarifications") or []
+        if len(clarifications) >= MAX_CLARIFICATION_ROUNDS:
+            # Черновик не трогаем: подтвердить его всё ещё можно, а вот новый
+            # раунд уточнения не начинаем — иначе промпт растёт без предела.
+            await callback.answer(CLARIFICATION_LIMIT_TEXT, show_alert=True)
+            return
         await state.set_state(HomeworkStates.waiting_for_clarification)
         await callback.answer()
         await callback.message.answer(CLARIFICATION_PROMPT_TEXT)

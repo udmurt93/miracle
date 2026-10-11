@@ -15,6 +15,7 @@ from aiogram.fsm.storage.base import StorageKey
 
 from bot import api_client
 from bot.api_client import ApiError
+from bot.handlers.homework import CLARIFICATION_LIMIT_TEXT, MAX_CLARIFICATION_ROUNDS
 from bot.states import HomeworkStates
 from tests.unit.conftest import feed_callback, feed_message
 
@@ -74,6 +75,16 @@ def _buttons(markup) -> list[str]:
         for row in markup.inline_keyboard
         for button in row
     ]
+
+
+def _draft_message_id(session_fake) -> int:
+    """id последнего отправленного ботом сообщения — на нём и живут кнопки.
+
+    Кнопки подтверждения привязаны к конкретному предпросмотру, поэтому нажимать
+    их в тестах нужно «на том же сообщении», иначе сработает защита от устаревших
+    кнопок (см. `_is_current_draft_message`).
+    """
+    return session_fake.sent[-1]["message_id"]
 
 
 @pytest.fixture
@@ -188,7 +199,9 @@ async def test_confirm_saves_draft_fields_and_clears_state(
     _draft_calls, save_calls = draft_and_save
 
     await feed_message(dp, bot, "матан №5", 2005)
-    await feed_callback(dp, bot, "hw:confirm", 2005)
+    await feed_callback(
+        dp, bot, "hw:confirm", 2005, message_id=_draft_message_id(session_fake)
+    )
 
     assert save_calls == [
         (2005, "матан №5", "Математика", "№5, стр. 12", "2026-10-05", None)
@@ -215,7 +228,9 @@ async def test_confirm_reports_existing_homework(
     _patch(monkeypatch, draft_homework=fake_draft, save_homework=fake_save)
 
     await feed_message(dp, bot, "матан №5", 2006)
-    await feed_callback(dp, bot, "hw:confirm", 2006)
+    await feed_callback(
+        dp, bot, "hw:confirm", 2006, message_id=_draft_message_id(session_fake)
+    )
 
     assert (
         session_fake.edits[-1]["text"]
@@ -244,7 +259,9 @@ async def test_confirm_forwards_duplicate_of_id_from_draft(
     _patch(monkeypatch, draft_homework=fake_draft, save_homework=fake_save)
 
     await feed_message(dp, bot, "матан №5", 2007)
-    await feed_callback(dp, bot, "hw:confirm", 2007)
+    await feed_callback(
+        dp, bot, "hw:confirm", 2007, message_id=_draft_message_id(session_fake)
+    )
 
     assert saved[0][5] == 99
 
@@ -259,7 +276,9 @@ async def test_clarify_asks_and_reparses_with_original_text(
     draft_calls, save_calls = draft_and_save
 
     await feed_message(dp, bot, "стр 5", 2008)
-    await feed_callback(dp, bot, "hw:clarify", 2008)
+    await feed_callback(
+        dp, bot, "hw:clarify", 2008, message_id=_draft_message_id(session_fake)
+    )
 
     assert (
         session_fake.sent[-1]["text"]
@@ -287,9 +306,18 @@ async def test_clarifications_accumulate_across_rounds(
     draft_calls, _save_calls = draft_and_save
 
     await feed_message(dp, bot, "стр 5", 2009)
-    await feed_callback(dp, bot, "hw:clarify", 2009)
+    await feed_callback(
+        dp, bot, "hw:clarify", 2009, message_id=_draft_message_id(session_fake)
+    )
     await feed_message(dp, bot, "это математика", 2009, update_id=3)
-    await feed_callback(dp, bot, "hw:clarify", 2009, update_id=4)
+    await feed_callback(
+        dp,
+        bot,
+        "hw:clarify",
+        2009,
+        update_id=4,
+        message_id=_draft_message_id(session_fake),
+    )
     await feed_message(dp, bot, "до пятницы", 2009, update_id=5)
 
     assert draft_calls[-1] == (
@@ -315,7 +343,9 @@ async def test_draft_error_during_clarification_does_not_stick(
     _patch(monkeypatch, draft_homework=fake_draft)
 
     await feed_message(dp, bot, "стр 5", 2010)
-    await feed_callback(dp, bot, "hw:clarify", 2010)
+    await feed_callback(
+        dp, bot, "hw:clarify", 2010, message_id=_draft_message_id(session_fake)
+    )
     await feed_message(dp, bot, "это математика", 2010, update_id=3)
 
     assert "Сервис временно недоступен" in session_fake.sent[-1]["text"]
@@ -332,7 +362,9 @@ async def test_cancel_clears_state_and_saves_nothing(
     _draft_calls, save_calls = draft_and_save
 
     await feed_message(dp, bot, "матан №5", 2011)
-    await feed_callback(dp, bot, "hw:cancel", 2011)
+    await feed_callback(
+        dp, bot, "hw:cancel", 2011, message_id=_draft_message_id(session_fake)
+    )
 
     assert save_calls == []
     assert await _state(dp, bot, 2011) is None
@@ -340,7 +372,7 @@ async def test_cancel_clears_state_and_saves_nothing(
     assert session_fake.edits[-1]["reply_markup"].inline_keyboard == []
 
 
-# --- устаревшая кнопка ---
+# --- устаревшие кнопки ---
 
 
 @pytest.mark.anyio
@@ -348,7 +380,10 @@ async def test_cancel_clears_state_and_saves_nothing(
 async def test_stale_button_shows_alert(
     dp, bot, session_fake, draft_and_save, action: str
 ) -> None:
-    """Кнопка без черновика в FSM (бот перезапускался) — только алерт."""
+    """Кнопка без черновика в FSM (бот перезапускался) — только алерт.
+
+    Предпросмотра в этом тесте нет вообще, поэтому id сообщения не важен.
+    """
     _draft_calls, save_calls = draft_and_save
 
     await feed_callback(dp, bot, f"hw:{action}", 2012)
@@ -360,6 +395,110 @@ async def test_stale_button_shows_alert(
     assert session_fake.answered[-1]["show_alert"] is True
     assert session_fake.edits == []
     assert save_calls == []
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("action", ["confirm", "clarify", "cancel"])
+async def test_button_on_previous_draft_message_shows_alert(
+    dp, bot, session_fake, draft_and_save, action: str
+) -> None:
+    """Кнопка ПРЕДЫДУЩЕГО предпросмотра не трогает новый черновик.
+
+    После «Уточнить» бот присылает новый предпросмотр, а старое сообщение
+    остаётся в чате с живыми на вид кнопками. Без сверки id нажатие на нём
+    сохранило бы (или отменило) черновик, которого на этом сообщении нет.
+    """
+    draft_calls, save_calls = draft_and_save
+
+    await feed_message(dp, bot, "стр 5", 2013)
+    previous_message_id = _draft_message_id(session_fake)
+    await feed_callback(
+        dp, bot, "hw:clarify", 2013, message_id=previous_message_id
+    )
+    await feed_message(dp, bot, "это математика", 2013, update_id=3)
+    current_message_id = _draft_message_id(session_fake)
+    assert current_message_id != previous_message_id
+    drafts_before = len(draft_calls)
+
+    await feed_callback(
+        dp, bot, f"hw:{action}", 2013, update_id=4, message_id=previous_message_id
+    )
+
+    assert (
+        session_fake.answered[-1]["text"]
+        == "Это подтверждение устарело, отправьте задание заново"
+    )
+    assert session_fake.answered[-1]["show_alert"] is True
+    assert save_calls == []
+    assert session_fake.edits == []
+    assert len(draft_calls) == drafts_before
+    assert await _state(dp, bot, 2013) == HomeworkStates.confirming
+
+    # Новый черновик цел: на своём сообщении та же кнопка срабатывает.
+    await feed_callback(
+        dp, bot, "hw:confirm", 2013, update_id=5, message_id=current_message_id
+    )
+    assert len(save_calls) == 1
+
+
+@pytest.mark.anyio
+async def test_clarification_rounds_are_capped(
+    dp, bot, session_fake, draft_and_save
+) -> None:
+    """Число раундов уточнения ограничено: промпт растёт со всем списком."""
+    draft_calls, save_calls = draft_and_save
+    user_id = 2014
+
+    await feed_message(dp, bot, "стр 5", user_id)
+    for round_number in range(1, MAX_CLARIFICATION_ROUNDS + 1):
+        await feed_callback(
+            dp,
+            bot,
+            "hw:clarify",
+            user_id,
+            update_id=100 + round_number * 2,
+            message_id=_draft_message_id(session_fake),
+        )
+        await feed_message(
+            dp,
+            bot,
+            f"уточнение {round_number}",
+            user_id,
+            update_id=101 + round_number * 2,
+        )
+
+    # Первый разбор плюс предельное число повторных.
+    assert len(draft_calls) == 1 + MAX_CLARIFICATION_ROUNDS
+    assert draft_calls[-1][2] == [
+        f"уточнение {number}"
+        for number in range(1, MAX_CLARIFICATION_ROUNDS + 1)
+    ]
+
+    # Следующий «Уточнить» новый раунд не начинает и черновик не портит.
+    await feed_callback(
+        dp,
+        bot,
+        "hw:clarify",
+        user_id,
+        update_id=300,
+        message_id=_draft_message_id(session_fake),
+    )
+
+    assert session_fake.answered[-1]["text"] == CLARIFICATION_LIMIT_TEXT
+    assert session_fake.answered[-1]["show_alert"] is True
+    assert len(draft_calls) == 1 + MAX_CLARIFICATION_ROUNDS
+    assert await _state(dp, bot, user_id) == HomeworkStates.confirming
+
+    # Уже разобранное всё ещё можно подтвердить.
+    await feed_callback(
+        dp,
+        bot,
+        "hw:confirm",
+        user_id,
+        update_id=301,
+        message_id=_draft_message_id(session_fake),
+    )
+    assert len(save_calls) == 1
 
 
 # --- ошибки бэкенда ---
@@ -428,7 +567,13 @@ async def test_confirm_api_error_keeps_draft_for_retry(
     _patch(monkeypatch, save_homework=failing_save)
 
     await feed_message(dp, bot, "матан №5", 2040 + status)
-    await feed_callback(dp, bot, "hw:confirm", 2040 + status)
+    await feed_callback(
+        dp,
+        bot,
+        "hw:confirm",
+        2040 + status,
+        message_id=_draft_message_id(session_fake),
+    )
 
     assert expected in session_fake.sent[-1]["text"]
     assert await _state(dp, bot, 2040 + status) == HomeworkStates.confirming
