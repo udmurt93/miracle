@@ -1,7 +1,5 @@
 from fastapi.testclient import TestClient
 
-from backend.app.routers import homework as homework_router
-
 
 def _create_group(client: TestClient, telegram_user_id: int, full_name: str | None = None):
     response = client.post(
@@ -10,6 +8,29 @@ def _create_group(client: TestClient, telegram_user_id: int, full_name: str | No
     )
     assert response.status_code == 200, response.text
     return response.json()
+
+
+def _confirm_homework(
+    client: TestClient,
+    telegram_user_id: int,
+    raw_text: str = "математика стр 1",
+    subject: str = "Математика",
+):
+    """Подтверждённое задание (новый контракт: draft → confirm, без LLM).
+
+    Тело должно быть полным: FastAPI валидирует его до проверки прав, поэтому
+    неполный payload дал бы 422 вместо ожидаемых 403/200.
+    """
+    return client.post(
+        "/homework",
+        json={
+            "telegram_user_id": telegram_user_id,
+            "raw_text": raw_text,
+            "subject": subject,
+            "description": "№1",
+            "deadline": None,
+        },
+    )
 
 
 def _join(client: TestClient, invite_code: str, telegram_user_id: int, full_name=None):
@@ -124,10 +145,7 @@ def test_join_with_valid_code_sets_policy_based_permission(client) -> None:
     assert me.json()["can_post"] is False
 
     # owner_only → участник без права публикации.
-    response = client.post(
-        "/homework",
-        json={"telegram_user_id": 1002, "raw_text": "математика стр 1"},
-    )
+    response = _confirm_homework(client, 1002)
     assert response.status_code == 403
 
 
@@ -225,31 +243,12 @@ def test_members_list_unknown_user_returns_404(client) -> None:
     assert response.status_code == 404
 
 
-def test_owner_can_grant_permission_and_member_can_then_post(
-    client, monkeypatch
-) -> None:
+def test_owner_can_grant_permission_and_member_can_then_post(client) -> None:
     """Ключевой сценарий: owner выдаёт право → участник может публиковать."""
-    from backend.app.llm.schemas import ParsedHomework
-
     group = _create_group(client, 1001)
     _join(client, group["invite_code"], 1002, "Пётр")
 
-    monkeypatch.setattr(
-        homework_router,
-        "parse_homework_text",
-        lambda *args, **kwargs: ParsedHomework(
-            subject="Математика",
-            description="№1",
-            deadline=None,
-            needs_clarification=False,
-            clarification_question=None,
-        ),
-    )
-    monkeypatch.setattr(homework_router, "check_duplicate", lambda *a, **k: None)
-
-    denied = client.post(
-        "/homework", json={"telegram_user_id": 1002, "raw_text": "математика стр 1"}
-    )
+    denied = _confirm_homework(client, 1002)
     assert denied.status_code == 403
 
     granted = client.post(
@@ -269,9 +268,7 @@ def test_owner_can_grant_permission_and_member_can_then_post(
     assert me.json()["is_owner"] is False
     assert me.json()["can_post"] is True
 
-    allowed = client.post(
-        "/homework", json={"telegram_user_id": 1002, "raw_text": "математика стр 1"}
-    )
+    allowed = _confirm_homework(client, 1002)
     assert allowed.status_code == 200, allowed.text
 
 
@@ -315,25 +312,10 @@ def test_non_owner_cannot_set_policy(client) -> None:
     assert response.status_code == 403
 
 
-def test_set_policy_everyone_grants_post_to_all_members(client, monkeypatch) -> None:
-    from backend.app.llm.schemas import ParsedHomework
-
+def test_set_policy_everyone_grants_post_to_all_members(client) -> None:
     group = _create_group(client, 1001)
     _join(client, group["invite_code"], 1002, "Пётр")
     _join(client, group["invite_code"], 1003, "Аня")
-
-    monkeypatch.setattr(
-        homework_router,
-        "parse_homework_text",
-        lambda *args, **kwargs: ParsedHomework(
-            subject="Физика",
-            description="§1",
-            deadline=None,
-            needs_clarification=False,
-            clarification_question=None,
-        ),
-    )
-    monkeypatch.setattr(homework_router, "check_duplicate", lambda *a, **k: None)
 
     response = client.post(
         "/groups/policy",
@@ -350,9 +332,8 @@ def test_set_policy_everyone_grants_post_to_all_members(client, monkeypatch) -> 
     assert member.json()["is_owner"] is False
 
     for member_tg_id in (1002, 1003):
-        posted = client.post(
-            "/homework",
-            json={"telegram_user_id": member_tg_id, "raw_text": "физика параграф 1"},
+        posted = _confirm_homework(
+            client, member_tg_id, raw_text="физика параграф 1", subject="Физика"
         )
         assert posted.status_code == 200, posted.text
 

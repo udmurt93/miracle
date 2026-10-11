@@ -2,17 +2,31 @@ from datetime import date
 
 import pytest
 from fastapi.testclient import TestClient
+from sqlalchemy import func, select
 
+from backend.app import crud
 from backend.app.llm.schemas import ParsedHomework
+from backend.app.models import HomeworkItem, Subject
 from backend.app.routers import homework as homework_router
+from backend.app.schemas import HomeworkDraftRequest
 
 # telegram_user_id владельца группы, создаваемой фикстурой owner_client.
 OWNER_TG_ID = 777
 
+RAW_TEXT = "математика стр 10 номер 5 до 1 октября"
+
+PARSED = ParsedHomework(
+    subject="Математика",
+    description="Стр. 10, №5",
+    deadline=date(2026, 10, 1),
+    needs_clarification=False,
+    clarification_question=None,
+)
+
 
 @pytest.fixture(autouse=True)
 def _no_real_llm(monkeypatch):
-    """По умолчанию замокать проверку дубликатов: без этого POST уходит в сеть.
+    """По умолчанию замокать проверку дубликатов: без этого запрос уходит в сеть.
 
     Тесты, которым нужен конкретный результат, переопределяют мок сами.
     """
@@ -30,111 +44,351 @@ def owner_client(client: TestClient) -> TestClient:
     return client
 
 
-def _fake_parse(parsed: ParsedHomework):
+@pytest.fixture(autouse=True)
+def parser_calls(monkeypatch) -> list[dict]:
+    """Мок парсера по умолчанию: возвращает PARSED и пишет вызовы.
+
+    Autouse — чтобы ни один тест случайно не ушёл в реальный LLM. Тесты, которым
+    нужен другой результат, переопределяют мок сами (тело теста выполняется
+    после фикстур, поэтому их monkeypatch побеждает).
+    """
     calls: list[dict] = []
 
-    def fake(raw_text, known_subjects, today, client=None):
+    def fake(raw_text, known_subjects, today, clarifications=None, client=None):
         calls.append(
             {
                 "raw_text": raw_text,
                 "known_subjects": known_subjects,
                 "today": today,
+                "clarifications": clarifications,
             }
         )
-        return parsed
+        return PARSED
 
-    return fake, calls
+    monkeypatch.setattr(homework_router, "parse_homework_text", fake)
+    return calls
 
 
-def _create(client: TestClient) -> dict:
-    response = client.post(
-        "/homework",
-        json={
-            "telegram_user_id": OWNER_TG_ID,
-            "raw_text": "математика стр 10 номер 5 до 1 октября",
-        },
-    )
+def _draft(client: TestClient, raw_text: str = RAW_TEXT, clarifications=None) -> dict:
+    body: dict = {"telegram_user_id": OWNER_TG_ID, "raw_text": raw_text}
+    if clarifications is not None:
+        body["clarifications"] = clarifications
+    response = client.post("/homework/draft", json=body)
     assert response.status_code == 200, response.text
     return response.json()
 
 
-def test_post_then_get_shows_created_homework(owner_client, monkeypatch) -> None:
-    parsed = ParsedHomework(
-        subject="Математика",
-        description="Стр. 10, №5",
-        deadline=date(2026, 10, 1),
-        needs_clarification=False,
-        clarification_question=None,
+def _confirm(client: TestClient, **overrides) -> dict:
+    body = {
+        "telegram_user_id": OWNER_TG_ID,
+        "raw_text": RAW_TEXT,
+        "subject": PARSED.subject,
+        "description": PARSED.description,
+        "deadline": PARSED.deadline.isoformat() if PARSED.deadline else None,
+    }
+    body.update(overrides)
+    response = client.post("/homework", json=body)
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def _create(client: TestClient) -> dict:
+    """Обычный путь создания задания: черновик → подтверждение."""
+    draft = _draft(client)
+    return _confirm(
+        client,
+        subject=draft["subject"],
+        description=draft["description"],
+        deadline=draft["deadline"],
     )
-    fake, calls = _fake_parse(parsed)
-    monkeypatch.setattr(homework_router, "parse_homework_text", fake)
 
-    created = _create(owner_client)
 
-    assert created["subject"] == "Математика"
-    assert created["description"] == "Стр. 10, №5"
-    assert created["deadline"] == "2026-10-01"
-    assert created["needs_clarification"] is False
-    assert created["clarification_question"] is None
-    assert created["completed_by"] == []
-    assert calls[0]["raw_text"] == "математика стр 10 номер 5 до 1 октября"
-    assert calls[0]["known_subjects"] == []
+def _counts(session_factory) -> tuple[int, int]:
+    with session_factory() as session:
+        items = session.scalar(select(func.count()).select_from(HomeworkItem))
+        subjects = session.scalar(select(func.count()).select_from(Subject))
+    return items, subjects
+
+
+# --- черновик: ничего не пишет ---
+
+
+def test_draft_returns_parsed_fields_and_saves_nothing(
+    owner_client, parser_calls, session_factory
+) -> None:
+    before = _counts(session_factory)
+
+    draft = _draft(owner_client)
+
+    assert draft["subject"] == "Математика"
+    assert draft["description"] == "Стр. 10, №5"
+    assert draft["deadline"] == "2026-10-01"
+    assert draft["needs_clarification"] is False
+    assert draft["clarification_question"] is None
+    assert draft["is_duplicate"] is False
+    assert draft["duplicate_description"] is None
+
+    # Главное свойство шага: черновик не создаёт ни заданий, ни предметов.
+    assert _counts(session_factory) == before == (0, 0)
+    assert parser_calls[0]["raw_text"] == RAW_TEXT
 
     listed = owner_client.get("/homework", params={"telegram_user_id": OWNER_TG_ID})
     assert listed.status_code == 200, listed.text
-    items = listed.json()
-    assert len(items) == 1
-    assert items[0]["id"] == created["id"]
-    assert items[0]["subject"] == "Математика"
-    assert items[0]["description"] == "Стр. 10, №5"
+    assert listed.json() == []
 
 
-def test_post_passes_known_subjects_to_parser(owner_client, monkeypatch) -> None:
-    parsed = ParsedHomework(
-        subject="Математика",
-        description="№7",
-        deadline=None,
-        needs_clarification=False,
-        clarification_question=None,
-    )
-    fake, calls = _fake_parse(parsed)
-    monkeypatch.setattr(homework_router, "parse_homework_text", fake)
+def test_draft_does_not_flush_anything(session_factory, parser_calls) -> None:
+    """Прямой вызов эндпоинта: черновик не должен даже flush'ить сессию.
 
+    Через TestClient flush без commit не виден — сессия закрывается с откатом,
+    поэтому проверяем на живой сессии: новая строка была бы видна в ней сразу.
+    """
+    with session_factory() as session:
+        crud.create_group(session, owner_telegram_user_id=OWNER_TG_ID)
+        session.commit()
+
+        homework_router.draft_homework_endpoint(
+            HomeworkDraftRequest(telegram_user_id=OWNER_TG_ID, raw_text=RAW_TEXT),
+            session,
+        )
+
+        assert session.scalar(select(func.count()).select_from(HomeworkItem)) == 0
+        assert session.scalar(select(func.count()).select_from(Subject)) == 0
+        assert list(session.new) == []
+        assert list(session.dirty) == []
+
+
+def test_draft_passes_known_subjects_and_clarifications(
+    owner_client, parser_calls
+) -> None:
+    _draft(owner_client, clarifications=["предмет математика", "до пятницы"])
+
+    assert parser_calls[0]["clarifications"] == ["предмет математика", "до пятницы"]
+    assert parser_calls[0]["known_subjects"] == []
+
+    # Предмет появляется в подсказке только после подтверждённого задания.
     _create(owner_client)
-    _create(owner_client)
+    _draft(owner_client, clarifications=[])
 
-    assert calls[0]["known_subjects"] == []
-    assert calls[1]["known_subjects"] == ["Математика"]
+    assert parser_calls[-1]["known_subjects"] == ["Математика"]
+    assert parser_calls[-1]["clarifications"] == []
 
 
-def test_post_returns_clarification_fields_from_parser(owner_client, monkeypatch) -> None:
-    parsed = ParsedHomework(
+def test_draft_returns_clarification_fields(owner_client, monkeypatch) -> None:
+    unclear = ParsedHomework(
         subject=None,
         description="Решить 45-48",
         deadline=None,
         needs_clarification=True,
         clarification_question="По какому предмету?",
     )
-    fake, _ = _fake_parse(parsed)
-    monkeypatch.setattr(homework_router, "parse_homework_text", fake)
+    monkeypatch.setattr(
+        homework_router, "parse_homework_text", lambda *args, **kwargs: unclear
+    )
 
+    draft = _draft(owner_client, raw_text="решить 45-48")
+
+    assert draft["subject"] is None
+    assert draft["needs_clarification"] is True
+    assert draft["clarification_question"] == "По какому предмету?"
+
+
+def test_draft_reports_duplicate_with_existing_description(
+    owner_client, parser_calls, monkeypatch
+) -> None:
+    first = _create(owner_client)
+
+    monkeypatch.setattr(
+        homework_router, "check_duplicate", lambda *args, **kwargs: first["id"]
+    )
+
+    draft = _draft(owner_client)
+
+    assert draft["is_duplicate"] is True
+    assert draft["duplicate_description"] == "Стр. 10, №5"
+
+
+# --- подтверждение: запись без LLM ---
+
+
+def test_confirm_creates_homework_and_get_shows_it(owner_client, parser_calls) -> None:
     created = _create(owner_client)
 
-    assert created["subject"] is None
-    assert created["needs_clarification"] is True
-    assert created["clarification_question"] == "По какому предмету?"
+    assert created["subject"] == "Математика"
+    assert created["description"] == "Стр. 10, №5"
+    assert created["deadline"] == "2026-10-01"
+    assert created["completed_by"] == []
+    assert created["is_duplicate"] is False
+    # Подтверждённое задание уточнений не требует.
+    assert created["needs_clarification"] is False
+    assert created["clarification_question"] is None
+
+    listed = owner_client.get("/homework", params={"telegram_user_id": OWNER_TG_ID})
+    items = listed.json()
+    assert len(items) == 1
+    assert items[0]["id"] == created["id"]
+    assert items[0]["subject"] == "Математика"
 
 
-def test_toggle_completion_endpoint(owner_client, monkeypatch) -> None:
-    parsed = ParsedHomework(
+def test_confirm_does_not_call_parser_at_all(owner_client, monkeypatch) -> None:
+    def boom(*args, **kwargs):
+        raise AssertionError("POST /homework не должен вызывать LLM")
+
+    monkeypatch.setattr(homework_router, "parse_homework_text", boom)
+
+    created = _confirm(owner_client)
+
+    assert created["id"] is not None
+    assert created["subject"] == "Математика"
+
+
+def test_confirm_with_duplicate_of_id_returns_existing_row(
+    owner_client, parser_calls, session_factory
+) -> None:
+    first = _create(owner_client)
+
+    second = _confirm(
+        owner_client,
         subject="Математика",
-        description="№1",
-        deadline=None,
-        needs_clarification=False,
-        clarification_question=None,
+        description="То же самое другими словами",
+        duplicate_of_id=first["id"],
     )
-    fake, _ = _fake_parse(parsed)
-    monkeypatch.setattr(homework_router, "parse_homework_text", fake)
+
+    assert second["id"] == first["id"]
+    assert second["is_duplicate"] is True
+    assert _counts(session_factory) == (1, 1)
+
+
+def test_confirm_with_duplicate_of_id_from_other_group_creates_new(
+    owner_client, client, parser_calls, session_factory
+) -> None:
+    """Чужое задание из другой группы дубликатом не считается."""
+    other = client.post("/groups", json={"telegram_user_id": 999}).json()
+    assert other["id"] is not None
+    foreign = _confirm(
+        client,
+        telegram_user_id=999,
+        subject="Математика",
+        description="Задание другой группы",
+    )
+
+    created = _confirm(owner_client, duplicate_of_id=foreign["id"])
+
+    assert created["id"] != foreign["id"]
+    assert created["is_duplicate"] is False
+    # Два задания в разных группах — и два предмета: предметы не общие на всех.
+    assert _counts(session_factory) == (2, 2)
+
+
+def test_confirm_with_unknown_duplicate_of_id_creates_new(
+    owner_client, parser_calls, session_factory
+) -> None:
+    created = _confirm(owner_client, duplicate_of_id=999999)
+
+    assert created["id"] is not None
+    assert created["is_duplicate"] is False
+    assert _counts(session_factory) == (1, 1)
+
+
+# --- ошибки доступа: 404 / 400 / 403 ---
+
+
+def test_draft_by_unknown_user_returns_404(client) -> None:
+    response = client.post(
+        "/homework/draft",
+        json={"telegram_user_id": 123456789, "raw_text": RAW_TEXT},
+    )
+    assert response.status_code == 404
+
+
+def test_draft_without_group_returns_400(client) -> None:
+    """Пользователь зарегистрирован, но ещё не в группе."""
+    client.post(
+        "/users/register", json={"telegram_user_id": 501, "full_name": "Без группы"}
+    )
+
+    response = client.post(
+        "/homework/draft", json={"telegram_user_id": 501, "raw_text": RAW_TEXT}
+    )
+    assert response.status_code == 400
+
+
+def test_draft_without_posting_permission_returns_403(client) -> None:
+    """Участник группы с owner_only не может публиковать ДЗ."""
+    created_group = client.post("/groups", json={"telegram_user_id": 800}).json()
+    client.post(
+        "/groups/join",
+        json={
+            "telegram_user_id": 801,
+            "full_name": "Пётр",
+            "invite_code": created_group["invite_code"],
+        },
+    )
+
+    response = client.post(
+        "/homework/draft", json={"telegram_user_id": 801, "raw_text": RAW_TEXT}
+    )
+    assert response.status_code == 403
+
+
+def test_confirm_by_unknown_user_returns_404(client) -> None:
+    response = client.post(
+        "/homework",
+        json={
+            "telegram_user_id": 123456789,
+            "raw_text": RAW_TEXT,
+            "subject": "Математика",
+            "description": "№1",
+            "deadline": None,
+        },
+    )
+    assert response.status_code == 404
+
+
+def test_confirm_without_group_returns_400(client) -> None:
+    client.post("/users/register", json={"telegram_user_id": 502})
+
+    response = client.post(
+        "/homework",
+        json={
+            "telegram_user_id": 502,
+            "raw_text": RAW_TEXT,
+            "subject": "Математика",
+            "description": "№1",
+            "deadline": None,
+        },
+    )
+    assert response.status_code == 400
+
+
+def test_confirm_without_posting_permission_returns_403(client) -> None:
+    created_group = client.post("/groups", json={"telegram_user_id": 802}).json()
+    client.post(
+        "/groups/join",
+        json={
+            "telegram_user_id": 803,
+            "full_name": "Пётр",
+            "invite_code": created_group["invite_code"],
+        },
+    )
+
+    response = client.post(
+        "/homework",
+        json={
+            "telegram_user_id": 803,
+            "raw_text": RAW_TEXT,
+            "subject": "Математика",
+            "description": "№1",
+            "deadline": None,
+        },
+    )
+    assert response.status_code == 403
+
+
+# --- список и отметки выполнения ---
+
+
+def test_toggle_completion_endpoint(owner_client, parser_calls) -> None:
     created = _create(owner_client)
 
     toggled_on = owner_client.post(
@@ -153,7 +407,9 @@ def test_toggle_completion_endpoint(owner_client, monkeypatch) -> None:
     )
     assert toggled_off.json() == {"completed": False}
 
-    listed_again = owner_client.get("/homework", params={"telegram_user_id": OWNER_TG_ID})
+    listed_again = owner_client.get(
+        "/homework", params={"telegram_user_id": OWNER_TG_ID}
+    )
     assert listed_again.json()[0]["completed_by"] == []
 
 
@@ -165,103 +421,13 @@ def test_toggle_unknown_homework_returns_404(owner_client) -> None:
     assert response.status_code == 404
 
 
-def test_post_without_group_returns_400(client, monkeypatch) -> None:
-    """Пользователь зарегистрирован, но ещё не в группе."""
-    client.post("/users/register", json={"telegram_user_id": 501, "full_name": "Без группы"})
-
-    response = client.post(
-        "/homework",
-        json={"telegram_user_id": 501, "raw_text": "математика стр 1"},
-    )
-    assert response.status_code == 400
-
-
-def test_post_by_unknown_user_returns_404(client) -> None:
-    response = client.post(
-        "/homework",
-        json={"telegram_user_id": 123456789, "raw_text": "математика стр 1"},
-    )
-    assert response.status_code == 404
-
-
-def test_post_without_posting_permission_returns_403(client, monkeypatch) -> None:
-    """Участник группы с owner_only не может публиковать ДЗ."""
-    created_group = client.post("/groups", json={"telegram_user_id": 800}).json()
-    client.post(
-        "/groups/join",
-        json={
-            "telegram_user_id": 801,
-            "full_name": "Пётр",
-            "invite_code": created_group["invite_code"],
-        },
-    )
-
-    response = client.post(
-        "/homework",
-        json={"telegram_user_id": 801, "raw_text": "математика стр 1"},
-    )
-    assert response.status_code == 403
-
-
 def test_get_without_group_returns_404(client) -> None:
-    client.post("/users/register", json={"telegram_user_id": 502})
+    client.post("/users/register", json={"telegram_user_id": 503})
 
-    response = client.get("/homework", params={"telegram_user_id": 502})
+    response = client.get("/homework", params={"telegram_user_id": 503})
     assert response.status_code == 404
 
 
 def test_get_unknown_user_returns_404(owner_client) -> None:
     response = owner_client.get("/homework", params={"telegram_user_id": 123456})
     assert response.status_code == 404
-
-
-def test_second_identical_post_is_deduplicated(
-    owner_client, monkeypatch, session_factory
-) -> None:
-    """Второй POST с тем же заданием не создаёт запись, а возвращает первую."""
-    parsed = ParsedHomework(
-        subject="Математика",
-        description="Стр. 10, №5",
-        deadline=date(2026, 10, 1),
-        needs_clarification=False,
-        clarification_question=None,
-    )
-    fake, _ = _fake_parse(parsed)
-    monkeypatch.setattr(homework_router, "parse_homework_text", fake)
-
-    first = _create(owner_client)
-    assert first["is_duplicate"] is False
-
-    def fake_check(raw_text, candidates, client=None):
-        return first["id"]
-
-    monkeypatch.setattr(homework_router, "check_duplicate", fake_check)
-
-    second = _create(owner_client)
-
-    assert second["id"] == first["id"]
-    assert second["is_duplicate"] is True
-
-    with session_factory() as session:
-        from backend.app.models import HomeworkItem
-
-        assert session.query(HomeworkItem).count() == 1
-
-    listed = owner_client.get("/homework", params={"telegram_user_id": OWNER_TG_ID})
-    assert len(listed.json()) == 1
-
-
-def test_post_without_duplicate_has_flag_false(owner_client, monkeypatch) -> None:
-    parsed = ParsedHomework(
-        subject="Математика",
-        description="№1",
-        deadline=None,
-        needs_clarification=False,
-        clarification_question=None,
-    )
-    fake, _ = _fake_parse(parsed)
-    monkeypatch.setattr(homework_router, "parse_homework_text", fake)
-
-    created = _create(owner_client)
-
-    assert created["is_duplicate"] is False

@@ -257,6 +257,16 @@ def list_schedule(session: Session, group_id: int) -> list[ScheduleEntry]:
     return list(session.scalars(stmt).all())
 
 
+def _normalize_subject_name(name: str) -> str:
+    """Ключ сравнения предметов: без учёта регистра и лишних пробелов.
+
+    Считается в Python, а не SQL `lower()`: встроенный `lower()` в SQLite не
+    знает кириллицы, поэтому SQL-сравнение работало бы в Postgres и молча
+    ломало тесты на SQLite.
+    """
+    return name.strip().lower()
+
+
 def _canonical_subject_name(name: str) -> str:
     """Каноническое написание нового предмета: trim + заглавная первая буква.
 
@@ -269,6 +279,31 @@ def _canonical_subject_name(name: str) -> str:
     return trimmed[0].upper() + trimmed[1:]
 
 
+def find_subject_by_name(
+    session: Session, group_id: int, name: str | None
+) -> Subject | None:
+    """Найти предмет группы по имени, НИЧЕГО не создавая.
+
+    Read-only версия сопоставления из `get_or_create_subject`: нужна черновику
+    ДЗ, который не имеет права писать в БД. None и имя из одних пробелов →
+    None. Сравнение то же — регистр и лишние пробелы не важны.
+    """
+    if name is None:
+        return None
+
+    normalized = _normalize_subject_name(name)
+    if not normalized:
+        return None
+
+    subjects = session.scalars(
+        select(Subject).where(Subject.group_id == group_id)
+    )
+    for subject in subjects:
+        if _normalize_subject_name(subject.name) == normalized:
+            return subject
+    return None
+
+
 def get_or_create_subject(
     session: Session, group: Group, name: str | None
 ) -> Subject | None:
@@ -276,30 +311,17 @@ def get_or_create_subject(
 
     Сопоставление регистронезависимое и без лишних пробелов: «  математика  »
     находит уже существующую «Математика» и возвращает её (с её написанием).
-    Сравнение идёт в Python, а не через SQL `lower()`: встроенный `lower()`
-    в SQLite не знает кириллицы, поэтому SQL-сравнение работало бы в Postgres
-    и молча ломало тесты на SQLite. Предметов в группе немного, так что
-    полный проход по ним дешевле этой ловушки.
     Новый предмет создаётся с каноническим написанием (trim + заглавная
     первая буква). Имя из одних пробелов предметом не считается.
     """
-    if name is None:
+    if name is None or not _normalize_subject_name(name):
         return None
 
-    normalized = name.strip().lower()
-    if not normalized:
-        return None
-
-    existing = session.scalars(
-        select(Subject).where(Subject.group_id == group.id)
-    )
-    for subject in existing:
-        if subject.name.strip().lower() == normalized:
-            return subject
-
-    subject = Subject(group_id=group.id, name=_canonical_subject_name(name))
-    session.add(subject)
-    session.flush()
+    subject = find_subject_by_name(session, group.id, name)
+    if subject is None:
+        subject = Subject(group_id=group.id, name=_canonical_subject_name(name))
+        session.add(subject)
+        session.flush()
     return subject
 
 

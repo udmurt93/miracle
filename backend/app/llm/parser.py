@@ -101,9 +101,31 @@ class LLMUnavailableError(Exception):
         super().__init__(reason)
 
 
-def _build_system_prompt(known_subjects: list[str], today: date) -> str:
-    subjects_text = ", ".join(known_subjects) if known_subjects else "(список пуст)"
+def _build_clarifications_block(raw_text: str, clarifications: list[str]) -> str:
+    """Блок промпта для повторного разбора: исходное сообщение + уточнения."""
+    numbered = "; ".join(
+        f"{index}. {text}" for index, text in enumerate(clarifications, start=1)
+    )
     return (
+        " Это повторный разбор: пользователь уже отправлял сообщение и теперь "
+        f"уточнил его. Исходное сообщение: '{raw_text}'. "
+        f"Уточнения пользователя: {numbered}. "
+        "Учитывай исходное сообщение и уточнения ВМЕСТЕ: уточнение может быть "
+        "неполным (например, только предмет или только дата) — недостающее "
+        "бери из исходного сообщения, а сказанное в уточнении считай "
+        "приоритетным. Если и после уточнений предмет непонятен — верни "
+        "subject=null и needs_clarification=true."
+    )
+
+
+def _build_system_prompt(
+    known_subjects: list[str],
+    today: date,
+    raw_text: str,
+    clarifications: list[str] | None = None,
+) -> str:
+    subjects_text = ", ".join(known_subjects) if known_subjects else "(список пуст)"
+    prompt = (
         "Ты помощник, который превращает сообщение старосты студенческой группы "
         "в структурированное домашнее задание. "
         f"Вот список предметов этой группы: {subjects_text}. "
@@ -121,6 +143,9 @@ def _build_system_prompt(known_subjects: list[str], today: date) -> str:
         "в списке есть лишь более узкое название, верни общее, а не узкое — "
         "наличие в списке 'Математический анализ' не превращает 'матан' "
         "в 'Математический анализ'. "
+        "Список предметов группы НЕ закрытый: если предмет новый (его в списке "
+        "нет) — это нормально, верни его в разумной короткой форме, а не "
+        "отказывайся и не проси уточнение только из-за отсутствия в списке. "
         "Если из текста нельзя понять предмет — верни subject=null и "
         "needs_clarification=true с вопросом что уточнить. "
         f"Сегодняшняя дата: {today.isoformat()} — используй её, чтобы посчитать "
@@ -132,6 +157,9 @@ def _build_system_prompt(known_subjects: list[str], today: date) -> str:
         "'Математический анализ'); 'русский упражнение 12' → "
         "subject='Русский язык'; 'физра' → subject='Физкультура'."
     )
+    if clarifications:
+        prompt += _build_clarifications_block(raw_text, clarifications)
+    return prompt
 
 
 @_retry_transient
@@ -140,6 +168,7 @@ def _generate_with_retry(
     raw_text: str,
     known_subjects: list[str],
     today: date,
+    clarifications: list[str] | None = None,
 ):
     """Вызвать Gemini с повтором на временных ошибках (503/429).
 
@@ -152,7 +181,9 @@ def _generate_with_retry(
             model=DEFAULT_MODEL,
             contents=raw_text,
             config=types.GenerateContentConfig(
-                system_instruction=_build_system_prompt(known_subjects, today),
+                system_instruction=_build_system_prompt(
+                    known_subjects, today, raw_text, clarifications
+                ),
                 response_mime_type="application/json",
                 response_schema=ParsedHomework,
             ),
@@ -169,13 +200,21 @@ def parse_homework_text(
     raw_text: str,
     known_subjects: list[str],
     today: date,
+    clarifications: list[str] | None = None,
     client: genai.Client | None = None,
 ) -> ParsedHomework:
+    """Разобрать сообщение в структурированное ДЗ.
+
+    clarifications — уточнения пользователя к этому же сообщению (повторный
+    разбор). Пустой список или None → обычный разбор без блока уточнений.
+    """
     if client is None:
         client = get_llm_client()
 
     try:
-        response = _generate_with_retry(client, raw_text, known_subjects, today)
+        response = _generate_with_retry(
+            client, raw_text, known_subjects, today, clarifications
+        )
     except genai_errors.APIError as exc:
         # Здесь остаются только временные ошибки, исчерпавшие все попытки:
         # постоянные уже превращены в LLMUnavailableError внутри.

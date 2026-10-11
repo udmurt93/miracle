@@ -84,9 +84,35 @@ class SubjectOut(BaseModel):
     created_at: datetime
 
 
-class HomeworkCreate(BaseModel):
+class HomeworkDraftRequest(BaseModel):
+    """Черновой разбор сообщения: пользователь ещё не подтвердил задание."""
+
     telegram_user_id: int
     raw_text: str
+    clarifications: list[str] = []
+
+
+class HomeworkDraftOut(BaseModel):
+    """Результат разбора. Это черновик: в БД по нему ничего не записано."""
+
+    subject: str | None
+    description: str | None
+    deadline: date | None
+    needs_clarification: bool
+    clarification_question: str | None
+    is_duplicate: bool = False
+    duplicate_description: str | None = None
+
+
+class HomeworkConfirmRequest(BaseModel):
+    """Подтверждённый черновик: сохраняем как есть, LLM не вызывается."""
+
+    telegram_user_id: int
+    raw_text: str
+    subject: str | None
+    description: str | None
+    deadline: date | None
+    duplicate_of_id: int | None = None
 
 
 class HomeworkOut(BaseModel):

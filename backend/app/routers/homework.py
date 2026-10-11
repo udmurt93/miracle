@@ -11,7 +11,12 @@ from backend.app.db import get_db
 from backend.app.llm.parser import check_duplicate, parse_homework_text
 from backend.app.llm.schemas import ParsedHomework
 from backend.app.models import Group, HomeworkItem, Subject, User
-from backend.app.schemas import HomeworkCreate, HomeworkOut
+from backend.app.schemas import (
+    HomeworkConfirmRequest,
+    HomeworkDraftOut,
+    HomeworkDraftRequest,
+    HomeworkOut,
+)
 
 router = APIRouter(prefix="/homework", tags=["homework"])
 
@@ -60,13 +65,10 @@ def _resolve_group_for_user(session: Session, telegram_user_id: int) -> tuple[Us
     return user, group
 
 
-@router.post("", response_model=HomeworkOut)
-def create_homework_endpoint(
-    payload: HomeworkCreate,
-    session: Session = Depends(get_db),
-) -> HomeworkOut:
+def _resolve_posting_user(session: Session, telegram_user_id: int) -> tuple[User, Group]:
+    """Пользователь, его группа и право публикации: 404 / 400 / 403."""
     user = session.scalar(
-        select(User).where(User.telegram_user_id == payload.telegram_user_id)
+        select(User).where(User.telegram_user_id == telegram_user_id)
     )
     if user is None:
         raise HTTPException(status_code=404, detail="User not found")
@@ -82,18 +84,44 @@ def create_homework_endpoint(
             status_code=403,
             detail="Only members allowed to post can submit homework",
         )
+    return user, group
 
-    known_subjects = list(
-        session.scalars(select(Subject.name).where(Subject.group_id == group.id))
+
+def _known_subjects(session: Session, group_id: int) -> list[str]:
+    return list(
+        session.scalars(select(Subject.name).where(Subject.group_id == group_id))
     )
-    parsed = parse_homework_text(payload.raw_text, known_subjects, date.today())
 
-    subject = crud.get_or_create_subject(session, group, parsed.subject)
+
+@router.post("/draft", response_model=HomeworkDraftOut)
+def draft_homework_endpoint(
+    payload: HomeworkDraftRequest,
+    session: Session = Depends(get_db),
+) -> HomeworkDraftOut:
+    """Разобрать сообщение и вернуть черновик. В БД НИЧЕГО не записывается.
+
+    Ни `commit`, ни `flush`, ни `get_or_create_subject`: предмет только ищется
+    среди существующих. Запись появляется лишь после подтверждения
+    (POST /homework), поэтому мусор вроде «машина» в списке не оседает.
+    """
+    _user, group = _resolve_posting_user(session, payload.telegram_user_id)
+
+    parsed = parse_homework_text(
+        payload.raw_text,
+        _known_subjects(session, group.id),
+        date.today(),
+        payload.clarifications,
+    )
+
+    subject = crud.find_subject_by_name(session, group.id, parsed.subject)
     candidates_items = crud.get_recent_homework_for_subject(
         session,
         group.id,
         subject.id if subject is not None else None,
     )
+
+    is_duplicate = False
+    duplicate_description = None
     if candidates_items:
         candidates = [
             {
@@ -104,13 +132,47 @@ def create_homework_endpoint(
             for candidate in candidates_items
         ]
         duplicate_of_id = check_duplicate(payload.raw_text, candidates)
-        if duplicate_of_id is not None:
-            existing = session.get(HomeworkItem, duplicate_of_id)
-            if existing is not None:
-                session.commit()
-                session.refresh(existing)
-                return _to_homework_out(existing, is_duplicate=True)
+        existing = next(
+            (item for item in candidates_items if item.id == duplicate_of_id), None
+        )
+        if existing is not None:
+            is_duplicate = True
+            duplicate_description = existing.description
 
+    return HomeworkDraftOut(
+        subject=parsed.subject,
+        description=parsed.description,
+        deadline=parsed.deadline,
+        needs_clarification=parsed.needs_clarification,
+        clarification_question=parsed.clarification_question,
+        is_duplicate=is_duplicate,
+        duplicate_description=duplicate_description,
+    )
+
+
+@router.post("", response_model=HomeworkOut)
+def confirm_homework_endpoint(
+    payload: HomeworkConfirmRequest,
+    session: Session = Depends(get_db),
+) -> HomeworkOut:
+    """Сохранить подтверждённый черновик. LLM здесь не вызывается вообще."""
+    user, group = _resolve_posting_user(session, payload.telegram_user_id)
+
+    if payload.duplicate_of_id is not None:
+        existing = session.get(HomeworkItem, payload.duplicate_of_id)
+        if existing is not None and existing.group_id == group.id:
+            return _to_homework_out(existing, is_duplicate=True)
+
+    parsed = ParsedHomework(
+        subject=payload.subject,
+        # description в ParsedHomework обязателен, а в БД колонка nullable —
+        # поэтому пустое описание подтверждённого задания пишем как "".
+        description=payload.description or "",
+        deadline=payload.deadline,
+        # Подтверждённое задание уточнений не требует по определению.
+        needs_clarification=False,
+        clarification_question=None,
+    )
     item = crud.create_homework(session, group, user, parsed, payload.raw_text)
     session.commit()
     session.refresh(item)

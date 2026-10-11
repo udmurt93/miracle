@@ -146,6 +146,122 @@ def test_request_uses_structured_output_and_context() -> None:
     assert TODAY.isoformat() in config.system_instruction
 
 
+def test_parse_with_clarifications_puts_them_in_prompt() -> None:
+    """Повторный разбор с уточнениями: исходное сообщение и уточнения — в промпте."""
+    client = _FakeClient(
+        json.dumps(
+            {
+                "subject": "Математика",
+                "description": "Стр. 5",
+                "deadline": "2026-10-02",
+                "needs_clarification": False,
+                "clarification_question": None,
+            }
+        )
+    )
+
+    result = parse_homework_text(
+        "стр 5",
+        known_subjects=[],
+        today=TODAY,
+        clarifications=["это математика", "до пятницы"],
+        client=client,
+    )
+
+    assert result.subject == "Математика"
+
+    prompt = client.models.calls[0]["config"].system_instruction
+    assert "Исходное сообщение: 'стр 5'" in prompt
+    assert "Уточнения пользователя: 1. это математика; 2. до пятницы" in prompt
+    # Правило «учитывать вместе» и допустимость неполного уточнения.
+    assert "ВМЕСТЕ" in prompt
+    assert "только предмет или только дата" in prompt
+    assert "subject=null" in prompt
+
+
+def test_parse_without_clarifications_keeps_prompt_unchanged() -> None:
+    """None и пустой список уточнений — обычный разбор, без блока уточнений."""
+    payload = json.dumps(
+        {
+            "subject": "Математика",
+            "description": "Стр. 5",
+            "deadline": None,
+            "needs_clarification": False,
+            "clarification_question": None,
+        }
+    )
+
+    without_arg = _FakeClient(payload)
+    parse_homework_text(
+        "математика стр 5", known_subjects=[], today=TODAY, client=without_arg
+    )
+
+    empty_list = _FakeClient(payload)
+    parse_homework_text(
+        "математика стр 5",
+        known_subjects=[],
+        today=TODAY,
+        clarifications=[],
+        client=empty_list,
+    )
+
+    for client in (without_arg, empty_list):
+        prompt = client.models.calls[0]["config"].system_instruction
+        assert "Исходное сообщение" not in prompt
+        assert "Уточнения пользователя" not in prompt
+        assert "Это повторный разбор" not in prompt
+
+
+def test_parse_with_clarifications_after_the_general_rules() -> None:
+    """Блок уточнений дописывается в конец промпта, не ломая основные правила."""
+    client = _FakeClient(
+        json.dumps(
+            {
+                "subject": None,
+                "description": "Стр. 5",
+                "deadline": None,
+                "needs_clarification": True,
+                "clarification_question": "Какой предмет?",
+            }
+        )
+    )
+
+    result = parse_homework_text(
+        "стр 5",
+        known_subjects=[],
+        today=TODAY,
+        clarifications=["не знаю"],
+        client=client,
+    )
+
+    prompt = client.models.calls[0]["config"].system_instruction
+    assert prompt.index("НЕ сужай") < prompt.index("Это повторный разбор")
+    # Контракт «нет предмета → нужно уточнение» продолжает работать.
+    assert result.needs_clarification is True
+    assert result.clarification_question == "Какой предмет?"
+
+
+def test_parse_accepts_client_as_keyword_argument() -> None:
+    """`client` остаётся инъектируемым по имени после добавления clarifications."""
+    client = _FakeClient(
+        json.dumps(
+            {
+                "subject": "Математика",
+                "description": "Стр. 5",
+                "deadline": None,
+                "needs_clarification": False,
+                "clarification_question": None,
+            }
+        )
+    )
+
+    result = parse_homework_text(
+        "математика стр 5", known_subjects=[], today=TODAY, client=client
+    )
+
+    assert result.subject == "Математика"
+
+
 def test_system_prompt_keeps_general_subject_rules_and_examples() -> None:
     """Промпт не должен молча потерять правила обобщения предмета.
 
@@ -180,6 +296,9 @@ def test_system_prompt_keeps_general_subject_rules_and_examples() -> None:
     assert "более узкое название, верни общее" in prompt
     # Явный контрпример: узкое название из списка не должно побеждать.
     assert "не превращает 'матан'" in prompt
+    # Список предметов — не закрытый перечень: новый предмет возвращаем как есть.
+    assert "Список предметов группы НЕ закрытый" in prompt
+    assert "верни его в разумной короткой форме" in prompt
 
     # Примеры «вход → subject» на месте.
     assert "subject='Математика'" in prompt
