@@ -146,6 +146,54 @@ def test_request_uses_structured_output_and_context() -> None:
     assert TODAY.isoformat() in config.system_instruction
 
 
+def test_system_prompt_keeps_general_subject_rules_and_examples() -> None:
+    """Промпт не должен молча потерять правила обобщения предмета.
+
+    Проверяем ключевые подстроки: правку промпта нельзя откатить незаметно.
+    """
+    client = _FakeClient(
+        json.dumps(
+            {
+                "subject": "Математика",
+                "description": "Стр. 5",
+                "deadline": None,
+                "needs_clarification": False,
+                "clarification_question": None,
+            }
+        )
+    )
+
+    parse_homework_text(
+        "математика стр 5",
+        known_subjects=["Математический анализ"],
+        today=TODAY,
+        client=client,
+    )
+
+    prompt = client.models.calls[0]["config"].system_instruction
+
+    # known_subjects — подсказка про написание, а не готовый ответ.
+    assert "Математический анализ" in prompt
+    assert "ОБЩЕЙ форме" in prompt
+    assert "НЕ сужай" in prompt
+    assert "ТОЙ ЖЕ общности" in prompt
+    assert "более узкое название, верни общее" in prompt
+    # Явный контрпример: узкое название из списка не должно побеждать.
+    assert "не превращает 'матан'" in prompt
+
+    # Примеры «вход → subject» на месте.
+    assert "subject='Математика'" in prompt
+    assert "subject='Русский язык'" in prompt
+    assert "subject='Физкультура'" in prompt
+
+    # Прежние правила про уточнение и дедлайн не потерялись.
+    assert "subject=null" in prompt
+    assert "needs_clarification=true" in prompt
+    assert "deadline=null" in prompt
+    assert "НЕ повод для needs_clarification" in prompt
+    assert TODAY.isoformat() in prompt
+
+
 def test_needs_clarification_when_subject_unclear() -> None:
     payload = json.dumps(
         {

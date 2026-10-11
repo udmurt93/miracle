@@ -257,20 +257,49 @@ def list_schedule(session: Session, group_id: int) -> list[ScheduleEntry]:
     return list(session.scalars(stmt).all())
 
 
+def _canonical_subject_name(name: str) -> str:
+    """Каноническое написание нового предмета: trim + заглавная первая буква.
+
+    Остальные буквы НЕ трогаются: иначе аббревиатура «ОБЖ» превратилась бы
+    в «Обж».
+    """
+    trimmed = name.strip()
+    if not trimmed:
+        return trimmed
+    return trimmed[0].upper() + trimmed[1:]
+
+
 def get_or_create_subject(
     session: Session, group: Group, name: str | None
 ) -> Subject | None:
-    """Вернуть предмет группы по имени. None на входе → None на выходе."""
+    """Вернуть предмет группы по имени. None на входе → None на выходе.
+
+    Сопоставление регистронезависимое и без лишних пробелов: «  математика  »
+    находит уже существующую «Математика» и возвращает её (с её написанием).
+    Сравнение идёт в Python, а не через SQL `lower()`: встроенный `lower()`
+    в SQLite не знает кириллицы, поэтому SQL-сравнение работало бы в Postgres
+    и молча ломало тесты на SQLite. Предметов в группе немного, так что
+    полный проход по ним дешевле этой ловушки.
+    Новый предмет создаётся с каноническим написанием (trim + заглавная
+    первая буква). Имя из одних пробелов предметом не считается.
+    """
     if name is None:
         return None
 
-    subject = session.scalar(
-        select(Subject).where(Subject.group_id == group.id, Subject.name == name)
+    normalized = name.strip().lower()
+    if not normalized:
+        return None
+
+    existing = session.scalars(
+        select(Subject).where(Subject.group_id == group.id)
     )
-    if subject is None:
-        subject = Subject(group_id=group.id, name=name)
-        session.add(subject)
-        session.flush()
+    for subject in existing:
+        if subject.name.strip().lower() == normalized:
+            return subject
+
+    subject = Subject(group_id=group.id, name=_canonical_subject_name(name))
+    session.add(subject)
+    session.flush()
     return subject
 
 

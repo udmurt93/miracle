@@ -277,6 +277,52 @@ def test_same_subject_name_allowed_in_different_groups(session: Session) -> None
     assert subject_a.id != subject_b.id
 
 
+def test_get_or_create_subject_matches_ignoring_case_and_spaces(
+    session: Session,
+) -> None:
+    group, _owner = crud.create_group(session, owner_telegram_user_id=42)
+
+    first = crud.get_or_create_subject(session, group, "Математика")
+    second = crud.get_or_create_subject(session, group, "  математика  ")
+
+    assert first is not None and second is not None
+    assert first.id == second.id
+    # Возвращается написание существующего предмета, а не введённое.
+    assert second.name == "Математика"
+    assert session.scalar(select(func.count()).select_from(Subject)) == 1
+
+
+def test_get_or_create_subject_canonicalizes_new_name(session: Session) -> None:
+    group, _owner = crud.create_group(session, owner_telegram_user_id=42)
+
+    physics = crud.get_or_create_subject(session, group, "  физика  ")
+    obzh = crud.get_or_create_subject(session, group, "ОБЖ")
+
+    assert physics is not None and physics.name == "Физика"
+    # Аббревиатура не «нормализуется» в «Обж»: трогаем только первую букву.
+    assert obzh is not None and obzh.name == "ОБЖ"
+
+
+def test_get_or_create_subject_keeps_different_subjects_apart(
+    session: Session,
+) -> None:
+    group, _owner = crud.create_group(session, owner_telegram_user_id=42)
+
+    math = crud.get_or_create_subject(session, group, "Математика")
+    analysis = crud.get_or_create_subject(session, group, "Математический анализ")
+
+    assert math is not None and analysis is not None
+    assert math.id != analysis.id
+    assert session.scalar(select(func.count()).select_from(Subject)) == 2
+
+
+def test_get_or_create_subject_ignores_blank_name(session: Session) -> None:
+    group, _owner = crud.create_group(session, owner_telegram_user_id=42)
+
+    assert crud.get_or_create_subject(session, group, "   ") is None
+    assert session.scalar(select(func.count()).select_from(Subject)) == 0
+
+
 def test_create_homework_links_subject_and_author(session: Session) -> None:
     group, user = crud.create_group(session, owner_telegram_user_id=42, owner_full_name="Иван")
 
