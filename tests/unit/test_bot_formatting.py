@@ -9,6 +9,7 @@ from bot.formatting import (
     MEMBER_NAME_BUTTON_LIMIT,
     TEXT_LIMIT,
     format_deadline,
+    format_homework_draft,
     format_homework_list,
     format_members,
 )
@@ -162,6 +163,98 @@ def test_format_deadline_variants() -> None:
     assert format_deadline(date(2026, 1, 9)) == "09.01"
     assert format_deadline(None) is None
     assert format_deadline("не дата") is None
+
+
+# --- предпросмотр черновика ДЗ ---
+
+
+def _draft(
+    subject: str | None = "Математика",
+    description: str | None = "№5, стр. 12",
+    deadline: str | None = "2026-10-05",
+    needs_clarification: bool = False,
+    clarification_question: str | None = None,
+    is_duplicate: bool = False,
+    duplicate_description: str | None = None,
+) -> dict:
+    return {
+        "subject": subject,
+        "description": description,
+        "deadline": deadline,
+        "needs_clarification": needs_clarification,
+        "clarification_question": clarification_question,
+        "is_duplicate": is_duplicate,
+        "duplicate_description": duplicate_description,
+    }
+
+
+def test_draft_shows_subject_description_and_deadline() -> None:
+    text = format_homework_draft(_draft())
+
+    assert "Понял так:" in text
+    assert "Предмет: Математика" in text
+    assert "Задание: №5, стр. 12" in text
+    assert "Срок: 05.10" in text
+
+
+def test_draft_without_subject_and_deadline_uses_placeholders() -> None:
+    text = format_homework_draft(
+        _draft(subject=None, deadline=None, description="")
+    )
+
+    assert "Предмет: предмет не определён" in text
+    assert "Срок: не указан" in text
+
+
+def test_draft_shows_clarification_question() -> None:
+    text = format_homework_draft(
+        _draft(
+            subject=None,
+            needs_clarification=True,
+            clarification_question="По какому предмету?",
+        )
+    )
+
+    assert "По какому предмету?" in text
+
+
+def test_draft_shows_existing_description_for_duplicate() -> None:
+    text = format_homework_draft(
+        _draft(is_duplicate=True, duplicate_description="Стр. 10, №5")
+    )
+
+    assert "Похоже, это уже было: Стр. 10, №5" in text
+
+
+def test_draft_duplicate_falls_back_to_current_description() -> None:
+    text = format_homework_draft(
+        _draft(is_duplicate=True, duplicate_description=None)
+    )
+
+    assert "Похоже, это уже было: №5, стр. 12" in text
+
+
+def test_draft_html_escaped_in_all_llm_fields() -> None:
+    text = format_homework_draft(
+        _draft(
+            subject="<b>Математика</b>",
+            description="5 & 6",
+            needs_clarification=True,
+            clarification_question="<i>что?</i>",
+        )
+    )
+
+    assert "<b>Математика</b>" not in text
+    assert "&lt;b&gt;Математика&lt;/b&gt;" in text
+    assert "5 &amp; 6" in text
+    assert "&lt;i&gt;что?&lt;/i&gt;" in text
+
+
+def test_draft_long_description_is_truncated() -> None:
+    text = format_homework_draft(_draft(description="я" * 500))
+
+    assert "…" in text
+    assert len(text) < 500
 
 
 # --- состав группы и права ---

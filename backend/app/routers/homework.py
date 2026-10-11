@@ -121,6 +121,7 @@ def draft_homework_endpoint(
     )
 
     is_duplicate = False
+    duplicate_of_id = None
     duplicate_description = None
     if candidates_items:
         candidates = [
@@ -131,12 +132,15 @@ def draft_homework_endpoint(
             }
             for candidate in candidates_items
         ]
-        duplicate_of_id = check_duplicate(payload.raw_text, candidates)
+        found_id = check_duplicate(payload.raw_text, candidates)
         existing = next(
-            (item for item in candidates_items if item.id == duplicate_of_id), None
+            (item for item in candidates_items if item.id == found_id), None
         )
         if existing is not None:
             is_duplicate = True
+            # id отдаём боту: он вернёт его в confirm, и подтверждение дубликата
+            # вернёт существующую запись вместо создания второй.
+            duplicate_of_id = existing.id
             duplicate_description = existing.description
 
     return HomeworkDraftOut(
@@ -146,6 +150,7 @@ def draft_homework_endpoint(
         needs_clarification=parsed.needs_clarification,
         clarification_question=parsed.clarification_question,
         is_duplicate=is_duplicate,
+        duplicate_of_id=duplicate_of_id,
         duplicate_description=duplicate_description,
     )
 

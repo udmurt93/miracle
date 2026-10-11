@@ -205,7 +205,36 @@ def test_draft_reports_duplicate_with_existing_description(
     draft = _draft(owner_client)
 
     assert draft["is_duplicate"] is True
+    # id нужен боту: он вернёт его в confirm, чтобы не создать вторую запись.
+    assert draft["duplicate_of_id"] == first["id"]
     assert draft["duplicate_description"] == "Стр. 10, №5"
+
+
+def test_confirm_with_draft_duplicate_id_does_not_create_second_row(
+    owner_client, parser_calls, session_factory, monkeypatch
+) -> None:
+    """Сквозной путь бота: черновик-дубликат → confirm с его же id.
+
+    Нажатие «✅ Всё верно» на дубликате должно вернуть существующее задание,
+    а не создать второе.
+    """
+    first = _create(owner_client)
+    monkeypatch.setattr(
+        homework_router, "check_duplicate", lambda *args, **kwargs: first["id"]
+    )
+
+    draft = _draft(owner_client)
+    saved = _confirm(
+        owner_client,
+        subject=draft["subject"],
+        description=draft["description"],
+        deadline=draft["deadline"],
+        duplicate_of_id=draft["duplicate_of_id"],
+    )
+
+    assert saved["id"] == first["id"]
+    assert saved["is_duplicate"] is True
+    assert _counts(session_factory) == (1, 1)
 
 
 # --- подтверждение: запись без LLM ---

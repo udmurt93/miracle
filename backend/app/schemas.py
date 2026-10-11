@@ -101,6 +101,9 @@ class HomeworkDraftOut(BaseModel):
     needs_clarification: bool
     clarification_question: str | None
     is_duplicate: bool = False
+    # id существующего задания, если черновик — его дубликат. Нужен, чтобы
+    # подтверждение вернуло существующую запись, а не создало вторую.
+    duplicate_of_id: int | None = None
     duplicate_description: str | None = None
 
 

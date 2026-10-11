@@ -36,6 +36,12 @@ POSTING_POLICY_EVERYONE = "everyone"
 MEMBER_LIST_HEADER = "Участники группы"
 MEMBER_NAME_BUTTON_LIMIT = 30
 
+# Предпросмотр черновика ДЗ.
+DRAFT_HEADER = "Понял так:"
+DRAFT_NO_SUBJECT = "предмет не определён"
+DRAFT_NO_DEADLINE = "не указан"
+DRAFT_DUPLICATE_PREFIX = "Похоже, это уже было:"
+
 
 def _truncate(text: str, limit: int) -> str:
     """Обрезать строку до `limit` символов, добавив многоточие."""
@@ -170,6 +176,44 @@ def format_homework_list(
         if len(text) <= TEXT_LIMIT or shown <= 1:
             return text, keyboard
         shown -= 1
+
+
+def format_homework_draft(draft: dict) -> str:
+    """Собрать предпросмотр черновика ДЗ (HTML) для подтверждения.
+
+    `draft` — ответ бэкенда (`HomeworkDraftOut`): subject, description, deadline,
+    needs_clarification, clarification_question, is_duplicate,
+    duplicate_description. Всё, что пришло от LLM, экранируется: сообщение
+    уходит с `parse_mode=HTML`.
+    """
+    subject = draft.get("subject")
+    description = draft.get("description") or ""
+    deadline = format_deadline(draft.get("deadline"))
+
+    subject_text = _escape(subject) if subject else DRAFT_NO_SUBJECT
+    lines = [
+        f"<b>{DRAFT_HEADER}</b>",
+        f"Предмет: {subject_text}",
+        # Сначала обрезаем сырой текст, потом экранируем — иначе можно разрезать
+        # HTML-сущность (&amp;) пополам.
+        f"Задание: {_escape(_truncate(description, DESCRIPTION_TEXT_LIMIT))}",
+        f"Срок: {deadline if deadline is not None else DRAFT_NO_DEADLINE}",
+    ]
+
+    if draft.get("needs_clarification"):
+        question = draft.get("clarification_question") or DRAFT_NO_SUBJECT
+        lines.append(f"❓ {_escape(question)}")
+
+    if draft.get("is_duplicate"):
+        # Показываем описание уже существующего задания, а если бэкенд его не
+        # прислал — хотя бы текущее.
+        existing = draft.get("duplicate_description") or description
+        lines.append(
+            f"{DRAFT_DUPLICATE_PREFIX} "
+            f"{_escape(_truncate(existing, DESCRIPTION_TEXT_LIMIT))}"
+        )
+
+    return "\n".join(lines)
 
 
 def format_members(

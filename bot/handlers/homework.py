@@ -1,9 +1,16 @@
 """Приём домашних заданий текстом и просмотр списка.
 
 Хендлеры не ходят в бэкенд напрямую — только через `bot.api_client`.
-Текст принимается лишь в приватном чате и только вне FSM-состояний
-(`StateFilter(None)`), чтобы не перехватывать ввод инвайт-кода из
-онбординга (`OnboardingStates.waiting_for_code`).
+
+Приём ДЗ двухшаговый: свободный текст уходит в `POST /homework/draft` (в базе
+по нему НИЧЕГО не создаётся), бот показывает предпросмотр и три кнопки —
+сохранить, уточнить, отменить. Запись появляется только после «✅ Всё верно»,
+поэтому мусор вроде «машина» в списке не оседает.
+
+Текст принимается лишь в приватном чате. Свободный текст вне FSM
+(`StateFilter(None)`) — новое задание; текст в `waiting_for_clarification` —
+уточнение к текущему черновику. В `confirming` текст не обрабатывается вообще:
+там ждём нажатия кнопки.
 """
 
 from __future__ import annotations
@@ -15,12 +22,18 @@ from aiogram import F, Router
 from aiogram.enums import ChatAction, ChatType
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, StateFilter
-from aiogram.types import CallbackQuery, Message
+from aiogram.fsm.context import FSMContext
+from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message
 
 from bot import api_client
 from bot.api_client import ApiError
-from bot.formatting import format_deadline, format_homework_list
-from bot.keyboards import onboarding_keyboard
+from bot.formatting import format_deadline, format_homework_draft, format_homework_list
+from bot.keyboards import (
+    empty_keyboard,
+    homework_confirmation_keyboard,
+    onboarding_keyboard,
+)
+from bot.states import HomeworkStates
 
 logger = logging.getLogger("miracle.bot.homework")
 
@@ -28,6 +41,9 @@ router = Router(name="homework")
 
 SERVICE_UNAVAILABLE_TEXT = "Сервис временно недоступен, попробуйте через минуту."
 GENERIC_ERROR_TEXT = "Что-то пошло не так. Попробуйте позже."
+STALE_CONFIRMATION_TEXT = "Это подтверждение устарело, отправьте задание заново"
+CLARIFICATION_PROMPT_TEXT = "Напишите уточнение: предмет, дату или что уточнить."
+CANCELLED_TEXT = "Отменено, задание не записано"
 
 
 async def _is_not_command(message: Message) -> bool:
@@ -45,42 +61,165 @@ def _describe(result: dict) -> str:
     return description
 
 
-def _format_posting_result(result: dict) -> str:
-    """Собрать ответ пользователю по результату публикации ДЗ."""
-    if result.get("needs_clarification"):
-        question = result.get("clarification_question") or "не указан предмет"
-        return (
-            f"Не понял, к какому предмету это относится: {question}. "
-            "Задание сохранено без предмета, напишите его заново с предметом."
-        )
-    if result.get("is_duplicate"):
-        return f"Похоже, это уже было: {_describe(result)}"
-
+def _format_saved_result(result: dict) -> str:
+    """Собрать ответ на подтверждённый черновик."""
+    description = _describe(result)
     deadline = format_deadline(result.get("deadline"))
     suffix = "Срок не указан" if deadline is None else f"Срок: {deadline}"
-    return f"Записал: {_describe(result)}. {suffix}"
+    if result.get("is_duplicate"):
+        return f"Это задание уже есть: {description}. {suffix}"
+    return f"Записал: {description}. {suffix}"
 
 
-async def _handle_api_error(message: Message, error: ApiError) -> None:
-    """Показать пользователю понятный текст по HTTP-статусу бэкенда."""
+def _api_error_text(error: ApiError) -> tuple[str, InlineKeyboardMarkup | None]:
+    """Текст и клавиатура для ошибки бэкенда — один набор на все хендлеры."""
     if error.status_code == 404:
-        await message.answer("Сначала нажмите /start")
-    elif error.status_code == 400:
-        await message.answer(
-            "Вы ещё не в группе.",
-            reply_markup=onboarding_keyboard(),
-        )
-    elif error.status_code == 403:
-        await message.answer(
+        return "Сначала нажмите /start", None
+    if error.status_code == 400:
+        return "Вы ещё не в группе.", onboarding_keyboard()
+    if error.status_code == 403:
+        return (
             "У вас нет права добавлять задания. "
-            "Попросите владельца группы выдать его."
+            "Попросите владельца группы выдать его.",
+            None,
         )
-    elif error.status_code >= 500:
-        logger.warning("Backend returned %s: %s", error.status_code, error.detail)
+    if error.status_code >= 500:
+        return SERVICE_UNAVAILABLE_TEXT, None
+    return GENERIC_ERROR_TEXT, None
+
+
+def _log_api_error(error: ApiError, context: str) -> None:
+    """404/400/403 — ожидаемые ответы (они не баг), логировать их незачем."""
+    if error.status_code not in (404, 400, 403):
+        logger.warning(
+            "Backend returned %s on %s: %s",
+            error.status_code,
+            context,
+            error.detail,
+        )
+
+
+async def _handle_api_error(message: Message, error: ApiError, context: str) -> None:
+    """Показать пользователю понятный текст по HTTP-статусу бэкенда."""
+    _log_api_error(error, context)
+    text, keyboard = _api_error_text(error)
+    await message.answer(text, reply_markup=keyboard)
+
+
+async def _answer_callback_error(
+    callback: CallbackQuery,
+    text: str,
+    keyboard: InlineKeyboardMarkup | None = None,
+) -> None:
+    """Ответить на колбэк ошибкой: снять «часики» и прислать текст сообщением.
+
+    Сообщением, а не alert'ом: в alert клавиатуру не приложишь, а для 400 нужен
+    `onboarding_keyboard()`.
+    """
+    await callback.answer()
+    await callback.message.answer(text, reply_markup=keyboard)
+
+
+async def _handle_callback_api_error(
+    callback: CallbackQuery, error: ApiError, context: str
+) -> None:
+    _log_api_error(error, context)
+    text, keyboard = _api_error_text(error)
+    await _answer_callback_error(callback, text, keyboard)
+
+
+async def _edit_message(callback: CallbackQuery, text: str) -> None:
+    """Заменить сообщение с черновиком итогом и убрать кнопки подтверждения."""
+    try:
+        await callback.message.edit_text(text, reply_markup=empty_keyboard())
+    except TelegramBadRequest as error:
+        # Повторное нажатие на ту же кнопку даёт идентичный текст — не ошибка.
+        if "message is not modified" not in str(error):
+            raise
+
+
+async def _start_draft(
+    message: Message,
+    state: FSMContext,
+    raw_text: str,
+    clarifications: list[str],
+) -> None:
+    """Разобрать текст и показать предпросмотр с кнопками подтверждения.
+
+    Состояние выставляется ТОЛЬКО при успешном разборе. При ошибке состояние
+    сбрасывается: иначе после неудачного уточнения пользователь залип бы в
+    `waiting_for_clarification`, а черновика для подтверждения у него нет.
+    """
+    await message.bot.send_chat_action(message.chat.id, ChatAction.TYPING)
+    try:
+        draft = await api_client.draft_homework(
+            message.from_user.id, raw_text, clarifications
+        )
+    except ApiError as error:
+        await state.clear()
+        await _handle_api_error(message, error, "draft_homework")
+        return
+    except (httpx.ConnectError, httpx.TimeoutException) as error:
+        await state.clear()
+        logger.warning("Backend unavailable on draft_homework: %s", error)
         await message.answer(SERVICE_UNAVAILABLE_TEXT)
-    else:
-        logger.warning("Backend returned %s: %s", error.status_code, error.detail)
+        return
+    except Exception:  # noqa: BLE001 — не роняем polling из-за одного апдейта
+        await state.clear()
+        logger.exception("Unexpected error on draft_homework")
         await message.answer(GENERIC_ERROR_TEXT)
+        return
+
+    await state.set_state(HomeworkStates.confirming)
+    await state.update_data(
+        raw_text=raw_text,
+        clarifications=clarifications,
+        draft=draft,
+    )
+    await message.answer(
+        format_homework_draft(draft),
+        parse_mode="HTML",
+        reply_markup=homework_confirmation_keyboard(),
+    )
+
+
+async def _confirm_draft(
+    callback: CallbackQuery,
+    state: FSMContext,
+    draft: dict,
+    raw_text: str,
+) -> None:
+    """Сохранить подтверждённый черновик.
+
+    При ошибке состояние НЕ сбрасывается: предпросмотр и кнопки остаются на
+    месте, поэтому «Всё верно» можно нажать ещё раз.
+    """
+    try:
+        result = await api_client.save_homework(
+            callback.from_user.id,
+            raw_text,
+            draft.get("subject"),
+            draft.get("description"),
+            draft.get("deadline"),
+            # Бэкенд отдаёт id существующего задания только если он есть в
+            # ответе черновика; иначе None — сохраняем как новое.
+            draft.get("duplicate_of_id"),
+        )
+    except ApiError as error:
+        await _handle_callback_api_error(callback, error, "save_homework")
+        return
+    except (httpx.ConnectError, httpx.TimeoutException) as error:
+        logger.warning("Backend unavailable on save_homework: %s", error)
+        await _answer_callback_error(callback, SERVICE_UNAVAILABLE_TEXT)
+        return
+    except Exception:  # noqa: BLE001 — не роняем polling из-за одного апдейта
+        logger.exception("Unexpected error on save_homework")
+        await _answer_callback_error(callback, GENERIC_ERROR_TEXT)
+        return
+
+    await state.clear()
+    await callback.answer()
+    await _edit_message(callback, _format_saved_result(result))
 
 
 @router.message(Command("list"))
@@ -89,7 +228,7 @@ async def handle_list(message: Message) -> None:
     try:
         items = await api_client.list_homework(message.from_user.id)
     except ApiError as error:
-        await _handle_api_error(message, error)
+        await _handle_api_error(message, error, "list_homework")
         return
     except (httpx.ConnectError, httpx.TimeoutException) as error:
         logger.warning("Backend unavailable on list_homework: %s", error)
@@ -108,34 +247,72 @@ async def handle_list(message: Message) -> None:
 
 
 @router.message(F.chat.type == ChatType.PRIVATE, StateFilter(None), F.text, _is_not_command)
-async def handle_homework_text(message: Message) -> None:
-    """Принять свободный текст как задание (private, вне FSM, не команда)."""
+async def handle_homework_text(message: Message, state: FSMContext) -> None:
+    """Свободный текст вне FSM — новое задание: показываем черновик."""
     text = (message.text or "").strip()
     if not text:
         return
 
-    await message.bot.send_chat_action(message.chat.id, ChatAction.TYPING)
-    try:
-        result = await api_client.post_homework(message.from_user.id, text)
-    except ApiError as error:
-        await _handle_api_error(message, error)
-        return
-    except (httpx.ConnectError, httpx.TimeoutException) as error:
-        logger.warning("Backend unavailable on post_homework: %s", error)
-        await message.answer(SERVICE_UNAVAILABLE_TEXT)
-        return
-    except Exception:  # noqa: BLE001 — не роняем polling из-за одного апдейта
-        logger.exception("Unexpected error on post_homework")
-        await message.answer(GENERIC_ERROR_TEXT)
+    await _start_draft(message, state, text, [])
+
+
+@router.message(
+    F.chat.type == ChatType.PRIVATE,
+    StateFilter(HomeworkStates.waiting_for_clarification),
+    F.text,
+    _is_not_command,
+)
+async def handle_clarification_text(message: Message, state: FSMContext) -> None:
+    """Уточнение к черновику: переразбираем исходный текст вместе с уточнениями."""
+    text = (message.text or "").strip()
+    if not text:
         return
 
-    await message.answer(_format_posting_result(result))
+    data = await state.get_data()
+    raw_text = data.get("raw_text")
+    if raw_text is None:
+        # Черновика в хранилище нет (например, FSM очистился) — считаем текст
+        # новым заданием, чтобы пользователь не остался без ответа.
+        await state.clear()
+        await _start_draft(message, state, text, [])
+        return
+
+    clarifications = [*(data.get("clarifications") or []), text]
+    await _start_draft(message, state, raw_text, clarifications)
 
 
 @router.message(F.chat.type == ChatType.PRIVATE, StateFilter(None), ~F.text)
 async def handle_unsupported_content(message: Message) -> None:
     """Фото/видео/документы пока не поддерживаем — просим текст."""
     await message.answer("Пока принимаю только текст.")
+
+
+@router.callback_query(F.data.startswith("hw:"))
+async def handle_homework_callback(callback: CallbackQuery, state: FSMContext) -> None:
+    """Кнопки подтверждения черновика: сохранить, уточнить, отменить."""
+    action = callback.data.split(":", 1)[1]
+    data = await state.get_data()
+    draft = data.get("draft")
+    raw_text = data.get("raw_text")
+
+    if draft is None or raw_text is None:
+        # Кнопка от старого черновика: состояние уже сброшено или бот
+        # перезапускался (MemoryStorage). Сохранять нечего.
+        await callback.answer(STALE_CONFIRMATION_TEXT, show_alert=True)
+        return
+
+    if action == "confirm":
+        await _confirm_draft(callback, state, draft, raw_text)
+    elif action == "clarify":
+        await state.set_state(HomeworkStates.waiting_for_clarification)
+        await callback.answer()
+        await callback.message.answer(CLARIFICATION_PROMPT_TEXT)
+    elif action == "cancel":
+        await state.clear()
+        await callback.answer()
+        await _edit_message(callback, CANCELLED_TEXT)
+    else:
+        await callback.answer(STALE_CONFIRMATION_TEXT, show_alert=True)
 
 
 @router.callback_query(F.data.startswith("toggle:"))

@@ -116,7 +116,38 @@ async def test_create_group_raises_409_with_detail(fake_http: _Recorder) -> None
 
 
 @pytest.mark.anyio
-async def test_post_homework_propagates_403(fake_http: _Recorder) -> None:
+async def test_draft_homework_sends_text_and_clarifications(
+    fake_http: _Recorder,
+) -> None:
+    draft = {"subject": "Математика", "description": "№5", "is_duplicate": False}
+    fake_http.queue(_json_response(200, draft))
+
+    result = await api_client.draft_homework(555, "матан №5", ["это математика"])
+
+    assert result == draft
+    call = fake_http.calls[0]
+    assert call["method"] == "POST"
+    assert call["url"] == "/homework/draft"
+    assert call["kwargs"]["json"] == {
+        "telegram_user_id": 555,
+        "raw_text": "матан №5",
+        "clarifications": ["это математика"],
+    }
+
+
+@pytest.mark.anyio
+async def test_draft_homework_sends_empty_clarifications_by_default(
+    fake_http: _Recorder,
+) -> None:
+    fake_http.queue(_json_response(200, {"subject": None}))
+
+    await api_client.draft_homework(555, "матан №5")
+
+    assert fake_http.calls[0]["kwargs"]["json"]["clarifications"] == []
+
+
+@pytest.mark.anyio
+async def test_draft_homework_propagates_403(fake_http: _Recorder) -> None:
     fake_http.queue(
         _json_response(
             403, {"detail": "Only members allowed to post can submit homework"}
@@ -124,24 +155,59 @@ async def test_post_homework_propagates_403(fake_http: _Recorder) -> None:
     )
 
     with pytest.raises(ApiError) as exc_info:
-        await api_client.post_homework(telegram_user_id=555, raw_text="ДЗ по матану")
+        await api_client.draft_homework(555, "ДЗ по матану")
 
     assert exc_info.value.status_code == 403
     assert exc_info.value.detail == "Only members allowed to post can submit homework"
 
 
 @pytest.mark.anyio
-async def test_post_homework_returns_parsed_dict(fake_http: _Recorder) -> None:
-    item = {"id": 42, "subject": "Матан", "is_duplicate": False}
+async def test_save_homework_sends_confirmed_fields(fake_http: _Recorder) -> None:
+    item = {"id": 42, "subject": "Математика", "is_duplicate": False}
     fake_http.queue(_json_response(200, item))
 
-    result = await api_client.post_homework(telegram_user_id=555, raw_text="ДЗ")
+    result = await api_client.save_homework(
+        555,
+        "матан №5",
+        subject="Математика",
+        description="№5",
+        deadline="2026-10-05",
+        duplicate_of_id=7,
+    )
 
     assert result == item
     call = fake_http.calls[0]
     assert call["method"] == "POST"
     assert call["url"] == "/homework"
-    assert call["kwargs"]["json"] == {"telegram_user_id": 555, "raw_text": "ДЗ"}
+    assert call["kwargs"]["json"] == {
+        "telegram_user_id": 555,
+        "raw_text": "матан №5",
+        "subject": "Математика",
+        "description": "№5",
+        "deadline": "2026-10-05",
+        "duplicate_of_id": 7,
+    }
+
+
+@pytest.mark.anyio
+async def test_save_homework_sends_null_duplicate_by_default(
+    fake_http: _Recorder,
+) -> None:
+    fake_http.queue(_json_response(200, {"id": 42}))
+
+    await api_client.save_homework(555, "матан №5", "Математика", "№5", None)
+
+    assert fake_http.calls[0]["kwargs"]["json"]["duplicate_of_id"] is None
+
+
+@pytest.mark.anyio
+async def test_save_homework_propagates_403(fake_http: _Recorder) -> None:
+    fake_http.queue(_json_response(403, {"detail": "no posting rights"}))
+
+    with pytest.raises(ApiError) as exc_info:
+        await api_client.save_homework(555, "ДЗ", "Математика", "№5", None)
+
+    assert exc_info.value.status_code == 403
 
 
 @pytest.mark.anyio

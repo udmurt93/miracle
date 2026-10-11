@@ -3,7 +3,8 @@
 Сеть не используется: HTTP-клиент бэкенда (`bot.api_client`) мокается, Telegram
 отвечает заглушкой из `tests/unit/conftest.py`. Хендлеры прогоняются через
 настоящий `Dispatcher` с роутерами онбординга и ДЗ — это проверяет, что
-`StateFilter(None)` и порядок роутеров не ломают ввод инвайт-кода.
+`StateFilter` и порядок роутеров не ломают ни ввод инвайт-кода, ни диалог
+подтверждения.
 """
 
 from __future__ import annotations
@@ -14,10 +15,22 @@ from aiogram.fsm.storage.base import StorageKey
 
 from bot import api_client
 from bot.api_client import ApiError
+from bot.states import HomeworkStates
 from tests.unit.conftest import feed_callback, feed_message
 
+# Ответ POST /homework/draft (HomeworkDraftOut).
+DRAFT = {
+    "subject": "Математика",
+    "description": "№5, стр. 12",
+    "deadline": "2026-10-05",
+    "needs_clarification": False,
+    "clarification_question": None,
+    "is_duplicate": False,
+    "duplicate_description": None,
+}
 
-POSTED = {
+# Ответ POST /homework (HomeworkOut).
+SAVED = {
     "id": 7,
     "subject": "Математика",
     "description": "№5, стр. 12",
@@ -50,72 +63,306 @@ def _patch(monkeypatch: pytest.MonkeyPatch, **funcs) -> None:
         monkeypatch.setattr(api_client, name, func)
 
 
+async def _state(dp, bot, user_id: int):
+    key = StorageKey(bot_id=bot.id, chat_id=user_id, user_id=user_id)
+    return await dp.fsm.storage.get_state(key)
+
+
+def _buttons(markup) -> list[str]:
+    return [
+        button.callback_data
+        for row in markup.inline_keyboard
+        for button in row
+    ]
+
+
+@pytest.fixture
+def draft_and_save(monkeypatch):
+    """Моки черновика и сохранения + журналы вызовов."""
+    draft_calls: list[tuple] = []
+    save_calls: list[tuple] = []
+
+    async def fake_draft(user_id, raw_text, clarifications=None):
+        draft_calls.append((user_id, raw_text, list(clarifications or [])))
+        return DRAFT
+
+    async def fake_save(
+        user_id, raw_text, subject, description, deadline, duplicate_of_id=None
+    ):
+        save_calls.append(
+            (user_id, raw_text, subject, description, deadline, duplicate_of_id)
+        )
+        return SAVED
+
+    _patch(monkeypatch, draft_homework=fake_draft, save_homework=fake_save)
+    return draft_calls, save_calls
+
+
+# --- предпросмотр черновика ---
+
+
 @pytest.mark.anyio
-async def test_text_posts_homework_and_reports_deadline(
-    dp, bot, session_fake, monkeypatch
+async def test_text_shows_draft_preview_and_saves_nothing(
+    dp, bot, session_fake, draft_and_save
 ) -> None:
-    sent: list[tuple] = []
-
-    async def fake_post(user_id: int, raw_text: str) -> dict:
-        sent.append((user_id, raw_text))
-        return POSTED
-
-    _patch(monkeypatch, post_homework=fake_post)
+    draft_calls, save_calls = draft_and_save
 
     await feed_message(dp, bot, "матан №5 стр 12 до 5 октября", 2001)
 
-    assert sent == [(2001, "матан №5 стр 12 до 5 октября")]
-    reply = session_fake.sent[-1]["text"]
-    assert reply == "Записал: [Математика] №5, стр. 12. Срок: 05.10"
-    # Перед ответом бот показывает «печатает».
+    assert draft_calls == [(2001, "матан №5 стр 12 до 5 октября", [])]
+    # Главное: черновик в базу не пишется, пока не нажата кнопка.
+    assert save_calls == []
+
+    last = session_fake.sent[-1]
+    assert last["parse_mode"] == "HTML"
+    assert "Понял так:" in last["text"]
+    assert "Математика" in last["text"]
+    assert "№5, стр. 12" in last["text"]
+    assert "05.10" in last["text"]
+    assert _buttons(last["reply_markup"]) == ["hw:confirm", "hw:cancel", "hw:clarify"]
+    # Перед разбором бот показывает «печатает».
     assert session_fake.actions and session_fake.actions[-1]["action"] == "typing"
+    assert await _state(dp, bot, 2001) == HomeworkStates.confirming
 
 
 @pytest.mark.anyio
-async def test_text_without_deadline_says_so(
+async def test_draft_without_deadline_says_not_set(
     dp, bot, session_fake, monkeypatch
 ) -> None:
-    async def fake_post(*args, **kwargs) -> dict:
-        return {**POSTED, "deadline": None}
+    async def fake_draft(*args, **kwargs) -> dict:
+        return {**DRAFT, "deadline": None}
 
-    _patch(monkeypatch, post_homework=fake_post)
+    _patch(monkeypatch, draft_homework=fake_draft)
 
     await feed_message(dp, bot, "матан №5", 2002)
 
-    assert "Срок не указан" in session_fake.sent[-1]["text"]
+    assert "Срок: не указан" in session_fake.sent[-1]["text"]
 
 
 @pytest.mark.anyio
-async def test_clarification_reply(
+async def test_draft_without_subject_shows_placeholder_and_question(
     dp, bot, session_fake, monkeypatch
 ) -> None:
-    async def fake_post(*args, **kwargs) -> dict:
+    async def fake_draft(*args, **kwargs) -> dict:
         return {
-            **POSTED,
+            **DRAFT,
             "subject": None,
             "needs_clarification": True,
             "clarification_question": "какой предмет?",
         }
 
-    _patch(monkeypatch, post_homework=fake_post)
+    _patch(monkeypatch, draft_homework=fake_draft)
 
     await feed_message(dp, bot, "прочитать параграф", 2003)
 
-    reply = session_fake.sent[-1]["text"]
-    assert "Не понял, к какому предмету это относится: какой предмет?" in reply
-    assert "напишите его заново с предметом" in reply
+    text = session_fake.sent[-1]["text"]
+    assert "Предмет: предмет не определён" in text
+    assert "какой предмет?" in text
 
 
 @pytest.mark.anyio
-async def test_duplicate_reply(dp, bot, session_fake, monkeypatch) -> None:
-    async def fake_post(*args, **kwargs) -> dict:
-        return {**POSTED, "is_duplicate": True}
+async def test_draft_duplicate_warns_about_existing(
+    dp, bot, session_fake, monkeypatch
+) -> None:
+    async def fake_draft(*args, **kwargs) -> dict:
+        return {
+            **DRAFT,
+            "is_duplicate": True,
+            "duplicate_description": "Стр. 10, №5",
+        }
 
-    _patch(monkeypatch, post_homework=fake_post)
+    _patch(monkeypatch, draft_homework=fake_draft)
 
     await feed_message(dp, bot, "матан №5", 2004)
 
-    assert session_fake.sent[-1]["text"] == "Похоже, это уже было: [Математика] №5, стр. 12"
+    assert "Похоже, это уже было: Стр. 10, №5" in session_fake.sent[-1]["text"]
+
+
+# --- подтверждение ---
+
+
+@pytest.mark.anyio
+async def test_confirm_saves_draft_fields_and_clears_state(
+    dp, bot, session_fake, draft_and_save
+) -> None:
+    _draft_calls, save_calls = draft_and_save
+
+    await feed_message(dp, bot, "матан №5", 2005)
+    await feed_callback(dp, bot, "hw:confirm", 2005)
+
+    assert save_calls == [
+        (2005, "матан №5", "Математика", "№5, стр. 12", "2026-10-05", None)
+    ]
+    assert await _state(dp, bot, 2005) is None
+    assert (
+        session_fake.edits[-1]["text"]
+        == "Записал: [Математика] №5, стр. 12. Срок: 05.10"
+    )
+    # Кнопки подтверждения убираются: нажать «Всё верно» второй раз не на что.
+    assert session_fake.edits[-1]["reply_markup"].inline_keyboard == []
+
+
+@pytest.mark.anyio
+async def test_confirm_reports_existing_homework(
+    dp, bot, session_fake, monkeypatch
+) -> None:
+    async def fake_draft(*args, **kwargs) -> dict:
+        return DRAFT
+
+    async def fake_save(*args, **kwargs) -> dict:
+        return {**SAVED, "is_duplicate": True}
+
+    _patch(monkeypatch, draft_homework=fake_draft, save_homework=fake_save)
+
+    await feed_message(dp, bot, "матан №5", 2006)
+    await feed_callback(dp, bot, "hw:confirm", 2006)
+
+    assert (
+        session_fake.edits[-1]["text"]
+        == "Это задание уже есть: [Математика] №5, стр. 12. Срок: 05.10"
+    )
+
+
+@pytest.mark.anyio
+async def test_confirm_forwards_duplicate_of_id_from_draft(
+    dp, bot, session_fake, monkeypatch
+) -> None:
+    """id дубля из черновика уходит обратно в confirm.
+
+    Так подтверждение дубликата возвращает существующее задание, а не создаёт
+    второе: бэкенд отдаёт `duplicate_of_id` в `HomeworkDraftOut`.
+    """
+    saved: list[tuple] = []
+
+    async def fake_draft(*args, **kwargs) -> dict:
+        return {**DRAFT, "is_duplicate": True, "duplicate_of_id": 99}
+
+    async def fake_save(*args, **kwargs) -> dict:
+        saved.append(args)
+        return {**SAVED, "is_duplicate": True}
+
+    _patch(monkeypatch, draft_homework=fake_draft, save_homework=fake_save)
+
+    await feed_message(dp, bot, "матан №5", 2007)
+    await feed_callback(dp, bot, "hw:confirm", 2007)
+
+    assert saved[0][5] == 99
+
+
+# --- уточнение ---
+
+
+@pytest.mark.anyio
+async def test_clarify_asks_and_reparses_with_original_text(
+    dp, bot, session_fake, draft_and_save
+) -> None:
+    draft_calls, save_calls = draft_and_save
+
+    await feed_message(dp, bot, "стр 5", 2008)
+    await feed_callback(dp, bot, "hw:clarify", 2008)
+
+    assert (
+        session_fake.sent[-1]["text"]
+        == "Напишите уточнение: предмет, дату или что уточнить."
+    )
+    assert await _state(dp, bot, 2008) == HomeworkStates.waiting_for_clarification
+
+    await feed_message(dp, bot, "это математика", 2008, update_id=3)
+
+    # Повторный разбор идёт с ИСХОДНЫМ текстом и накопленными уточнениями.
+    assert draft_calls == [
+        (2008, "стр 5", []),
+        (2008, "стр 5", ["это математика"]),
+    ]
+    assert save_calls == []
+    assert "Понял так:" in session_fake.sent[-1]["text"]
+    # После нового предпросмотра снова ждём кнопку, а не текст.
+    assert await _state(dp, bot, 2008) == HomeworkStates.confirming
+
+
+@pytest.mark.anyio
+async def test_clarifications_accumulate_across_rounds(
+    dp, bot, session_fake, draft_and_save
+) -> None:
+    draft_calls, _save_calls = draft_and_save
+
+    await feed_message(dp, bot, "стр 5", 2009)
+    await feed_callback(dp, bot, "hw:clarify", 2009)
+    await feed_message(dp, bot, "это математика", 2009, update_id=3)
+    await feed_callback(dp, bot, "hw:clarify", 2009, update_id=4)
+    await feed_message(dp, bot, "до пятницы", 2009, update_id=5)
+
+    assert draft_calls[-1] == (
+        2009,
+        "стр 5",
+        ["это математика", "до пятницы"],
+    )
+
+
+@pytest.mark.anyio
+async def test_draft_error_during_clarification_does_not_stick(
+    dp, bot, session_fake, monkeypatch
+) -> None:
+    """Ошибка на повторном разборе не оставляет пользователя в ожидании."""
+    calls: list = []
+
+    async def fake_draft(*args, **kwargs) -> dict:
+        calls.append(args)
+        if len(calls) == 1:
+            return DRAFT
+        raise ApiError(500, "backend is down")
+
+    _patch(monkeypatch, draft_homework=fake_draft)
+
+    await feed_message(dp, bot, "стр 5", 2010)
+    await feed_callback(dp, bot, "hw:clarify", 2010)
+    await feed_message(dp, bot, "это математика", 2010, update_id=3)
+
+    assert "Сервис временно недоступен" in session_fake.sent[-1]["text"]
+    assert await _state(dp, bot, 2010) is None
+
+
+# --- отмена ---
+
+
+@pytest.mark.anyio
+async def test_cancel_clears_state_and_saves_nothing(
+    dp, bot, session_fake, draft_and_save
+) -> None:
+    _draft_calls, save_calls = draft_and_save
+
+    await feed_message(dp, bot, "матан №5", 2011)
+    await feed_callback(dp, bot, "hw:cancel", 2011)
+
+    assert save_calls == []
+    assert await _state(dp, bot, 2011) is None
+    assert session_fake.edits[-1]["text"] == "Отменено, задание не записано"
+    assert session_fake.edits[-1]["reply_markup"].inline_keyboard == []
+
+
+# --- устаревшая кнопка ---
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("action", ["confirm", "clarify", "cancel"])
+async def test_stale_button_shows_alert(
+    dp, bot, session_fake, draft_and_save, action: str
+) -> None:
+    """Кнопка без черновика в FSM (бот перезапускался) — только алерт."""
+    _draft_calls, save_calls = draft_and_save
+
+    await feed_callback(dp, bot, f"hw:{action}", 2012)
+
+    assert (
+        session_fake.answered[-1]["text"]
+        == "Это подтверждение устарело, отправьте задание заново"
+    )
+    assert session_fake.answered[-1]["show_alert"] is True
+    assert session_fake.edits == []
+    assert save_calls == []
+
+
+# --- ошибки бэкенда ---
 
 
 @pytest.mark.anyio
@@ -128,47 +375,99 @@ async def test_duplicate_reply(dp, bot, session_fake, monkeypatch) -> None:
         (500, "Сервис временно недоступен"),
     ],
 )
-async def test_api_error_messages(
+async def test_draft_api_error_messages(
     dp, bot, session_fake, monkeypatch, status: int, expected: str
 ) -> None:
-    async def fake_post(*args, **kwargs) -> dict:
+    async def fake_draft(*args, **kwargs) -> dict:
         raise ApiError(status, "backend says no")
 
-    _patch(monkeypatch, post_homework=fake_post)
+    _patch(monkeypatch, draft_homework=fake_draft)
 
-    await feed_message(dp, bot, "матан №5", 2010 + status)
+    await feed_message(dp, bot, "матан №5", 2020 + status)
 
     assert expected in session_fake.sent[-1]["text"]
     if status == 400:
         # Для «не в группе» показываем клавиатуру онбординга.
         assert session_fake.sent[-1]["reply_markup"] is not None
+    # Состояние не залипает: подтверждать нечего.
+    assert await _state(dp, bot, 2020 + status) is None
 
 
 @pytest.mark.anyio
-async def test_connect_error_reports_service_unavailable(
+async def test_draft_connect_error_reports_service_unavailable(
     dp, bot, session_fake, monkeypatch
 ) -> None:
-    async def fake_post(*args, **kwargs) -> dict:
+    async def fake_draft(*args, **kwargs) -> dict:
         raise httpx.ConnectError("connection refused")
 
-    _patch(monkeypatch, post_homework=fake_post)
+    _patch(monkeypatch, draft_homework=fake_draft)
 
-    await feed_message(dp, bot, "матан №5", 2005)
+    await feed_message(dp, bot, "матан №5", 2030)
 
     assert "Сервис временно недоступен" in session_fake.sent[-1]["text"]
 
 
 @pytest.mark.anyio
-async def test_waiting_for_code_does_not_post_homework(
+@pytest.mark.parametrize(
+    ("status", "expected"),
+    [
+        (404, "Сначала нажмите /start"),
+        (403, "У вас нет права добавлять задания"),
+        (500, "Сервис временно недоступен"),
+    ],
+)
+async def test_confirm_api_error_keeps_draft_for_retry(
+    dp, bot, session_fake, draft_and_save, monkeypatch, status: int, expected: str
+) -> None:
+    """Ошибка сохранения оставляет предпросмотр: кнопку можно нажать снова."""
+    draft_calls, _save_calls = draft_and_save
+
+    async def failing_save(*args, **kwargs) -> dict:
+        raise ApiError(status, "backend says no")
+
+    _patch(monkeypatch, save_homework=failing_save)
+
+    await feed_message(dp, bot, "матан №5", 2040 + status)
+    await feed_callback(dp, bot, "hw:confirm", 2040 + status)
+
+    assert expected in session_fake.sent[-1]["text"]
+    assert await _state(dp, bot, 2040 + status) == HomeworkStates.confirming
+    assert session_fake.edits == []
+    assert draft_calls  # черновик был, повторный разбор не потребовался
+
+
+# --- фильтры состояний ---
+
+
+@pytest.mark.anyio
+async def test_text_in_confirming_does_not_start_new_draft(
+    dp, bot, session_fake, draft_and_save
+) -> None:
+    """В confirming текст не считается новым заданием — ждём кнопку."""
+    draft_calls, save_calls = draft_and_save
+
+    await feed_message(dp, bot, "матан №5", 2050)
+    sent_before = len(session_fake.sent)
+
+    await feed_message(dp, bot, "ещё одно задание", 2050, update_id=3)
+
+    assert draft_calls == [(2050, "матан №5", [])]
+    assert save_calls == []
+    assert len(session_fake.sent) == sent_before
+    assert await _state(dp, bot, 2050) == HomeworkStates.confirming
+
+
+@pytest.mark.anyio
+async def test_waiting_for_code_does_not_draft_homework(
     dp, bot, session_fake, monkeypatch
 ) -> None:
     """Ввод инвайт-кода в FSM не должен уходить как задание."""
-    post_calls: list = []
+    draft_calls: list = []
     joined: list = []
 
-    async def fake_post(*args, **kwargs) -> dict:
-        post_calls.append(args)
-        return POSTED
+    async def fake_draft(*args, **kwargs) -> dict:
+        draft_calls.append(args)
+        return DRAFT
 
     async def fake_join(user_id, full_name, invite_code) -> dict:
         joined.append((user_id, invite_code))
@@ -179,46 +478,46 @@ async def test_waiting_for_code_does_not_post_homework(
             "can_post": False,
         }
 
-    _patch(monkeypatch, post_homework=fake_post, join_group=fake_join)
+    _patch(monkeypatch, draft_homework=fake_draft, join_group=fake_join)
 
-    await feed_callback(dp, bot, "onboarding:join", 2006)
-    await feed_message(dp, bot, "abc1234", 2006)
+    await feed_callback(dp, bot, "onboarding:join", 2051)
+    await feed_message(dp, bot, "abc1234", 2051, update_id=3)
 
-    assert post_calls == []
-    assert joined == [(2006, "ABC1234")]
+    assert draft_calls == []
+    assert joined == [(2051, "ABC1234")]
 
 
 @pytest.mark.anyio
-async def test_unknown_command_does_not_post_homework(
+async def test_unknown_command_does_not_draft_homework(
     dp, bot, session_fake, monkeypatch
 ) -> None:
-    post_calls: list = []
+    draft_calls: list = []
 
-    async def fake_post(*args, **kwargs) -> dict:
-        post_calls.append(args)
-        return POSTED
+    async def fake_draft(*args, **kwargs) -> dict:
+        draft_calls.append(args)
+        return DRAFT
 
-    _patch(monkeypatch, post_homework=fake_post)
+    _patch(monkeypatch, draft_homework=fake_draft)
 
-    await feed_message(dp, bot, "/unknown", 2007)
+    await feed_message(dp, bot, "/unknown", 2052)
 
-    assert post_calls == []
+    assert draft_calls == []
     assert session_fake.sent == []
 
 
 @pytest.mark.anyio
 async def test_group_chat_text_is_ignored(dp, bot, session_fake, monkeypatch) -> None:
-    post_calls: list = []
+    draft_calls: list = []
 
-    async def fake_post(*args, **kwargs) -> dict:
-        post_calls.append(args)
-        return POSTED
+    async def fake_draft(*args, **kwargs) -> dict:
+        draft_calls.append(args)
+        return DRAFT
 
-    _patch(monkeypatch, post_homework=fake_post)
+    _patch(monkeypatch, draft_homework=fake_draft)
 
-    await feed_message(dp, bot, "матан №5", 2008, chat_type="group")
+    await feed_message(dp, bot, "матан №5", 2053, chat_type="group")
 
-    assert post_calls == []
+    assert draft_calls == []
     assert session_fake.sent == []
 
 
@@ -226,7 +525,7 @@ async def test_group_chat_text_is_ignored(dp, bot, session_fake, monkeypatch) ->
 async def test_non_text_private_message_asks_for_text(
     dp, bot, session_fake, monkeypatch
 ) -> None:
-    _patch(monkeypatch, post_homework=lambda *a, **k: None)
+    _patch(monkeypatch, draft_homework=lambda *a, **k: None)
 
     photo = {
         "file_id": "x",
@@ -234,9 +533,12 @@ async def test_non_text_private_message_asks_for_text(
         "width": 1,
         "height": 1,
     }
-    await feed_message(dp, bot, None, 2009, photo=[photo])
+    await feed_message(dp, bot, None, 2054, photo=[photo])
 
     assert session_fake.sent[-1]["text"] == "Пока принимаю только текст."
+
+
+# --- список ---
 
 
 @pytest.mark.anyio
@@ -269,6 +571,9 @@ async def test_list_with_items_sends_html(
     assert last["parse_mode"] == "HTML"
     assert "<b>Математика</b>" in last["text"]
     assert last["reply_markup"] is not None
+
+
+# --- отметки выполнения ---
 
 
 @pytest.mark.anyio
@@ -375,19 +680,3 @@ async def test_toggle_unexpected_bad_request_goes_to_global_handler(
         session_fake.answered[-1]["text"] == "Что-то пошло не так, попробуйте позже"
     )
     assert session_fake.answered[-1]["show_alert"] is True
-
-
-@pytest.mark.anyio
-async def test_state_preserved_after_homework_text(
-    dp, bot, session_fake, monkeypatch
-) -> None:
-    """Свободный текст без FSM не оставляет состояние."""
-    async def fake_post(*args, **kwargs) -> dict:
-        return POSTED
-
-    _patch(monkeypatch, post_homework=fake_post)
-
-    await feed_message(dp, bot, "матан №5", 2106)
-
-    key = StorageKey(bot_id=bot.id, chat_id=2106, user_id=2106)
-    assert await dp.fsm.storage.get_state(key) is None

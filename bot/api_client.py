@@ -212,16 +212,56 @@ async def set_policy(requester_id: int, policy: str) -> dict:
     return response.json()
 
 
-async def post_homework(telegram_user_id: int, raw_text: str) -> dict:
-    """POST /homework — опубликовать ДЗ.
+async def draft_homework(
+    telegram_user_id: int,
+    raw_text: str,
+    clarifications: list[str] | None = None,
+) -> dict:
+    """POST /homework/draft — разобрать ДЗ, НЕ записывая его в базу.
 
-    ApiError 403/400 пробрасывается как есть: хендлер сам решит, что показать
-    пользователю (нет права публикации, юзер не в группе и т.п.).
+    Черновик возвращается боту для подтверждения: subject, description,
+    deadline, needs_clarification, clarification_question, is_duplicate,
+    duplicate_description. Уточнения — предыдущие сообщения пользователя к
+    тому же заданию (повторный разбор).
+    """
+    response = await _request(
+        "POST",
+        "/homework/draft",
+        json={
+            "telegram_user_id": telegram_user_id,
+            "raw_text": raw_text,
+            "clarifications": clarifications or [],
+        },
+    )
+    return response.json()
+
+
+async def save_homework(
+    telegram_user_id: int,
+    raw_text: str,
+    subject: str | None,
+    description: str | None,
+    deadline: str | None,
+    duplicate_of_id: int | None = None,
+) -> dict:
+    """POST /homework — сохранить подтверждённый черновик.
+
+    LLM на бэкенде не вызывается: сохраняется ровно то, что подтвердил
+    пользователь. `duplicate_of_id` — id уже существующего задания: если он
+    передан, бэкенд вернёт его же с `is_duplicate=True` и новую запись не
+    создаст.
     """
     response = await _request(
         "POST",
         "/homework",
-        json={"telegram_user_id": telegram_user_id, "raw_text": raw_text},
+        json={
+            "telegram_user_id": telegram_user_id,
+            "raw_text": raw_text,
+            "subject": subject,
+            "description": description,
+            "deadline": deadline,
+            "duplicate_of_id": duplicate_of_id,
+        },
     )
     return response.json()
 
