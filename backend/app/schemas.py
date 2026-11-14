@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import date, datetime
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class CreateGroupRequest(BaseModel):
@@ -82,6 +82,29 @@ class SubjectOut(BaseModel):
     group_id: int
     name: str
     created_at: datetime
+
+
+class ScheduleEntryCreateRequest(BaseModel):
+    """Добавить предмет в расписание дня. Менять расписание может только владелец."""
+
+    telegram_user_id: int
+    # 0 = понедельник … 6 = воскресенье: диапазон проверяется схемой (422),
+    # а не констрейнтом БД — валидация живёт в сервисном слое.
+    weekday: int = Field(ge=0, le=6)
+    subject: str
+
+
+class ScheduleEntryDeleteRequest(BaseModel):
+    telegram_user_id: int
+    entry_id: int
+
+
+class ScheduleEntryOut(BaseModel):
+    """Слот расписания: предмет отдаётся строкой, как в HomeworkOut."""
+
+    id: int
+    weekday: int
+    subject: str
 
 
 class HomeworkDraftRequest(BaseModel):

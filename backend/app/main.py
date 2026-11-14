@@ -1,10 +1,11 @@
 from fastapi import FastAPI
 
-from backend.app.routers import groups, homework
+from backend.app.routers import groups, homework, schedule
 
 app = FastAPI(title="Miracle API")
 app.include_router(homework.router)
 app.include_router(groups.router)
+app.include_router(schedule.router)
 
 
 @app.get("/health")

@@ -225,19 +225,72 @@ def test_upsert_schedule_entry_is_idempotent(session: Session) -> None:
     assert session.scalar(select(func.count()).select_from(ScheduleEntry)) == 1
 
 
-def test_list_schedule_orders_by_weekday_then_subject(session: Session) -> None:
+def test_list_schedule_orders_by_weekday_then_id_and_exposes_subject_name(
+    session: Session,
+) -> None:
     group, _owner = crud.create_group(session, owner_telegram_user_id=42)
     math = crud.get_or_create_subject(session, group, "Математика")
     physics = crud.get_or_create_subject(session, group, "Физика")
     assert math is not None and physics is not None
 
-    crud.upsert_schedule_entry(session, group.id, weekday=2, subject_id=math.id)
-    crud.upsert_schedule_entry(session, group.id, weekday=0, subject_id=physics.id)
+    # Внутри одного дня порядок — по id слота: «Физика» добавлена раньше
+    # «Математики», хотя её id предмета больше.
+    physics_slot = crud.upsert_schedule_entry(
+        session, group.id, weekday=2, subject_id=physics.id
+    )
+    math_slot = crud.upsert_schedule_entry(
+        session, group.id, weekday=2, subject_id=math.id
+    )
+    monday_slot = crud.upsert_schedule_entry(
+        session, group.id, weekday=0, subject_id=math.id
+    )
 
     entries = crud.list_schedule(session, group.id)
-    assert [(entry.weekday, entry.subject_id) for entry in entries] == [
-        (0, physics.id),
-        (2, math.id),
+
+    assert [entry.id for entry in entries] == [
+        monday_slot.id,
+        physics_slot.id,
+        math_slot.id,
+    ]
+    # Связанный предмет доступен у возвращённых записей.
+    assert [entry.subject.name for entry in entries] == [
+        "Математика",
+        "Физика",
+        "Математика",
+    ]
+
+
+def test_delete_schedule_entry_removes_own_slot(session: Session) -> None:
+    group, _owner = crud.create_group(session, owner_telegram_user_id=42)
+    subject = crud.get_or_create_subject(session, group, "Математика")
+    assert subject is not None
+    entry = crud.upsert_schedule_entry(
+        session, group.id, weekday=1, subject_id=subject.id
+    )
+
+    assert crud.delete_schedule_entry(session, group.id, entry.id) is True
+    assert crud.list_schedule(session, group.id) == []
+    assert session.scalar(select(func.count()).select_from(ScheduleEntry)) == 0
+
+
+def test_delete_schedule_entry_rejects_unknown_id_and_foreign_group(
+    session: Session,
+) -> None:
+    group_a, _owner_a = crud.create_group(session, owner_telegram_user_id=1)
+    group_b, _owner_b = crud.create_group(session, owner_telegram_user_id=2)
+    subject_b = crud.get_or_create_subject(session, group_b, "Математика")
+    assert subject_b is not None
+    foreign = crud.upsert_schedule_entry(
+        session, group_b.id, weekday=0, subject_id=subject_b.id
+    )
+
+    # Слот другой группы: id известен, но group_id не совпадает.
+    assert crud.delete_schedule_entry(session, group_a.id, foreign.id) is False
+    assert crud.delete_schedule_entry(session, group_a.id, 999_999) is False
+
+    # Чужой слот остался на месте.
+    assert [entry.id for entry in crud.list_schedule(session, group_b.id)] == [
+        foreign.id
     ]
 
 

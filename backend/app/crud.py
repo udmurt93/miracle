@@ -4,7 +4,7 @@ import secrets
 from datetime import datetime, timedelta, timezone
 
 from sqlalchemy import case, select, update
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, joinedload
 
 from backend.app.llm.schemas import ParsedHomework
 from backend.app.models import (
@@ -247,12 +247,39 @@ def upsert_schedule_entry(
     return entry
 
 
+def delete_schedule_entry(session: Session, group_id: int, entry_id: int) -> bool:
+    """Удалить слот расписания своей группы.
+
+    Слот ищется вместе с group_id: чужой слот не удаляется даже при известном
+    id. False, если слота нет или он принадлежит другой группе.
+    """
+    entry = session.scalar(
+        select(ScheduleEntry).where(
+            ScheduleEntry.id == entry_id,
+            ScheduleEntry.group_id == group_id,
+        )
+    )
+    if entry is None:
+        return False
+
+    session.delete(entry)
+    session.flush()
+    return True
+
+
 def list_schedule(session: Session, group_id: int) -> list[ScheduleEntry]:
-    """Расписание группы: по дню недели, затем по предмету."""
+    """Расписание группы: по дню недели, затем по id слота.
+
+    Порядок внутри дня — по id, а не по предмету: он стабилен и понятен
+    (порядок добавления), тогда как id предмета зависит от момента его
+    создания. Предмет подгружается сразу (joinedload), чтобы `entry.subject.name`
+    был доступен без лишнего запроса на каждую строку.
+    """
     stmt = (
         select(ScheduleEntry)
+        .options(joinedload(ScheduleEntry.subject))
         .where(ScheduleEntry.group_id == group_id)
-        .order_by(ScheduleEntry.weekday.asc(), ScheduleEntry.subject_id.asc())
+        .order_by(ScheduleEntry.weekday.asc(), ScheduleEntry.id.asc())
     )
     return list(session.scalars(stmt).all())
 
