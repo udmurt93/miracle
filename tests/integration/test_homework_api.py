@@ -15,10 +15,15 @@ OWNER_TG_ID = 777
 
 RAW_TEXT = "математика стр 10 номер 5 до 1 октября"
 
+# Срок по умолчанию держим относительным: захардкоженная дата со временем
+# оказалась бы в архиве (фильтр ARCHIVED_GRACE_DAYS в GET /homework), и
+# «обычные» тесты списка начали бы падать от календаря, а не от кода.
+PARSED_DEADLINE = date.today() + timedelta(days=30)
+
 PARSED = ParsedHomework(
     subject="Математика",
     description="Стр. 10, №5",
-    deadline=date(2026, 10, 1),
+    deadline=PARSED_DEADLINE,
     needs_clarification=False,
     clarification_question=None,
 )
@@ -122,7 +127,7 @@ def test_draft_returns_parsed_fields_and_saves_nothing(
 
     assert draft["subject"] == "Математика"
     assert draft["description"] == "Стр. 10, №5"
-    assert draft["deadline"] == "2026-10-01"
+    assert draft["deadline"] == PARSED_DEADLINE.isoformat()
     assert draft["needs_clarification"] is False
     assert draft["clarification_question"] is None
     assert draft["is_duplicate"] is False
@@ -332,7 +337,7 @@ def test_confirm_creates_homework_and_get_shows_it(owner_client, parser_calls) -
 
     assert created["subject"] == "Математика"
     assert created["description"] == "Стр. 10, №5"
-    assert created["deadline"] == "2026-10-01"
+    assert created["deadline"] == PARSED_DEADLINE.isoformat()
     assert created["completed_by"] == []
     assert created["is_duplicate"] is False
     # Подтверждённое задание уточнений не требует.
@@ -546,4 +551,128 @@ def test_get_without_group_returns_404(client) -> None:
 
 def test_get_unknown_user_returns_404(owner_client) -> None:
     response = owner_client.get("/homework", params={"telegram_user_id": 123456})
+    assert response.status_code == 404
+
+
+# --- фильтр архива и поиск (Шаг 11.1) ---
+
+
+def _confirm_item(
+    client: TestClient,
+    subject: str,
+    description: str,
+    deadline: date | None,
+    telegram_user_id: int = OWNER_TG_ID,
+) -> dict:
+    """Создать задание напрямую через POST /homework (LLM не участвует)."""
+    response = client.post(
+        "/homework",
+        json={
+            "telegram_user_id": telegram_user_id,
+            "raw_text": description,
+            "subject": subject,
+            "description": description,
+            "deadline": deadline.isoformat() if deadline is not None else None,
+        },
+    )
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def test_get_hides_archived_and_include_archived_shows_them(owner_client) -> None:
+    today = date.today()
+    actual = _confirm_item(
+        owner_client, "История", "Параграф 12 упр 4", today + timedelta(days=3)
+    )
+    on_grace = _confirm_item(
+        owner_client, "История", "Упражнение 12", today - timedelta(days=7)
+    )
+    archived = _confirm_item(
+        owner_client, "История", "Параграф 3", today - timedelta(days=8)
+    )
+
+    default = owner_client.get("/homework", params={"telegram_user_id": OWNER_TG_ID})
+    assert default.status_code == 200, default.text
+    assert {item["id"] for item in default.json()} == {
+        actual["id"],
+        on_grace["id"],
+    }
+
+    everything = owner_client.get(
+        "/homework",
+        params={"telegram_user_id": OWNER_TG_ID, "include_archived": "true"},
+    )
+    assert everything.status_code == 200, everything.text
+    assert {item["id"] for item in everything.json()} == {
+        actual["id"],
+        on_grace["id"],
+        archived["id"],
+    }
+
+
+def test_search_finds_exact_word_word_form_typo_and_archived(owner_client) -> None:
+    today = date.today()
+    # Архивное задание: обычный список его скрывает, поиск — нет.
+    archived = _confirm_item(
+        owner_client, "История", "Параграф 12 упр 4", today - timedelta(days=30)
+    )
+    essay = _confirm_item(
+        owner_client, "Литература", "Написать сочинения по картине", None
+    )
+
+    def search(query: str) -> list[int]:
+        response = owner_client.get(
+            "/homework/search",
+            params={"telegram_user_id": OWNER_TG_ID, "q": query},
+        )
+        assert response.status_code == 200, response.text
+        return [item["id"] for item in response.json()]
+
+    assert search("параграф") == [archived["id"]]
+    assert search("12 упр") == [archived["id"]]
+    # Другая падежная форма слова из запроса.
+    assert search("сочинение") == [essay["id"]]
+    # Опечатка: находится по триграммам.
+    assert search("праграф 12") == [archived["id"]]
+
+
+def test_search_returns_completed_by(owner_client) -> None:
+    created = _confirm_item(owner_client, "История", "Параграф 12 упр 4", None)
+
+    toggled = owner_client.post(
+        f"/homework/{created['id']}/toggle-completion",
+        params={"telegram_user_id": OWNER_TG_ID},
+    )
+    assert toggled.status_code == 200, toggled.text
+
+    response = owner_client.get(
+        "/homework/search",
+        params={"telegram_user_id": OWNER_TG_ID, "q": "параграф"},
+    )
+    assert response.status_code == 200, response.text
+    assert [item["completed_by"] for item in response.json()] == [[OWNER_TG_ID]]
+
+
+def test_search_with_empty_query_returns_400(owner_client) -> None:
+    for query in ("", "   "):
+        response = owner_client.get(
+            "/homework/search",
+            params={"telegram_user_id": OWNER_TG_ID, "q": query},
+        )
+        assert response.status_code == 400, response.text
+
+
+def test_search_without_group_returns_404(client) -> None:
+    client.post("/users/register", json={"telegram_user_id": 504})
+
+    response = client.get(
+        "/homework/search", params={"telegram_user_id": 504, "q": "параграф"}
+    )
+    assert response.status_code == 404
+
+
+def test_search_unknown_user_returns_404(client) -> None:
+    response = client.get(
+        "/homework/search", params={"telegram_user_id": 123456, "q": "параграф"}
+    )
     assert response.status_code == 404

@@ -201,10 +201,33 @@ def confirm_homework_endpoint(
 @router.get("", response_model=list[HomeworkOut])
 def list_homework_endpoint(
     telegram_user_id: int,
+    include_archived: bool = False,
     session: Session = Depends(get_db),
 ) -> list[HomeworkOut]:
+    """Список заданий группы. По умолчанию без архива (просрочка > 7 дней)."""
     _user, group = _resolve_group_for_user(session, telegram_user_id)
-    return [_to_homework_out(item) for item in crud.list_homework(session, group.id)]
+    items = crud.list_homework(
+        session, group.id, include_archived=include_archived
+    )
+    return [_to_homework_out(item) for item in items]
+
+
+# Статический путь `/search` объявлен ПЕРЕД `/{homework_id}/...`-путями:
+# у тех на один сегмент больше, так что пересечься они не могут, но порядок
+# оставлен «от частного к общему», чтобы это было видно и при будущих правках.
+@router.get("/search", response_model=list[HomeworkOut])
+def search_homework_endpoint(
+    telegram_user_id: int,
+    q: str = "",
+    session: Session = Depends(get_db),
+) -> list[HomeworkOut]:
+    """Поиск по предмету и описанию всех заданий группы, включая архивные."""
+    if not q.strip():
+        raise HTTPException(status_code=400, detail="Search query is empty")
+
+    _user, group = _resolve_group_for_user(session, telegram_user_id)
+    items = crud.search_homework(session, group.id, q)
+    return [_to_homework_out(item) for item in items]
 
 
 @router.post("/{homework_id}/toggle-completion")

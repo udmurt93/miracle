@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import re
 import secrets
 from datetime import date, datetime, timedelta, timezone
 
-from sqlalchemy import case, select, update
+from sqlalchemy import case, or_, select, update
 from sqlalchemy.orm import Session, joinedload
 
 from backend.app.llm.schemas import ParsedHomework
@@ -27,6 +28,22 @@ MAX_INVITE_CODE_ATTEMPTS = 25
 POSTING_POLICY_OWNER_ONLY = "owner_only"
 POSTING_POLICY_EVERYONE = "everyone"
 POSTING_POLICIES = (POSTING_POLICY_OWNER_ONLY, POSTING_POLICY_EVERYONE)
+
+# Сколько дней просроченное задание ещё считается актуальным в списке.
+# Дедлайн, прошедший больше недели назад, уезжает в архив.
+ARCHIVED_GRACE_DAYS = 7
+
+# Поиск по заданиям: сколько результатов отдавать по умолчанию.
+SEARCH_LIMIT = 20
+# Порог триграммного сходства (Жаккар) для фолбэка на опечатки.
+FUZZY_MIN_SIMILARITY = 0.25
+# Общая основа русских слов: слова не короче 5 символов с общим префиксом 4.
+MIN_STEM_LENGTH = 5
+STEM_PREFIX_LENGTH = 4
+
+# Слово для поиска — последовательность букв/цифр. Считается в Python, а не
+# средствами СУБД: ни SQLite, ни Postgres не дают одинакового результата здесь.
+_WORD_RE = re.compile(r"[0-9a-zа-я]+")
 
 
 def generate_invite_code() -> str:
@@ -409,19 +426,183 @@ def create_homework(
     return item
 
 
-def list_homework(session: Session, group_id: int) -> list[HomeworkItem]:
-    """Задания группы: по имени предмета, затем по дедлайну (NULLS LAST), затем по created_at."""
+def list_homework(
+    session: Session,
+    group_id: int,
+    include_archived: bool = False,
+    today: date | None = None,
+) -> list[HomeworkItem]:
+    """Задания группы: по имени предмета, затем по дедлайну (NULLS LAST), затем по created_at.
+
+    По умолчанию архив скрыт: остаются задания без срока и те, чей дедлайн
+    прошёл не более ARCHIVED_GRACE_DAYS дней назад. include_archived=True
+    возвращает всё без фильтра по дате. Дата отсчёта инъектируется (`today`),
+    чтобы тесты не зависели от календаря.
+    """
     stmt = (
         select(HomeworkItem)
         .outerjoin(Subject, HomeworkItem.subject_id == Subject.id)
         .where(HomeworkItem.group_id == group_id)
-        .order_by(
-            Subject.name.asc().nulls_last(),
-            HomeworkItem.deadline.asc().nulls_last(),
-            HomeworkItem.created_at.asc(),
+    )
+    if not include_archived:
+        base_day = today if today is not None else date.today()
+        cutoff = base_day - timedelta(days=ARCHIVED_GRACE_DAYS)
+        # `deadline IS NULL` обязателен: задание без срока не бывает просроченным.
+        stmt = stmt.where(
+            or_(HomeworkItem.deadline.is_(None), HomeworkItem.deadline >= cutoff)
         )
+    stmt = stmt.order_by(
+        Subject.name.asc().nulls_last(),
+        HomeworkItem.deadline.asc().nulls_last(),
+        HomeworkItem.created_at.asc(),
     )
     return list(session.scalars(stmt).all())
+
+
+def _normalize_search_text(text: str) -> str:
+    """Текст для поиска: нижний регистр и «ё» → «е».
+
+    Делается в Python, а не SQL `lower()`: встроенный `lower()` в SQLite не
+    знает кириллицы, поэтому SQL-сравнение работало бы в Postgres и молча
+    ломало тесты на SQLite (та же причина, что в `_normalize_subject_name`).
+    """
+    return text.replace("ё", "е").lower()
+
+
+def _search_words(text: str) -> list[str]:
+    """Слова текста (буквы/цифры) в нормализованном виде."""
+    return _WORD_RE.findall(_normalize_search_text(text))
+
+
+def _shares_stem(first: str, second: str) -> bool:
+    """Одна ли основа у слов: «сочинение» / «сочинения», «математика» / «математике».
+
+    Признак — общий префикс STEM_PREFIX_LENGTH у слов не короче MIN_STEM_LENGTH.
+    Порог по длине нужен, чтобы короткие слова («пара»/«парта») не склеивались.
+    """
+    if len(first) < MIN_STEM_LENGTH or len(second) < MIN_STEM_LENGTH:
+        return False
+    return first[:STEM_PREFIX_LENGTH] == second[:STEM_PREFIX_LENGTH]
+
+
+def _word_tier(query_word: str, item_word: str) -> int:
+    """Качество совпадения слова запроса со словом задания: 3/2/1/0."""
+    if query_word == item_word:
+        return 3
+    # Подстрока в обе стороны: «мат» находит «математика» и наоборот.
+    if query_word in item_word or item_word in query_word:
+        return 2
+    if _shares_stem(query_word, item_word):
+        return 1
+    return 0
+
+
+def _trigrams(text: str) -> set[str]:
+    """Символьные триграммы строки (для строк короче 3 символов — сама строка)."""
+    if len(text) < 3:
+        return {text} if text else set()
+    return {text[index : index + 3] for index in range(len(text) - 2)}
+
+
+def _jaccard(first: set[str], second: set[str]) -> float:
+    if not first or not second:
+        return 0.0
+    return len(first & second) / len(first | second)
+
+
+def _fuzzy_similarity(query_words: list[str], item_words: list[str]) -> float:
+    """Сходство запроса с заданием по триграммам: среднее по словам запроса.
+
+    Сравниваем КАЖДОЕ слово запроса с ЛУЧШИМ словом задания, а не весь запрос
+    с целым текстом: у длинного описания («написать сочинения по картине»)
+    триграммы всего текста размываются, и «сачинение» до них не дотягивало бы.
+    """
+    if not query_words or not item_words:
+        return 0.0
+
+    total = 0.0
+    for query_word in query_words:
+        query_trigrams = _trigrams(query_word)
+        total += max(
+            _jaccard(query_trigrams, _trigrams(item_word))
+            for item_word in item_words
+        )
+    return total / len(query_words)
+
+
+def _relevance_score(
+    query_words: list[str], item_words: list[str], phrase_found: bool
+) -> float:
+    """Оценка релевантности задания запросу; 0.0 — задание не подходит.
+
+    Два непересекающихся режима:
+    1) точное/морфологическое совпадение слов — доля найденных слов (0..1),
+       плюс бонус за точность совпадений и бонус за целую фразу;
+    2) нечёткое совпадение по триграммам — только если ни одно слово не
+       совпало, поэтому опечатки никогда не обгоняют точные попадания.
+    """
+    tiers = [
+        max((_word_tier(query_word, item_word) for item_word in item_words), default=0)
+        for query_word in query_words
+    ]
+    matched = [tier for tier in tiers if tier > 0]
+    if matched:
+        coverage = len(matched) / len(query_words)
+        quality = sum(matched) / (3 * len(matched))
+        score = coverage + 0.5 * quality
+        if phrase_found:
+            score += 1.0
+        return score
+
+    similarity = _fuzzy_similarity(query_words, item_words)
+    return similarity if similarity >= FUZZY_MIN_SIMILARITY else 0.0
+
+
+def search_homework(
+    session: Session,
+    group_id: int,
+    query: str,
+    limit: int = SEARCH_LIMIT,
+) -> list[HomeworkItem]:
+    """Поиск по заданиям группы, включая архивные.
+
+    Область поиска — и предмет, и описание всех заданий группы: фильтр
+    ARCHIVED_GRACE_DAYS здесь сознательно НЕ применяется, иначе старое задание
+    нельзя было бы найти вообще.
+
+    Сравнение целиком в Python (см. `_normalize_search_text`): SQLite и Postgres
+    без расширений не дают одинаковых `lower()`/триграмм/`tsvector`, а тесты
+    идут на SQLite.
+    """
+    query_words = _search_words(query)
+    if not query_words:
+        return []
+    normalized_query = " ".join(query_words)
+
+    items = session.scalars(
+        select(HomeworkItem)
+        .options(joinedload(HomeworkItem.subject))
+        .where(HomeworkItem.group_id == group_id)
+    )
+
+    scored: list[tuple[float, HomeworkItem]] = []
+    for item in items:
+        subject_name = item.subject.name if item.subject is not None else ""
+        item_text = _normalize_search_text(f"{subject_name} {item.description or ''}")
+        item_words = _search_words(item_text)
+        score = _relevance_score(
+            query_words, item_words, phrase_found=normalized_query in item_text
+        )
+        if score > 0:
+            scored.append((score, item))
+
+    # Сначала отбираем порядок «свежие первыми» (это тай-брейк), затем
+    # стабильно сортируем по релевантности: при равных очках порядок сохраняется.
+    scored.sort(
+        key=lambda pair: (pair[1].created_at or datetime.min, pair[1].id), reverse=True
+    )
+    scored.sort(key=lambda pair: pair[0], reverse=True)
+    return [item for _score, item in scored[:limit]]
 
 
 def get_recent_homework_for_subject(

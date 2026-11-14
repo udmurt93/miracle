@@ -508,6 +508,11 @@ def test_create_homework_without_subject(session: Session) -> None:
 def test_list_homework_orders_by_subject_deadline_and_created_at(
     session: Session,
 ) -> None:
+    """Порядок — предмет → дедлайн (NULLS LAST) → created_at.
+
+    Сроки здесь фиксированные и со временем уезжают в архив, а проверяется
+    именно сортировка, поэтому архив запрошен явно (include_archived=True).
+    """
     group, user = crud.create_group(session, owner_telegram_user_id=42)
 
     def add(description: str, subject: str | None, deadline: date | None, created: datetime):
@@ -524,7 +529,7 @@ def test_list_homework_orders_by_subject_deadline_and_created_at(
     add("no-subject", None, None, datetime(2026, 1, 1, 14, 0))
     session.flush()
 
-    items = crud.list_homework(session, group.id)
+    items = crud.list_homework(session, group.id, include_archived=True)
 
     # SQLite сортирует кириллицу по байтам UTF-8: «Математика» < «Рисование».
     assert [item.description for item in items] == [
@@ -561,6 +566,181 @@ def test_list_homework_is_scoped_to_group(session: Session) -> None:
     items = crud.list_homework(session, group_a.id)
 
     assert [item.description for item in items] == ["a"]
+
+
+# --- фильтр архива и поиск по заданиям (Шаг 11.1) ---
+
+# Фиксированный «сегодня»: ожидания ниже не зависят от календаря.
+FIXED_TODAY = date(2026, 10, 12)
+
+
+def _add_homework(
+    session: Session,
+    group: Group,
+    user: User,
+    description: str,
+    subject: str | None = "Математика",
+    deadline: date | None = None,
+):
+    return crud.create_homework(
+        session,
+        group,
+        user,
+        _parsed(subject=subject, description=description, deadline=deadline),
+        description,
+    )
+
+
+def test_list_homework_hides_deadlines_older_than_grace_period(
+    session: Session,
+) -> None:
+    """По умолчанию архив скрыт; 7 дней просрочки — ещё актуально."""
+    group, user = crud.create_group(session, owner_telegram_user_id=42)
+
+    _add_homework(session, group, user, "no-deadline", deadline=None)
+    _add_homework(
+        session, group, user, "on-grace", deadline=FIXED_TODAY - timedelta(days=7)
+    )
+    _add_homework(
+        session, group, user, "overdue", deadline=FIXED_TODAY - timedelta(days=8)
+    )
+    session.flush()
+
+    visible = [
+        item.description
+        for item in crud.list_homework(session, group.id, today=FIXED_TODAY)
+    ]
+    assert sorted(visible) == ["no-deadline", "on-grace"]
+
+    everything = [
+        item.description
+        for item in crud.list_homework(session, group.id, include_archived=True)
+    ]
+    assert sorted(everything) == ["no-deadline", "on-grace", "overdue"]
+
+
+def test_search_homework_finds_by_description_and_subject(session: Session) -> None:
+    group, user = crud.create_group(session, owner_telegram_user_id=42)
+    _add_homework(session, group, user, "Параграф 12 упр 4", subject="История")
+    _add_homework(session, group, user, "Прочитать главу 3", subject="Литература")
+    session.flush()
+
+    by_description = crud.search_homework(session, group.id, "параграф")
+    assert [item.description for item in by_description] == ["Параграф 12 упр 4"]
+
+    # Название предмета тоже входит в область поиска (регистр не важен).
+    by_subject = crud.search_homework(session, group.id, "ЛИТЕРАТУРА")
+    assert [item.description for item in by_subject] == ["Прочитать главу 3"]
+
+
+def test_search_homework_matches_other_word_form(session: Session) -> None:
+    group, user = crud.create_group(session, owner_telegram_user_id=42)
+    _add_homework(session, group, user, "Параграф 5", subject="История")
+    _add_homework(
+        session, group, user, "Написать сочинения по картине", subject="Литература"
+    )
+    session.flush()
+
+    found = crud.search_homework(session, group.id, "сочинение")
+
+    assert [item.description for item in found] == ["Написать сочинения по картине"]
+
+
+def test_search_homework_finds_typos_by_trigrams(session: Session) -> None:
+    group, user = crud.create_group(session, owner_telegram_user_id=42)
+    _add_homework(session, group, user, "Параграф 12 упр 4", subject="История")
+    _add_homework(session, group, user, "Сочинение по роману", subject="Литература")
+    session.flush()
+
+    # Опечатка в одном слове, второе («12») совпадает точно.
+    assert [
+        item.description
+        for item in crud.search_homework(session, group.id, "праграф 12")
+    ] == ["Параграф 12 упр 4"]
+
+    # Чисто триграммный путь: ни одно слово не совпало точно.
+    assert [
+        item.description for item in crud.search_homework(session, group.id, "праграф")
+    ] == ["Параграф 12 упр 4"]
+
+
+def test_search_homework_includes_archived_items(session: Session) -> None:
+    """Поиск не подчиняется фильтру ARCHIVED_GRACE_DAYS."""
+    group, user = crud.create_group(session, owner_telegram_user_id=42)
+    _add_homework(
+        session,
+        group,
+        user,
+        "Параграф 12 упр 4",
+        subject="История",
+        deadline=date.today() - timedelta(days=30),
+    )
+    session.flush()
+
+    assert crud.list_homework(session, group.id) == []
+    assert [
+        item.description
+        for item in crud.search_homework(session, group.id, "параграф")
+    ] == ["Параграф 12 упр 4"]
+
+
+def test_search_homework_is_scoped_to_group(session: Session) -> None:
+    group_a, user_a = crud.create_group(session, owner_telegram_user_id=42)
+    group_b, user_b = crud.create_group(session, owner_telegram_user_id=43)
+    _add_homework(session, group_a, user_a, "Параграф 12", subject="История")
+    _add_homework(session, group_b, user_b, "Параграф 12", subject="История")
+    session.flush()
+
+    found = crud.search_homework(session, group_a.id, "параграф")
+
+    assert [item.group_id for item in found] == [group_a.id]
+
+
+def test_search_homework_orders_by_relevance_then_recency(session: Session) -> None:
+    group, user = crud.create_group(session, owner_telegram_user_id=42)
+    _add_homework(session, group, user, "Параграф 3", subject="История")
+    _add_homework(session, group, user, "Параграф 12 упр 4", subject="История")
+    _add_homework(session, group, user, "Упражнение 12", subject="История")
+    session.flush()
+
+    found = crud.search_homework(session, group.id, "параграф 12")
+
+    # Оба слова + фраза целиком — первым; частичные совпадения равны по очкам,
+    # поэтому их порядок решает свежесть (id DESC).
+    assert [item.description for item in found] == [
+        "Параграф 12 упр 4",
+        "Упражнение 12",
+        "Параграф 3",
+    ]
+
+
+def test_search_homework_respects_limit(session: Session) -> None:
+    group, user = crud.create_group(session, owner_telegram_user_id=42)
+    for index in range(3):
+        _add_homework(session, group, user, f"Параграф {index}", subject="История")
+    session.flush()
+
+    assert len(crud.search_homework(session, group.id, "параграф")) == 3
+    assert len(crud.search_homework(session, group.id, "параграф", limit=2)) == 2
+
+
+def test_search_homework_empty_query_returns_nothing(session: Session) -> None:
+    group, user = crud.create_group(session, owner_telegram_user_id=42)
+    _add_homework(session, group, user, "Параграф 12", subject="История")
+    session.flush()
+
+    assert crud.search_homework(session, group.id, "") == []
+    assert crud.search_homework(session, group.id, "   ") == []
+
+
+def test_search_homework_treats_yo_as_ye(session: Session) -> None:
+    group, user = crud.create_group(session, owner_telegram_user_id=42)
+    _add_homework(session, group, user, "Повторить всё про ёжика", subject="Биология")
+    session.flush()
+
+    found = crud.search_homework(session, group.id, "ежика")
+
+    assert [item.description for item in found] == ["Повторить всё про ёжика"]
 
 
 def test_toggle_completion_toggles_back_and_forth(session: Session) -> None:
