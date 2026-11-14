@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 import secrets
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 
 from sqlalchemy import case, select, update
 from sqlalchemy.orm import Session, joinedload
@@ -282,6 +282,41 @@ def list_schedule(session: Session, group_id: int) -> list[ScheduleEntry]:
         .order_by(ScheduleEntry.weekday.asc(), ScheduleEntry.id.asc())
     )
     return list(session.scalars(stmt).all())
+
+
+def get_next_lesson_date(
+    session: Session,
+    group_id: int,
+    subject_id: int,
+    after_date: date | None = None,
+) -> date | None:
+    """Дата ближайшего занятия по предмету СТРОГО после after_date.
+
+    after_date=None → сегодня (date.today()). Дни недели слотов берутся из
+    расписания группы для этого предмета; слотов нет → None.
+
+    Сегодняшний день (offset 0) не рассматривается никогда: если единственное
+    занятие предмета выпадает на тот же день недели, что и after_date, вернётся
+    дата ровно через 7 дней — «срок сдать к занятию», а не «сдать сегодня».
+    """
+    base = after_date if after_date is not None else date.today()
+
+    weekdays = set(
+        session.scalars(
+            select(ScheduleEntry.weekday).where(
+                ScheduleEntry.group_id == group_id,
+                ScheduleEntry.subject_id == subject_id,
+            )
+        ).all()
+    )
+    if not weekdays:
+        return None
+
+    for offset in range(1, 8):
+        candidate = base + timedelta(days=offset)
+        if candidate.weekday() in weekdays:
+            return candidate
+    return None
 
 
 def _normalize_subject_name(name: str) -> str:

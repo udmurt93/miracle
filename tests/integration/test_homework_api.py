@@ -1,4 +1,4 @@
-from datetime import date
+from datetime import date, timedelta
 
 import pytest
 from fastapi.testclient import TestClient
@@ -235,6 +235,93 @@ def test_confirm_with_draft_duplicate_id_does_not_create_second_row(
     assert saved["id"] == first["id"]
     assert saved["is_duplicate"] is True
     assert _counts(session_factory) == (1, 1)
+
+
+def _add_schedule_slot(
+    client: TestClient, weekday: int, subject: str = "Математика"
+) -> dict:
+    response = client.post(
+        "/schedule",
+        json={
+            "telegram_user_id": OWNER_TG_ID,
+            "weekday": weekday,
+            "subject": subject,
+        },
+    )
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def _parser_returns_deadline(monkeypatch, deadline: date | None) -> None:
+    """Мок парсера с конкретным сроком (None — «пользователь срок не указал»)."""
+
+    def fake(raw_text, known_subjects, today, clarifications=None, client=None):
+        return ParsedHomework(
+            subject="Математика",
+            description="Стр. 10, №5",
+            deadline=deadline,
+            needs_clarification=False,
+            clarification_question=None,
+        )
+
+    monkeypatch.setattr(homework_router, "parse_homework_text", fake)
+
+
+# --- черновик: срок по расписанию (Шаг 10.2) ---
+
+
+def test_draft_fills_deadline_from_schedule_when_parser_has_none(
+    owner_client, parser_calls, monkeypatch
+) -> None:
+    expected = date.today() + timedelta(days=2)
+    _add_schedule_slot(owner_client, weekday=expected.weekday())
+    _parser_returns_deadline(monkeypatch, None)
+
+    draft = _draft(owner_client)
+
+    assert draft["deadline"] == expected.isoformat()
+    assert draft["deadline_from_schedule"] is True
+
+
+def test_draft_keeps_explicit_deadline_over_schedule(
+    owner_client, parser_calls, monkeypatch
+) -> None:
+    _add_schedule_slot(owner_client, weekday=(date.today() + timedelta(days=2)).weekday())
+    _parser_returns_deadline(monkeypatch, date(2026, 10, 1))
+
+    draft = _draft(owner_client)
+
+    # Явный срок пользователя всегда приоритетнее расписания.
+    assert draft["deadline"] == "2026-10-01"
+    assert draft["deadline_from_schedule"] is False
+
+
+def test_draft_without_schedule_slots_leaves_deadline_empty(
+    owner_client, parser_calls, monkeypatch
+) -> None:
+    """Предмет есть, но в расписании его нет: срок не выдумываем."""
+    _add_schedule_slot(owner_client, weekday=0, subject="Физика")
+    _parser_returns_deadline(monkeypatch, None)
+
+    draft = _draft(owner_client)
+
+    assert draft["deadline"] is None
+    assert draft["deadline_from_schedule"] is False
+
+
+def test_draft_with_scheduled_deadline_still_writes_nothing(
+    owner_client, parser_calls, session_factory, monkeypatch
+) -> None:
+    expected = date.today() + timedelta(days=2)
+    _add_schedule_slot(owner_client, weekday=expected.weekday())
+    _parser_returns_deadline(monkeypatch, None)
+    before = _counts(session_factory)
+
+    draft = _draft(owner_client)
+
+    assert draft["deadline"] == expected.isoformat()
+    # Вычисление срока — только чтение: ни заданий, ни новых предметов.
+    assert _counts(session_factory) == before == (0, 1)
 
 
 # --- подтверждение: запись без LLM ---

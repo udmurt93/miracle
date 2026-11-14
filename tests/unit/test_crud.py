@@ -294,6 +294,105 @@ def test_delete_schedule_entry_rejects_unknown_id_and_foreign_group(
     ]
 
 
+# --- дедлайн по расписанию (Шаг 10.2) ---
+
+# 2026-10-12 — понедельник (weekday 0): ожидания ниже читаются без арифметики.
+MONDAY = date(2026, 10, 12)
+
+
+def _subject_with_slots(
+    session: Session, group: Group, name: str, weekdays: list[int]
+) -> Subject:
+    subject = crud.get_or_create_subject(session, group, name)
+    assert subject is not None
+    for weekday in weekdays:
+        crud.upsert_schedule_entry(session, group.id, weekday, subject.id)
+    return subject
+
+
+def test_get_next_lesson_date_finds_slot_later_in_same_week(session: Session) -> None:
+    group, _owner = crud.create_group(session, owner_telegram_user_id=42)
+    # Четверг (weekday 3) — после понедельника, но ещё в этой же неделе.
+    math = _subject_with_slots(session, group, "Математика", [3])
+
+    assert crud.get_next_lesson_date(session, group.id, math.id, MONDAY) == date(
+        2026, 10, 15
+    )
+
+
+def test_get_next_lesson_date_picks_nearest_among_several_slots(
+    session: Session,
+) -> None:
+    group, _owner = crud.create_group(session, owner_telegram_user_id=42)
+    # Пятница добавлена раньше среды — порядок слотов в БД не должен влиять
+    # на выбор: ближайшее занятие это среда (weekday 2).
+    math = _subject_with_slots(session, group, "Математика", [4, 2])
+
+    assert crud.get_next_lesson_date(session, group.id, math.id, MONDAY) == date(
+        2026, 10, 14
+    )
+
+
+def test_get_next_lesson_date_crosses_week_boundary(session: Session) -> None:
+    group, _owner = crud.create_group(session, owner_telegram_user_id=42)
+    # 2026-10-16 — пятница; единственный слот по понедельникам, то есть
+    # занятие уже на следующей неделе.
+    math = _subject_with_slots(session, group, "Математика", [0])
+
+    assert crud.get_next_lesson_date(
+        session, group.id, math.id, date(2026, 10, 16)
+    ) == date(2026, 10, 19)
+
+
+def test_get_next_lesson_date_skips_today_and_returns_next_week(
+    session: Session,
+) -> None:
+    """Единственный слот совпадает с днём недели after_date → через 7 дней."""
+    group, _owner = crud.create_group(session, owner_telegram_user_id=42)
+    math = _subject_with_slots(session, group, "Математика", [MONDAY.weekday()])
+
+    result = crud.get_next_lesson_date(session, group.id, math.id, MONDAY)
+
+    assert result == date(2026, 10, 19)
+    assert result != MONDAY
+
+
+def test_get_next_lesson_date_returns_none_without_matching_slots(
+    session: Session,
+) -> None:
+    group, _owner = crud.create_group(session, owner_telegram_user_id=42)
+    math = crud.get_or_create_subject(session, group, "Математика")
+    other_group, _owner_b = crud.create_group(session, owner_telegram_user_id=7)
+    physics = _subject_with_slots(session, group, "Физика", [1, 3])
+    foreign_math = _subject_with_slots(session, other_group, "Математика", [2])
+    assert math is not None and physics is not None and foreign_math is not None
+
+    # У предмета слотов нет вовсе.
+    assert crud.get_next_lesson_date(session, group.id, math.id, MONDAY) is None
+    # Слоты есть только у другого предмета этой же группы.
+    assert crud.get_next_lesson_date(session, group.id, physics.id, MONDAY) == date(
+        2026, 10, 13
+    )
+    # Слот лежит в расписании ДРУГОЙ группы, хотя предмет называется так же.
+    assert (
+        crud.get_next_lesson_date(session, group.id, foreign_math.id, MONDAY)
+        is None
+    )
+    # Слот другой группы не виден и по своей группе с чужим subject_id.
+    assert (
+        crud.get_next_lesson_date(session, other_group.id, math.id, MONDAY)
+        is None
+    )
+
+
+def test_get_next_lesson_date_defaults_to_today(session: Session) -> None:
+    group, _owner = crud.create_group(session, owner_telegram_user_id=42)
+    tomorrow = date.today() + timedelta(days=1)
+    math = _subject_with_slots(session, group, "Математика", [tomorrow.weekday()])
+
+    assert crud.get_next_lesson_date(session, group.id, math.id) == tomorrow
+
+
 # --- предметы и задания ---
 
 

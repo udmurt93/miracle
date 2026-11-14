@@ -114,6 +114,19 @@ def draft_homework_endpoint(
     )
 
     subject = crud.find_subject_by_name(session, group.id, parsed.subject)
+
+    # Срок без явного указания пользователя подставляем по расписанию группы.
+    # Это чистое вычисление в памяти: черновик остаётся read-only.
+    deadline = parsed.deadline
+    deadline_from_schedule = False
+    if deadline is None and subject is not None:
+        scheduled_deadline = crud.get_next_lesson_date(
+            session, group.id, subject.id
+        )
+        if scheduled_deadline is not None:
+            deadline = scheduled_deadline
+            deadline_from_schedule = True
+
     candidates_items = crud.get_recent_homework_for_subject(
         session,
         group.id,
@@ -146,12 +159,13 @@ def draft_homework_endpoint(
     return HomeworkDraftOut(
         subject=parsed.subject,
         description=parsed.description,
-        deadline=parsed.deadline,
+        deadline=deadline,
         needs_clarification=parsed.needs_clarification,
         clarification_question=parsed.clarification_question,
         is_duplicate=is_duplicate,
         duplicate_of_id=duplicate_of_id,
         duplicate_description=duplicate_description,
+        deadline_from_schedule=deadline_from_schedule,
     )
 
 

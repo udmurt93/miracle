@@ -128,6 +128,9 @@ class HomeworkDraftOut(BaseModel):
     # подтверждение вернуло существующую запись, а не создало вторую.
     duplicate_of_id: int | None = None
     duplicate_description: str | None = None
+    # True, если срок подставлен кодом по расписанию группы, а не взят из
+    # сообщения пользователя (тогда бот должен объяснить, откуда дата).
+    deadline_from_schedule: bool = False
 
 
 class HomeworkConfirmRequest(BaseModel):
