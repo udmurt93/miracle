@@ -10,6 +10,7 @@ from bot.config import settings
 from bot.handlers import errors as errors_handlers
 from bot.handlers import homework as homework_handlers
 from bot.handlers import members as members_handlers
+from bot.handlers import schedule as schedule_handlers
 from bot.handlers import start as start_handlers
 
 logging.basicConfig(
@@ -26,15 +27,18 @@ dp = Dispatcher(storage=MemoryStorage())
 # обработчик рассматривался раньше прочих обработчиков ошибок.
 dp.include_router(errors_handlers.router)
 # Порядок важен: онбординг-команды перехватываются первыми, затем управление
-# группой, затем приём ДЗ (у него broad-хендлер свободного текста).
+# группой, затем расписание, затем приём ДЗ (у него broad-хендлер свободного
+# текста).
 dp.include_router(start_handlers.router)
 dp.include_router(members_handlers.router)
+dp.include_router(schedule_handlers.router)
 dp.include_router(homework_handlers.router)
 
 # Команды в меню Telegram (кнопка «/»).
 BOT_COMMANDS = [
     BotCommand(command="start", description="Начало"),
     BotCommand(command="list", description="Список заданий"),
+    BotCommand(command="schedule", description="Расписание"),
     BotCommand(command="leave", description="Выйти из группы"),
     BotCommand(command="members", description="Участники и права"),
 ]

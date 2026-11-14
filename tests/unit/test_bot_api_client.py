@@ -360,3 +360,66 @@ async def test_ping_backend_false_on_server_error(fake_http: _Recorder) -> None:
     fake_http.queue(_json_response(500, text="Internal Server Error"))
 
     assert await api_client.ping_backend() is False
+
+
+@pytest.mark.anyio
+async def test_list_schedule_none_on_404_and_list_on_200(
+    fake_http: _Recorder,
+) -> None:
+    fake_http.queue(_json_response(404, {"detail": "User is not in a group"}))
+    fake_http.queue(
+        _json_response(200, [{"id": 1, "weekday": 0, "subject": "Математика"}])
+    )
+
+    assert await api_client.list_schedule(555) is None
+    assert await api_client.list_schedule(555) == [
+        {"id": 1, "weekday": 0, "subject": "Математика"}
+    ]
+
+    call = fake_http.calls[0]
+    assert call["method"] == "GET"
+    assert call["url"] == "/schedule"
+    assert call["kwargs"]["params"] == {"telegram_user_id": 555}
+
+
+@pytest.mark.anyio
+async def test_add_schedule_entry_payload_and_403(fake_http: _Recorder) -> None:
+    entry = {"id": 7, "weekday": 2, "subject": "Математика"}
+    fake_http.queue(_json_response(200, entry))
+    fake_http.queue(
+        _json_response(403, {"detail": "Only the group owner can change the schedule"})
+    )
+
+    assert await api_client.add_schedule_entry(555, 2, "Математика") == entry
+
+    call = fake_http.calls[0]
+    assert call["method"] == "POST"
+    assert call["url"] == "/schedule"
+    assert call["kwargs"]["json"] == {
+        "telegram_user_id": 555,
+        "weekday": 2,
+        "subject": "Математика",
+    }
+
+    # 403 (не владелец) — ошибка для хендлера, а не «ничего не произошло».
+    with pytest.raises(ApiError) as exc_info:
+        await api_client.add_schedule_entry(555, 2, "Математика")
+    assert exc_info.value.status_code == 403
+
+
+@pytest.mark.anyio
+async def test_delete_schedule_entry_payload_and_404(fake_http: _Recorder) -> None:
+    fake_http.queue(_json_response(200, {"deleted": True}))
+    fake_http.queue(_json_response(404, {"detail": "Schedule entry not found"}))
+
+    assert await api_client.delete_schedule_entry(555, entry_id=7) == {"deleted": True}
+
+    call = fake_http.calls[0]
+    assert call["method"] == "POST"
+    assert call["url"] == "/schedule/delete"
+    assert call["kwargs"]["json"] == {"telegram_user_id": 555, "entry_id": 7}
+
+    with pytest.raises(ApiError) as exc_info:
+        await api_client.delete_schedule_entry(555, entry_id=7)
+    assert exc_info.value.status_code == 404
+

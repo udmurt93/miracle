@@ -287,3 +287,53 @@ async def toggle_completion(homework_id: int, telegram_user_id: int) -> dict:
         params={"telegram_user_id": telegram_user_id},
     )
     return response.json()
+
+
+async def list_schedule(telegram_user_id: int) -> list[dict] | None:
+    """GET /schedule — расписание группы; None, если юзер ещё не в группе.
+
+    Читать расписание может любой участник: слоты нужны всем, как и список ДЗ.
+    """
+    response = await _request(
+        "GET",
+        "/schedule",
+        params={"telegram_user_id": telegram_user_id},
+        allowed_statuses=(404,),
+    )
+    if response.status_code == 404:
+        return None
+    return response.json()
+
+
+async def add_schedule_entry(
+    telegram_user_id: int, weekday: int, subject: str
+) -> dict:
+    """POST /schedule — добавить предмет в день недели.
+
+    Только владелец: 403 пробрасывается как есть. 400 — имя предмета из одних
+    пробелов, 404 — юзера нет / он не в группе.
+    """
+    response = await _request(
+        "POST",
+        "/schedule",
+        json={
+            "telegram_user_id": telegram_user_id,
+            "weekday": weekday,
+            "subject": subject,
+        },
+    )
+    return response.json()
+
+
+async def delete_schedule_entry(telegram_user_id: int, entry_id: int) -> dict:
+    """POST /schedule/delete — удалить слот расписания (только владелец).
+
+    403 — не владелец, 404 — слота нет или он из чужой группы (для
+    запросившего это одно и то же).
+    """
+    response = await _request(
+        "POST",
+        "/schedule/delete",
+        json={"telegram_user_id": telegram_user_id, "entry_id": entry_id},
+    )
+    return response.json()

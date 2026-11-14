@@ -7,11 +7,14 @@ from datetime import date
 from bot.formatting import (
     DESCRIPTION_TEXT_LIMIT,
     MEMBER_NAME_BUTTON_LIMIT,
+    SCHEDULE_EMPTY_TEXT,
+    SCHEDULE_SUBJECT_BUTTON_LIMIT,
     TEXT_LIMIT,
     format_deadline,
     format_homework_draft,
     format_homework_list,
     format_members,
+    format_schedule,
 )
 
 
@@ -176,6 +179,7 @@ def _draft(
     clarification_question: str | None = None,
     is_duplicate: bool = False,
     duplicate_description: str | None = None,
+    deadline_from_schedule: bool = False,
 ) -> dict:
     return {
         "subject": subject,
@@ -185,6 +189,7 @@ def _draft(
         "clarification_question": clarification_question,
         "is_duplicate": is_duplicate,
         "duplicate_description": duplicate_description,
+        "deadline_from_schedule": deadline_from_schedule,
     }
 
 
@@ -195,6 +200,33 @@ def test_draft_shows_subject_description_and_deadline() -> None:
     assert "Предмет: Математика" in text
     assert "Задание: №5, стр. 12" in text
     assert "Срок: 05.10" in text
+
+
+def test_draft_marks_deadline_taken_from_schedule() -> None:
+    """Срок подставлен по расписанию — говорим это прямо, а не как обычную дату."""
+    text = format_homework_draft(
+        _draft(deadline="2026-11-17", deadline_from_schedule=True)
+    )
+
+    assert "Срок: 17.11 (по расписанию)" in text
+
+
+def test_draft_deadline_without_schedule_flag_is_plain() -> None:
+    text = format_homework_draft(_draft(deadline_from_schedule=False))
+
+    assert "Срок: 05.10" in text
+    assert "по расписанию" not in text
+
+
+def test_draft_without_deadline_ignores_schedule_flag() -> None:
+    """Флаг без даты ничего не добавляет: показываем «не указан»."""
+    text = format_homework_draft(
+        _draft(deadline=None, deadline_from_schedule=True)
+    )
+
+    assert "Срок: не указан" in text
+    assert "по расписанию" not in text
+
 
 
 def test_draft_without_subject_and_deadline_uses_placeholders() -> None:
@@ -374,3 +406,110 @@ def test_members_long_name_truncated_in_button_only() -> None:
     button_label = keyboard.inline_keyboard[0][0].text
     assert button_label.endswith("…")
     assert len(button_label) <= MEMBER_NAME_BUTTON_LIMIT + 3
+
+
+# --- расписание ---
+
+
+def _slot(entry_id: int, weekday: int, subject: str) -> dict:
+    """Один слот расписания в форме ответа `ScheduleEntryOut`."""
+    return {"id": entry_id, "weekday": weekday, "subject": subject}
+
+
+def test_schedule_groups_entries_by_weekday() -> None:
+    entries = [
+        _slot(1, 0, "Математика"),
+        _slot(2, 2, "Физика"),
+        _slot(3, 0, "Химия"),
+    ]
+
+    text, keyboard = format_schedule(entries, is_owner=False)
+
+    assert "<b>Понедельник</b>" in text
+    assert "<b>Среда</b>" in text
+    assert "• Математика" in text
+    assert "• Химия" in text
+    # День-заголовок идёт перед своими предметами, дни — по возрастанию номера.
+    assert text.index("<b>Понедельник</b>") < text.index("• Математика")
+    assert text.index("<b>Понедельник</b>") < text.index("<b>Среда</b>")
+    # Участник только смотрит: кнопок нет.
+    assert keyboard is None
+
+
+def test_schedule_empty_text_and_no_keyboard_for_participant() -> None:
+    text, keyboard = format_schedule([], is_owner=False)
+
+    assert text == SCHEDULE_EMPTY_TEXT
+    assert keyboard is None
+
+
+def test_schedule_empty_for_owner_still_has_add_button() -> None:
+    text, keyboard = format_schedule([], is_owner=True)
+
+    assert text == SCHEDULE_EMPTY_TEXT
+    assert [row[0].text for row in keyboard.inline_keyboard] == [
+        "➕ Добавить предмет"
+    ]
+    assert keyboard.inline_keyboard[-1][0].callback_data == "sched_add:start"
+
+
+def test_schedule_owner_gets_delete_button_per_slot_and_add_button() -> None:
+    entries = [_slot(7, 2, "Математика"), _slot(8, 4, "Английский язык")]
+
+    _, keyboard = format_schedule(entries, is_owner=True)
+
+    delete_buttons = [row[0] for row in keyboard.inline_keyboard[:-1]]
+    assert [button.text for button in delete_buttons] == [
+        "🗑 Ср: Математика",
+        "🗑 Пт: Английский язык",
+    ]
+    assert [button.callback_data for button in delete_buttons] == [
+        "sched_del:7",
+        "sched_del:8",
+    ]
+    # Кнопка добавления — всегда последней строкой.
+    assert keyboard.inline_keyboard[-1][0].callback_data == "sched_add:start"
+
+
+def test_schedule_html_escaped_in_text_but_not_in_button() -> None:
+    entries = [_slot(1, 0, "A&B <b>")]
+
+    text, keyboard = format_schedule(entries, is_owner=True)
+
+    assert "• A&amp;B &lt;b&gt;" in text
+    # В подписи кнопки HTML не экранируем: Telegram не разбирает разметку в
+    # тексте инлайн-кнопок.
+    assert keyboard.inline_keyboard[0][0].text == "🗑 Пн: A&B <b>"
+
+
+def test_schedule_long_subject_truncated_in_button_only() -> None:
+    long_subject = "М" * 100
+
+    text, keyboard = format_schedule([_slot(1, 0, long_subject)], is_owner=True)
+
+    assert long_subject in text
+    assert keyboard.inline_keyboard[0][0].text == (
+        "🗑 Пн: " + "М" * SCHEDULE_SUBJECT_BUTTON_LIMIT + "…"
+    )
+
+
+def test_schedule_limit_truncates_and_shows_counter() -> None:
+    entries = [_slot(index, index - 1, f"Предмет {index}") for index in range(1, 5)]
+
+    text, keyboard = format_schedule(entries, is_owner=True, limit=2)
+
+    assert "• Предмет 1" in text
+    assert "• Предмет 2" in text
+    assert "Предмет 3" not in text
+    assert "Показаны первые 2 из 4" in text
+    # Две кнопки удаления по показанным слотам плюс кнопка добавления.
+    assert len(keyboard.inline_keyboard) == 3
+
+
+def test_schedule_unknown_weekday_rendered_as_is() -> None:
+    """Битые данные не роняют форматтер: день показываем как пришёл."""
+    text, _ = format_schedule([_slot(1, 9, "Математика")], is_owner=False)
+
+    assert "<b>9</b>" in text
+    assert "• Математика" in text
+

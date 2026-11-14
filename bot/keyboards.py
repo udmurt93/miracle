@@ -2,6 +2,8 @@
 
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
+from bot.formatting import WEEKDAY_SHORT_NAMES
+
 
 def onboarding_keyboard() -> InlineKeyboardMarkup:
     """Клавиатура онбординга: создать группу или присоединиться по коду."""
@@ -64,3 +66,45 @@ def empty_keyboard() -> InlineKeyboardMarkup:
     остались бы висеть на уже обработанном черновике.
     """
     return InlineKeyboardMarkup(inline_keyboard=[])
+
+
+def schedule_weekday_keyboard() -> InlineKeyboardMarkup:
+    """Выбор дня недели при добавлении предмета в расписание.
+
+    `callback_data` несёт номер дня в той же нумерации, что `weekday` бэкенда:
+    0 = понедельник … 6 = воскресенье.
+    """
+    rows: list[list[InlineKeyboardButton]] = []
+    for index, short_name in enumerate(WEEKDAY_SHORT_NAMES):
+        if index % 4 == 0:
+            rows.append([])
+        rows[-1].append(
+            InlineKeyboardButton(
+                text=short_name,
+                callback_data=f"sched_day:{index}",
+            )
+        )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text="❌ Отмена",
+                callback_data="sched_add:cancel",
+            )
+        ]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def schedule_cancel_keyboard() -> InlineKeyboardMarkup:
+    """Единственная кнопка «Отмена» — пока ждём название предмета."""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="❌ Отмена",
+                    callback_data="sched_add:cancel",
+                )
+            ]
+        ]
+    )
+

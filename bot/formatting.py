@@ -7,7 +7,8 @@
 Формат ответа бэкенда (`HomeworkOut`): id, subject, description, deadline,
 needs_clarification, clarification_question, created_at, completed_by,
 is_duplicate. Для состава группы — `MemberOut`: telegram_user_id, full_name,
-is_owner, can_post.
+is_owner, can_post. Для расписания — `ScheduleEntryOut`: id, weekday, subject
+(0 = понедельник … 6 = воскресенье).
 """
 
 from __future__ import annotations
@@ -41,6 +42,24 @@ DRAFT_HEADER = "Понял так:"
 DRAFT_NO_SUBJECT = "предмет не определён"
 DRAFT_NO_DEADLINE = "не указан"
 DRAFT_DUPLICATE_PREFIX = "Похоже, это уже было:"
+# Пометка, что срок подставлен по расписанию группы (бэкенд, Шаг 10.2).
+DRAFT_DEADLINE_FROM_SCHEDULE_SUFFIX = " (по расписанию)"
+
+# Расписание: `weekday` в бэкенде — 0 = понедельник … 6 = воскресенье.
+WEEKDAY_NAMES = (
+    "Понедельник",
+    "Вторник",
+    "Среда",
+    "Четверг",
+    "Пятница",
+    "Суббота",
+    "Воскресенье",
+)
+WEEKDAY_SHORT_NAMES = ("Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс")
+SCHEDULE_EMPTY_TEXT = "Расписание пока не заполнено."
+SCHEDULE_SUBJECT_BUTTON_LIMIT = 25
+SCHEDULE_ADD_BUTTON_TEXT = "➕ Добавить предмет"
+SCHEDULE_ADD_CALLBACK = "sched_add:start"
 
 
 def _truncate(text: str, limit: int) -> str:
@@ -189,6 +208,14 @@ def format_homework_draft(draft: dict) -> str:
     subject = draft.get("subject")
     description = draft.get("description") or ""
     deadline = format_deadline(draft.get("deadline"))
+    if deadline is not None and draft.get("deadline_from_schedule"):
+        # Дату подобрал бэкенд по расписанию, а не пользователь — говорим об
+        # этом прямо, иначе срок выглядит как выдуманный моделью.
+        deadline_text = deadline + DRAFT_DEADLINE_FROM_SCHEDULE_SUFFIX
+    elif deadline is not None:
+        deadline_text = deadline
+    else:
+        deadline_text = DRAFT_NO_DEADLINE
 
     subject_text = _escape(subject) if subject else DRAFT_NO_SUBJECT
     lines = [
@@ -197,7 +224,7 @@ def format_homework_draft(draft: dict) -> str:
         # Сначала обрезаем сырой текст, потом экранируем — иначе можно разрезать
         # HTML-сущность (&amp;) пополам.
         f"Задание: {_escape(_truncate(description, DESCRIPTION_TEXT_LIMIT))}",
-        f"Срок: {deadline if deadline is not None else DRAFT_NO_DEADLINE}",
+        f"Срок: {deadline_text}",
     ]
 
     if draft.get("needs_clarification"):
@@ -286,3 +313,103 @@ def format_members(
     )
 
     return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def _weekday_name(weekday: object) -> str:
+    """Полное название дня недели; неожиданное значение — как есть."""
+    if isinstance(weekday, int) and 0 <= weekday < len(WEEKDAY_NAMES):
+        return WEEKDAY_NAMES[weekday]
+    return str(weekday)
+
+
+def _weekday_short(weekday: object) -> str:
+    """Короткое название дня недели (Пн..Вс) для подписи кнопки."""
+    if isinstance(weekday, int) and 0 <= weekday < len(WEEKDAY_SHORT_NAMES):
+        return WEEKDAY_SHORT_NAMES[weekday]
+    return str(weekday)
+
+
+def _group_by_weekday(entries: list[dict]) -> list[tuple[object, list[dict]]]:
+    """Сгруппировать слоты по дню недели в порядке 0..6.
+
+    Бэкенд уже отдаёт расписание отсортированным (`weekday → id`), но
+    сортировка здесь делает функцию независимой от порядка входа; внутри дня
+    сохраняется порядок прихода (то есть порядок добавления слотов).
+    """
+    groups: dict[object, list[dict]] = {}
+    for entry in entries:
+        groups.setdefault(entry.get("weekday"), []).append(entry)
+
+    def sort_key(weekday: object) -> tuple[int, str]:
+        # Неделя идёт 0..6; всё неизвестное (битые данные) уезжает в конец.
+        if isinstance(weekday, int) and 0 <= weekday <= 6:
+            return (0, f"{weekday:02d}")
+        return (1, str(weekday))
+
+    return [(weekday, groups[weekday]) for weekday in sorted(groups, key=sort_key)]
+
+
+def format_schedule(
+    entries: list[dict],
+    is_owner: bool,
+    limit: int = 30,
+) -> tuple[str, InlineKeyboardMarkup | None]:
+    """Собрать расписание группы: текст (HTML) и клавиатуру управления.
+
+    `entries` — ответ бэкенда (`ScheduleEntryOut`): id, weekday, subject.
+    Слоты группируются по дню недели, предметы экранируются: сообщение уходит с
+    `parse_mode=HTML`. Участник только смотрит (`keyboard is None`), владелец
+    получает кнопку удаления на каждый показанный слот и кнопку добавления —
+    она есть всегда, даже при пустом расписании. Если слотов больше `limit`,
+    показываем первые `limit` и подписываем, сколько всего.
+    """
+    total = len(entries)
+    shown = max(0, min(total, limit))
+    shown_entries = entries[:shown]
+
+    lines: list[str] = []
+    if not entries:
+        lines.append(SCHEDULE_EMPTY_TEXT)
+    else:
+        for weekday, day_entries in _group_by_weekday(shown_entries):
+            lines.append(f"<b>{_weekday_name(weekday)}</b>")
+            for entry in day_entries:
+                # Предмет приходит из ответа бэкенда, но фактически его вводил
+                # пользователь — экранируем.
+                lines.append(f"• {_escape(entry.get('subject') or '')}")
+
+        if shown < total:
+            lines.append("")
+            lines.append(f"Показаны первые {shown} из {total}")
+
+    if not is_owner:
+        # Обычный участник расписание только читает.
+        return "\n".join(lines), None
+
+    rows: list[list[InlineKeyboardButton]] = []
+    for entry in shown_entries:
+        raw_subject = entry.get("subject") or ""
+        # В подписи кнопки HTML не экранируем: Telegram не разбирает разметку в
+        # тексте инлайн-кнопок, и «&amp;» показался бы пользователю буквально.
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=(
+                        f"🗑 {_weekday_short(entry.get('weekday'))}: "
+                        f"{_truncate(raw_subject, SCHEDULE_SUBJECT_BUTTON_LIMIT)}"
+                    ),
+                    callback_data=f"sched_del:{entry['id']}",
+                )
+            ]
+        )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text=SCHEDULE_ADD_BUTTON_TEXT,
+                callback_data=SCHEDULE_ADD_CALLBACK,
+            )
+        ]
+    )
+
+    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
+
