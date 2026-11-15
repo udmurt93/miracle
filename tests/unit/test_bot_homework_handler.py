@@ -15,9 +15,22 @@ from aiogram.fsm.storage.base import StorageKey
 
 from bot import api_client
 from bot.api_client import ApiError
-from bot.handlers.homework import CLARIFICATION_LIMIT_TEXT, MAX_CLARIFICATION_ROUNDS
+from bot.handlers.homework import (
+    ATTACHMENTS_LIMIT_TEXT,
+    ATTACHMENT_CAPTION_PROMPT_TEXT,
+    ATTACHMENT_TOO_LARGE_TEXT,
+    CLARIFICATION_LIMIT_TEXT,
+    MAX_ATTACHMENTS,
+    MAX_ATTACHMENT_SIZE,
+    MAX_CLARIFICATION_ROUNDS,
+)
 from bot.states import HomeworkStates, SearchStates
-from tests.unit.conftest import feed_callback, feed_message
+from tests.unit.conftest import (
+    document_object,
+    feed_callback,
+    feed_message,
+    photo_sizes,
+)
 
 # Ответ POST /homework/draft (HomeworkDraftOut).
 DRAFT = {
@@ -98,10 +111,24 @@ def draft_and_save(monkeypatch):
         return DRAFT
 
     async def fake_save(
-        user_id, raw_text, subject, description, deadline, duplicate_of_id=None
+        user_id,
+        raw_text,
+        subject,
+        description,
+        deadline,
+        duplicate_of_id=None,
+        attachments=None,
     ):
         save_calls.append(
-            (user_id, raw_text, subject, description, deadline, duplicate_of_id)
+            (
+                user_id,
+                raw_text,
+                subject,
+                description,
+                deadline,
+                duplicate_of_id,
+                list(attachments or []),
+            )
         )
         return SAVED
 
@@ -204,7 +231,7 @@ async def test_confirm_saves_draft_fields_and_clears_state(
     )
 
     assert save_calls == [
-        (2005, "матан №5", "Математика", "№5, стр. 12", "2026-10-05", None)
+        (2005, "матан №5", "Математика", "№5, стр. 12", "2026-10-05", None, [])
     ]
     assert await _state(dp, bot, 2005) is None
     assert (
@@ -667,20 +694,323 @@ async def test_group_chat_text_is_ignored(dp, bot, session_fake, monkeypatch) ->
 
 
 @pytest.mark.anyio
-async def test_non_text_private_message_asks_for_text(
+async def test_photo_without_caption_asks_for_caption(
     dp, bot, session_fake, monkeypatch
 ) -> None:
+    """Фото без подписи не разбирается: разбирать нечего."""
+    draft_calls: list = []
+
+    async def fake_draft(*args, **kwargs) -> dict:
+        draft_calls.append(args)
+        return DRAFT
+
+    _patch(monkeypatch, draft_homework=fake_draft)
+
+    await feed_message(dp, bot, None, 2054, photo=photo_sizes())
+
+    assert draft_calls == []
+    assert "Добавьте к файлу подпись" in session_fake.sent[-1]["text"]
+    assert await _state(dp, bot, 2054) is None
+
+
+@pytest.mark.anyio
+async def test_sticker_gets_unsupported_content_reply(
+    dp, bot, session_fake, monkeypatch
+) -> None:
+    """Не фото и не документ — понятный отказ вместо молчания."""
     _patch(monkeypatch, draft_homework=lambda *a, **k: None)
 
-    photo = {
-        "file_id": "x",
-        "file_unique_id": "u",
-        "width": 1,
-        "height": 1,
+    sticker = {
+        "file_id": "sticker-id",
+        "file_unique_id": "u-sticker",
+        "type": "regular",
+        "width": 512,
+        "height": 512,
+        "is_animated": False,
+        "is_video": False,
     }
-    await feed_message(dp, bot, None, 2054, photo=[photo])
+    await feed_message(dp, bot, None, 2055, sticker=sticker)
 
-    assert session_fake.sent[-1]["text"] == "Пока принимаю только текст."
+    assert session_fake.sent[-1]["text"] == "Принимаю только текст, фото и документы."
+
+
+# --- вложения (Шаг 12.2) ---
+
+
+PHOTO_ATTACHMENT = {"telegram_file_id": "photo-file-id", "file_type": "photo"}
+DOCUMENT_ATTACHMENT = {"telegram_file_id": "document-file-id", "file_type": "document"}
+
+
+@pytest.mark.anyio
+async def test_photo_with_caption_creates_draft_with_attachment(
+    dp, bot, session_fake, draft_and_save
+) -> None:
+    """Подпись к фото играет роль текста задания, файл сразу идёт в черновик."""
+    draft_calls, save_calls = draft_and_save
+    user_id = 2060
+
+    await feed_message(
+        dp, bot, None, user_id, photo=photo_sizes(), caption="матан №5"
+    )
+
+    assert draft_calls == [(user_id, "матан №5", [])]
+    last = session_fake.sent[-1]
+    assert "Вложения: 1 шт." in last["text"]
+    assert await _state(dp, bot, user_id) == HomeworkStates.confirming
+
+    await feed_callback(
+        dp, bot, "hw:confirm", user_id, update_id=3, message_id=last["message_id"]
+    )
+
+    # Файл уходит на бэкенд только при подтверждении.
+    assert save_calls[0][6] == [PHOTO_ATTACHMENT]
+
+
+@pytest.mark.anyio
+async def test_document_with_caption_is_attached_as_document(
+    dp, bot, session_fake, draft_and_save
+) -> None:
+    draft_calls, _save_calls = draft_and_save
+    user_id = 2061
+
+    await feed_message(
+        dp,
+        bot,
+        None,
+        user_id,
+        document=document_object(file_name="параграф.pdf"),
+        caption="физика параграф 3",
+    )
+
+    assert draft_calls == [(user_id, "физика параграф 3", [])]
+    assert "Вложения: 1 шт." in session_fake.sent[-1]["text"]
+
+
+@pytest.mark.anyio
+async def test_attachment_survives_clarification_round(
+    dp, bot, session_fake, draft_and_save
+) -> None:
+    """Повторный разбор не затирает приложенный файл."""
+    _draft_calls, save_calls = draft_and_save
+    user_id = 2062
+
+    await feed_message(
+        dp, bot, None, user_id, photo=photo_sizes(), caption="стр 5"
+    )
+    await feed_callback(
+        dp, bot, "hw:clarify", user_id, update_id=3, message_id=_draft_message_id(session_fake)
+    )
+    await feed_message(dp, bot, "это математика", user_id, update_id=4)
+
+    # Новый предпросмотр по-прежнему знает про файл.
+    assert "Вложения: 1 шт." in session_fake.sent[-1]["text"]
+
+    await feed_callback(
+        dp, bot, "hw:confirm", user_id, update_id=5, message_id=_draft_message_id(session_fake)
+    )
+
+    assert save_calls[0][6] == [PHOTO_ATTACHMENT]
+
+
+@pytest.mark.anyio
+async def test_media_in_confirming_is_added_to_draft(
+    dp, bot, session_fake, draft_and_save
+) -> None:
+    """Файл вдогонку к черновику добавляется и перерисовывает предпросмотр."""
+    _draft_calls, save_calls = draft_and_save
+    user_id = 2063
+
+    await feed_message(dp, bot, "матан №5", user_id)
+    preview_id = _draft_message_id(session_fake)
+
+    await feed_message(dp, bot, None, user_id, update_id=3, photo=photo_sizes())
+
+    edit = session_fake.edits[-1]
+    assert "Вложения: 1 шт." in edit["text"]
+    # Клавиатура подтверждения остаётся на месте.
+    assert _buttons(edit["reply_markup"]) == ["hw:confirm", "hw:cancel", "hw:clarify"]
+
+    await feed_message(
+        dp, bot, None, user_id, update_id=4, document=document_object()
+    )
+    assert "Вложения: 2 шт." in session_fake.edits[-1]["text"]
+    assert await _state(dp, bot, user_id) == HomeworkStates.confirming
+
+    await feed_callback(
+        dp, bot, "hw:confirm", user_id, update_id=5, message_id=preview_id
+    )
+
+    assert save_calls[0][6] == [PHOTO_ATTACHMENT, DOCUMENT_ATTACHMENT]
+
+
+@pytest.mark.anyio
+async def test_sixth_attachment_is_rejected_and_draft_kept(
+    dp, bot, session_fake, draft_and_save
+) -> None:
+    """Больше пяти файлов — отказ, но черновик и состояние целы."""
+    _draft_calls, save_calls = draft_and_save
+    user_id = 2064
+
+    await feed_message(dp, bot, "матан №5", user_id)
+    preview_id = _draft_message_id(session_fake)
+
+    for index in range(MAX_ATTACHMENTS):
+        await feed_message(
+            dp,
+            bot,
+            None,
+            user_id,
+            update_id=10 + index,
+            photo=photo_sizes(file_id=f"photo-{index}"),
+        )
+
+    edits_before_reject = len(session_fake.edits)
+    await feed_message(
+        dp, bot, None, user_id, update_id=30, photo=photo_sizes(file_id="photo-last")
+    )
+
+    assert session_fake.sent[-1]["text"] == ATTACHMENTS_LIMIT_TEXT
+    assert len(session_fake.edits) == edits_before_reject
+    assert await _state(dp, bot, user_id) == HomeworkStates.confirming
+
+    await feed_callback(
+        dp, bot, "hw:confirm", user_id, update_id=31, message_id=preview_id
+    )
+
+    assert len(save_calls[0][6]) == MAX_ATTACHMENTS
+    assert save_calls[0][6][-1] == {
+        "telegram_file_id": f"photo-{MAX_ATTACHMENTS - 1}",
+        "file_type": "photo",
+    }
+
+
+@pytest.mark.anyio
+async def test_too_large_photo_with_caption_is_rejected(
+    dp, bot, session_fake, draft_and_save
+) -> None:
+    draft_calls, _save_calls = draft_and_save
+    user_id = 2065
+
+    await feed_message(
+        dp,
+        bot,
+        None,
+        user_id,
+        photo=photo_sizes(file_size=MAX_ATTACHMENT_SIZE + 1),
+        caption="матан №5",
+    )
+
+    assert session_fake.sent[-1]["text"] == ATTACHMENT_TOO_LARGE_TEXT
+    assert draft_calls == []
+    assert await _state(dp, bot, user_id) is None
+
+
+@pytest.mark.anyio
+async def test_too_large_document_in_confirming_keeps_draft(
+    dp, bot, session_fake, draft_and_save
+) -> None:
+    _draft_calls, save_calls = draft_and_save
+    user_id = 2066
+
+    await feed_message(dp, bot, "матан №5", user_id)
+    preview_id = _draft_message_id(session_fake)
+    edits_before = len(session_fake.edits)
+
+    await feed_message(
+        dp,
+        bot,
+        None,
+        user_id,
+        update_id=3,
+        document=document_object(file_size=MAX_ATTACHMENT_SIZE + 1),
+    )
+
+    assert session_fake.sent[-1]["text"] == ATTACHMENT_TOO_LARGE_TEXT
+    assert len(session_fake.edits) == edits_before
+    assert await _state(dp, bot, user_id) == HomeworkStates.confirming
+
+    # Черновик по-прежнему можно подтвердить — без отклонённого файла.
+    await feed_callback(
+        dp, bot, "hw:confirm", user_id, update_id=4, message_id=preview_id
+    )
+    assert save_calls[0][6] == []
+
+
+@pytest.mark.anyio
+async def test_files_button_sends_attachments(
+    dp, bot, session_fake, monkeypatch
+) -> None:
+    """Кнопка «📎 Файлы» отправляет фото и документ по их file_id."""
+    calls: list[tuple] = []
+
+    async def fake_get(user_id: int, homework_id: int):
+        calls.append((user_id, homework_id))
+        return {
+            "id": homework_id,
+            "attachments": [
+                {"id": 1, "telegram_file_id": "AgAC-photo", "file_type": "photo"},
+                {"id": 2, "telegram_file_id": "BQAC-doc", "file_type": "document"},
+            ],
+        }
+
+    _patch(monkeypatch, get_homework=fake_get)
+
+    await feed_callback(dp, bot, "files:7", 2067)
+
+    assert calls == [(2067, 7)]
+    media = [
+        entry
+        for entry in session_fake.sent
+        if entry["method"] in ("SendPhoto", "SendDocument")
+    ]
+    assert [(entry["method"], entry["file_id"]) for entry in media] == [
+        ("SendPhoto", "AgAC-photo"),
+        ("SendDocument", "BQAC-doc"),
+    ]
+    # «Часики» снимаются без текста.
+    assert session_fake.answered[-1]["text"] is None
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "item",
+    [
+        None,  # 404: задание удалили или оно из чужой группы
+        {"id": 7, "attachments": []},  # задание есть, файлов нет
+    ],
+)
+async def test_files_button_without_attachments_shows_alert(
+    dp, bot, session_fake, monkeypatch, item
+) -> None:
+    async def fake_get(*args, **kwargs):
+        return item
+
+    _patch(monkeypatch, get_homework=fake_get)
+
+    await feed_callback(dp, bot, "files:7", 2068)
+
+    assert session_fake.answered[-1]["text"] == "Вложения не найдены"
+    assert session_fake.answered[-1]["show_alert"] is True
+    assert [
+        entry
+        for entry in session_fake.sent
+        if entry["method"] in ("SendPhoto", "SendDocument")
+    ] == []
+
+
+@pytest.mark.anyio
+async def test_files_button_backend_error_shows_generic_alert(
+    dp, bot, session_fake, monkeypatch
+) -> None:
+    async def fake_get(*args, **kwargs):
+        raise ApiError(500, "backend is down")
+
+    _patch(monkeypatch, get_homework=fake_get)
+
+    await feed_callback(dp, bot, "files:7", 2069)
+
+    assert "Сервис временно недоступен" in session_fake.answered[-1]["text"]
+    assert session_fake.answered[-1]["show_alert"] is True
 
 
 # --- список ---

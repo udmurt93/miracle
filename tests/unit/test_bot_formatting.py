@@ -27,6 +27,7 @@ def _item(
     description: str,
     deadline: str | None = None,
     completed_by: list[int] | None = None,
+    attachments: list[dict] | None = None,
 ) -> dict:
     return {
         "id": id,
@@ -34,7 +35,12 @@ def _item(
         "description": description,
         "deadline": deadline,
         "completed_by": completed_by or [],
+        "attachments": attachments or [],
     }
+
+
+def _attachment(file_id: str = "AgAC-photo", file_type: str = "photo") -> dict:
+    return {"telegram_file_id": file_id, "file_type": file_type}
 
 
 def test_groups_by_subject_with_numbering() -> None:
@@ -110,6 +116,54 @@ def test_callback_data_contains_item_id() -> None:
     _, keyboard = format_homework_list(items, telegram_user_id=100)
 
     assert keyboard.inline_keyboard[0][0].callback_data == "toggle:42"
+
+
+# --- вложения в списке (Шаг 12.2) ---
+
+
+def test_item_with_attachments_gets_mark_in_text() -> None:
+    items = [
+        _item(1, "Математика", "№5", attachments=[_attachment(), _attachment("BQAC-doc", "document")]),
+        _item(2, "Математика", "№6"),
+    ]
+
+    text, _ = format_homework_list(items, telegram_user_id=100)
+
+    assert "1. №5 📎2" in text
+    # У задания без вложений пометки нет.
+    assert "2. №6 📎" not in text
+
+
+def test_attachment_button_sits_next_to_toggle_in_same_row() -> None:
+    items = [
+        _item(1, "Математика", "№5", attachments=[_attachment(), _attachment("BQAC-doc", "document")]),
+        _item(2, "Математика", "№6"),
+    ]
+
+    _, keyboard = format_homework_list(items, telegram_user_id=100)
+
+    with_files, without_files = keyboard.inline_keyboard
+    # Вторая кнопка — в ТОМ ЖЕ ряду, сразу за отметкой выполнения.
+    assert [button.text for button in with_files] == ["✅ 1. №5", "📎 Файлы (2)"]
+    assert [button.callback_data for button in with_files] == ["toggle:1", "files:1"]
+    # Без вложений ряд остаётся из одной кнопки.
+    assert len(without_files) == 1
+    assert without_files[0].callback_data == "toggle:2"
+
+
+def test_attachment_mark_counts_only_this_item() -> None:
+    items = [
+        _item(1, "Физика", "параграф 3", attachments=[_attachment()]),
+        _item(2, "Физика", "параграф 4", attachments=[]),
+        _item(3, "Физика", "параграф 5", attachments=[_attachment(), _attachment()]),
+    ]
+
+    text, keyboard = format_homework_list(items, telegram_user_id=100)
+
+    assert "1. параграф 3 📎1" in text
+    assert "2. параграф 4 📎" not in text
+    assert "3. параграф 5 📎2" in text
+    assert [len(row) for row in keyboard.inline_keyboard] == [2, 1, 2]
 
 
 def test_html_escaped_in_subject_and_description() -> None:
@@ -290,6 +344,24 @@ def test_draft_long_description_is_truncated() -> None:
 
     assert "…" in text
     assert len(text) < 500
+
+
+def test_draft_without_attachments_has_no_attachments_line() -> None:
+    """По умолчанию строки о вложениях нет — предпросмотр как до 12.2."""
+    text = format_homework_draft(_draft())
+
+    assert "Вложения" not in text
+
+
+def test_draft_shows_attachments_count() -> None:
+    text = format_homework_draft(_draft(), attachments_count=2)
+
+    assert "Вложения: 2 шт." in text
+    # Строка идёт после срока, а не вместо него.
+    assert text.index("Срок:") < text.index("Вложения: 2 шт.")
+
+    # Ноль вложений (и отрицательное значение) строку не добавляют.
+    assert "Вложения" not in format_homework_draft(_draft(), attachments_count=0)
 
 
 # --- состав группы и права ---

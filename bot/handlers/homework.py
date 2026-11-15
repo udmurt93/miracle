@@ -23,6 +23,14 @@ FSM (`SearchStates.waiting_for_query`), чтобы запрос можно бы�
 остаётся в чате с живыми на вид кнопками, и без такой привязки нажатие на них
 сработало бы по НОВОМУ черновику. Число раундов уточнения ограничено
 `MAX_CLARIFICATION_ROUNDS`.
+
+Вложения (Шаг 12.2): фото и документы прикладываются к черновику и живут в FSM
+вместе с ним (`attachments`), а уходят на бэкенд только в момент подтверждения —
+черновик по-прежнему ничего не пишет в базу. Файл с подписью сразу создаёт
+черновик (`caption` = текст задания), файл без подписи просит подпись, а файл,
+присланный на уже разобранном черновике, дописывается в список (не больше
+`MAX_ATTACHMENTS`). Кнопка «📎 Файлы (N)» в списке отправляет файлы в чат по
+`telegram_file_id` — сами байты лежат в Telegram, не у бэкенда.
 """
 
 from __future__ import annotations
@@ -73,6 +81,22 @@ SEARCH_CANCELLED_TEXT = "Поиск отменён."
 # повторный разбор в LLM, а в промпт уходит исходный текст плюс ВЕСЬ список
 # уточнений, поэтому без предела пользователь мог бы гонять «Уточнить» вечно.
 MAX_CLARIFICATION_ROUNDS = 5
+
+# Вложения (Шаг 12.2). Лимит совпадает с бэкендом (schemas.MAX_ATTACHMENTS_PER_HOMEWORK):
+# бот проверяет его сам, чтобы не гонять в API заведомо отклоняемый запрос.
+MAX_ATTACHMENTS = 5
+# 20 МБ — предел Bot API на скачивание файла ботом; файлы больше лимита
+# Telegram всё равно не отдаст, поэтому отклоняем их сразу, а не после 422.
+MAX_ATTACHMENT_SIZE = 20 * 1024 * 1024
+
+ATTACHMENT_TOO_LARGE_TEXT = "Файл слишком большой (максимум 20 МБ)."
+ATTACHMENTS_LIMIT_TEXT = "К одному заданию можно прикрепить не более 5 файлов."
+ATTACHMENT_CAPTION_PROMPT_TEXT = (
+    "Добавьте к файлу подпись с предметом и заданием "
+    "(или сначала отправьте текст задания, а затем прикрепите файл к черновику)."
+)
+UNSUPPORTED_CONTENT_TEXT = "Принимаю только текст, фото и документы."
+ATTACHMENTS_NOT_FOUND_TEXT = "Вложения не найдены"
 
 
 async def _is_not_command(message: Message) -> bool:
@@ -183,11 +207,41 @@ def _is_current_draft_message(callback: CallbackQuery, data: dict) -> bool:
     return callback.message.message_id == draft_message_id
 
 
+def _extract_attachment(message: Message) -> tuple[dict | None, str | None]:
+    """Взять вложение из сообщения: пара «вложение | текст ошибки».
+
+    У фото берём последний элемент `message.photo`: Telegram отдаёт превью по
+    возрастанию размера, поэтому самое большое — последнее (именно его нужно
+    отправлять обратно, `file_id` превью ведёт на миниатюру). Для документа
+    берётся сам файл.
+
+    Размер проверяем здесь, а не на бэкенде: тот про `file_size` ничего не
+    знает (в запрос уходит только `file_id`), а Telegram не даст боту скачать
+    файл больше 20 МБ.
+    """
+    if message.photo:
+        candidate = message.photo[-1]
+        file_type = "photo"
+    elif message.document:
+        candidate = message.document
+        file_type = "document"
+    else:
+        # Ни фото, ни документа (стикер, голосовое и т.п.).
+        return None, None
+
+    file_size = getattr(candidate, "file_size", None)
+    if file_size is not None and file_size > MAX_ATTACHMENT_SIZE:
+        return None, ATTACHMENT_TOO_LARGE_TEXT
+
+    return {"telegram_file_id": candidate.file_id, "file_type": file_type}, None
+
+
 async def _start_draft(
     message: Message,
     state: FSMContext,
     raw_text: str,
     clarifications: list[str],
+    attachments: list[dict] | None = None,
 ) -> None:
     """Разобрать текст и показать предпросмотр с кнопками подтверждения.
 
@@ -197,7 +251,12 @@ async def _start_draft(
     Предпросмотр отправляется до записи состояния: id этого сообщения хранится
     в FSM (`draft_message_id`) и отличает кнопки актуального черновика от кнопок
     предыдущего.
+
+    `attachments` — уже приложенные файлы. Через повторный разбор (уточнение)
+    список приходит ИЗ FSM, иначе приложенное фото молча терялось бы на каждом
+    раунде уточнения.
     """
+    attachments = list(attachments or [])
     await message.bot.send_chat_action(message.chat.id, ChatAction.TYPING)
     try:
         draft = await api_client.draft_homework(
@@ -222,7 +281,7 @@ async def _start_draft(
     # кнопки актуального предпросмотра от кнопок предыдущего. Заодно падение
     # отправки не оставит пользователя в `confirming` без предпросмотра.
     sent = await message.answer(
-        format_homework_draft(draft),
+        format_homework_draft(draft, attachments_count=len(attachments)),
         parse_mode="HTML",
         reply_markup=homework_confirmation_keyboard(),
     )
@@ -232,7 +291,44 @@ async def _start_draft(
         clarifications=clarifications,
         draft=draft,
         draft_message_id=sent.message_id,
+        attachments=attachments,
     )
+
+
+async def _refresh_draft_preview(
+    message: Message,
+    draft: dict,
+    attachments: list[dict],
+    draft_message_id: int | None,
+) -> int:
+    """Перерисовать предпросмотр с новым счётчиком вложений.
+
+    Возвращает id сообщения-предпросмотра: обычно тот же, но если id в FSM не
+    оказалось (состояние выставлено не этим кодом), присылаем новый
+    предпросмотр и запоминаем его id.
+    """
+    text = format_homework_draft(draft, attachments_count=len(attachments))
+    if draft_message_id is None:
+        sent = await message.answer(
+            text,
+            parse_mode="HTML",
+            reply_markup=homework_confirmation_keyboard(),
+        )
+        return sent.message_id
+
+    try:
+        await message.bot.edit_message_text(
+            text,
+            chat_id=message.chat.id,
+            message_id=draft_message_id,
+            parse_mode="HTML",
+            reply_markup=homework_confirmation_keyboard(),
+        )
+    except TelegramBadRequest as error:
+        # Повторное добавление того же файла даёт идентичный текст.
+        if "message is not modified" not in str(error):
+            raise
+    return draft_message_id
 
 
 async def _confirm_draft(
@@ -240,6 +336,7 @@ async def _confirm_draft(
     state: FSMContext,
     draft: dict,
     raw_text: str,
+    attachments: list[dict],
 ) -> None:
     """Сохранить подтверждённый черновик.
 
@@ -256,6 +353,7 @@ async def _confirm_draft(
             # Бэкенд отдаёт id существующего задания только если он есть в
             # ответе черновика; иначе None — сохраняем как новое.
             draft.get("duplicate_of_id"),
+            attachments=attachments,
         )
     except ApiError as error:
         await _handle_callback_api_error(callback, error, "save_homework")
@@ -461,11 +559,21 @@ async def handle_clarification_text(message: Message, state: FSMContext) -> None
         # Черновика в хранилище нет (например, FSM очистился) — считаем текст
         # новым заданием, чтобы пользователь не остался без ответа.
         await state.clear()
-        await _start_draft(message, state, text, [])
+        await _start_draft(
+            message, state, text, [], attachments=data.get("attachments") or []
+        )
         return
 
     clarifications = [*(data.get("clarifications") or []), text]
-    await _start_draft(message, state, raw_text, clarifications)
+    # Вложения переживают уточнение: повторный разбор не должен терять файл,
+    # который пользователь уже приложил к этому заданию.
+    await _start_draft(
+        message,
+        state,
+        raw_text,
+        clarifications,
+        attachments=data.get("attachments") or [],
+    )
 
 
 @router.message(
@@ -486,10 +594,80 @@ async def handle_search_query_text(message: Message, state: FSMContext) -> None:
     await _send_search_results(message, text)
 
 
+@router.message(
+    F.chat.type == ChatType.PRIVATE,
+    StateFilter(None),
+    F.photo | F.document,
+)
+async def handle_media_with_caption(message: Message, state: FSMContext) -> None:
+    """Фото/документ со свободной подписью — новое задание вместе с вложением.
+
+    Подпись играет роль текста задания: `caption` уходит в разбор, а сам файл
+    сразу попадает в список вложений черновика. Без подписи разбирать нечего,
+    поэтому просим её добавить (вариант «сначала текст» удобнее, когда файл
+    уже отправлен: он приложится к черновику следующим сообщением).
+    """
+    attachment, error_text = _extract_attachment(message)
+    if error_text is not None:
+        await message.answer(error_text)
+        return
+
+    caption = (message.caption or "").strip()
+    if not caption or caption.startswith("/"):
+        # Подпись-команда не задание: `/list` с фото ничего не описывает.
+        await message.answer(ATTACHMENT_CAPTION_PROMPT_TEXT)
+        return
+
+    await _start_draft(message, state, caption, [], attachments=[attachment])
+
+
+@router.message(
+    F.chat.type == ChatType.PRIVATE,
+    StateFilter(HomeworkStates.confirming),
+    F.photo | F.document,
+)
+async def handle_media_for_draft(message: Message, state: FSMContext) -> None:
+    """Добавить фото/документ к уже разобранному черновику.
+
+    Предел `MAX_ATTACHMENTS` и размер проверяются здесь: лишний файл Telegram
+    уже принял, но бэкенд отклонил бы 6-е вложение целиком (422) — то есть
+    потерялось бы задание, а не файл. Поэтому отказываем до сохранения, а
+    черновик и состояние оставляем на месте.
+    """
+    data = await state.get_data()
+    draft = data.get("draft")
+    if draft is None:
+        # Состояние `confirming` без черновика (например, FSM очистился).
+        await message.answer(STALE_CONFIRMATION_TEXT)
+        return
+
+    attachment, error_text = _extract_attachment(message)
+    if error_text is not None:
+        await message.answer(error_text)
+        return
+
+    attachments = list(data.get("attachments") or [])
+    if len(attachments) >= MAX_ATTACHMENTS:
+        await message.answer(ATTACHMENTS_LIMIT_TEXT)
+        return
+
+    attachments.append(attachment)
+    await state.update_data(attachments=attachments)
+    draft_message_id = await _refresh_draft_preview(
+        message, draft, attachments, data.get("draft_message_id")
+    )
+    if draft_message_id != data.get("draft_message_id"):
+        await state.update_data(draft_message_id=draft_message_id)
+
+
 @router.message(F.chat.type == ChatType.PRIVATE, StateFilter(None), ~F.text)
 async def handle_unsupported_content(message: Message) -> None:
-    """Фото/видео/документы пока не поддерживаем — просим текст."""
-    await message.answer("Пока принимаю только текст.")
+    """Стикеры, голосовые, видео и прочее — понятный отказ.
+
+    Фото и документы сюда не доходят: их обрабатывает `handle_media_with_caption`
+    (он объявлен выше и останавливает цепочку).
+    """
+    await message.answer(UNSUPPORTED_CONTENT_TEXT)
 
 
 @router.callback_query(F.data.startswith("hw:"))
@@ -512,7 +690,13 @@ async def handle_homework_callback(callback: CallbackQuery, state: FSMContext) -
         return
 
     if action == "confirm":
-        await _confirm_draft(callback, state, draft, raw_text)
+        await _confirm_draft(
+            callback,
+            state,
+            draft,
+            raw_text,
+            data.get("attachments") or [],
+        )
     elif action == "clarify":
         clarifications = data.get("clarifications") or []
         if len(clarifications) >= MAX_CLARIFICATION_ROUNDS:
@@ -529,6 +713,46 @@ async def handle_homework_callback(callback: CallbackQuery, state: FSMContext) -
         await _edit_message(callback, CANCELLED_TEXT)
     else:
         await callback.answer(STALE_CONFIRMATION_TEXT, show_alert=True)
+
+
+@router.callback_query(F.data.startswith("files:"))
+async def handle_files(callback: CallbackQuery) -> None:
+    """Показать вложения задания: отправляем файлы в чат по `file_id`.
+
+    Бэкенд хранит только Telegram `file_id`, поэтому «скачать» файл означает
+    попросить Telegram прислать его повторно — `answer_photo`/`answer_document`
+    по id дают ровно тот файл, который приложил автор задания.
+    """
+    homework_id = int(callback.data.split(":", 1)[1])
+    try:
+        item = await api_client.get_homework(callback.from_user.id, homework_id)
+    except ApiError as error:
+        _log_api_error(error, "get_homework")
+        # 404 сюда не доходит (клиент отдаёт None), остальное объясняем тем же
+        # текстом, что и в других местах, — но alert'ом: файлов всё равно нет.
+        text, _keyboard = _api_error_text(error)
+        await callback.answer(text, show_alert=True)
+        return
+    except (httpx.ConnectError, httpx.TimeoutException) as error:
+        logger.warning("Backend unavailable on get_homework: %s", error)
+        await callback.answer(SERVICE_UNAVAILABLE_TEXT, show_alert=True)
+        return
+
+    attachments = (item or {}).get("attachments") or []
+    if not attachments:
+        # Задание удалили/оно из чужой группы (404 → None) либо файлы убрали.
+        await callback.answer(ATTACHMENTS_NOT_FOUND_TEXT, show_alert=True)
+        return
+
+    for attachment in attachments:
+        file_id = attachment.get("telegram_file_id")
+        if not file_id:
+            continue
+        if attachment.get("file_type") == "photo":
+            await callback.message.answer_photo(file_id)
+        else:
+            await callback.message.answer_document(file_id)
+    await callback.answer()
 
 
 @router.callback_query(F.data.startswith("toggle:"))

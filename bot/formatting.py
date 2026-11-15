@@ -6,7 +6,8 @@
 
 Формат ответа бэкенда (`HomeworkOut`): id, subject, description, deadline,
 needs_clarification, clarification_question, created_at, completed_by,
-is_duplicate. Для состава группы — `MemberOut`: telegram_user_id, full_name,
+is_duplicate, attachments (список `AttachmentOut`: id, telegram_file_id,
+file_type). Для состава группы — `MemberOut`: telegram_user_id, full_name,
 is_owner, can_post. Для расписания — `ScheduleEntryOut`: id, weekday, subject
 (0 = понедельник … 6 = воскресенье).
 """
@@ -59,6 +60,14 @@ DRAFT_NO_DEADLINE = "не указан"
 DRAFT_DUPLICATE_PREFIX = "Похоже, это уже было:"
 # Пометка, что срок подставлен по расписанию группы (бэкенд, Шаг 10.2).
 DRAFT_DEADLINE_FROM_SCHEDULE_SUFFIX = " (по расписанию)"
+# Приложенные к черновику файлы (Шаг 12.2): счётчик, а не список имён — имена
+# у фото из Telegram отсутствуют, а `file_id` пользователю ничего не говорят.
+DRAFT_ATTACHMENTS_PREFIX = "Вложения:"
+
+# Вложения в списке ДЗ: пометка в тексте и кнопка отправки файлов (Шаг 12.2).
+ATTACHMENT_MARK_TEMPLATE = " 📎{count}"
+ATTACHMENT_BUTTON_TEMPLATE = "📎 Файлы ({count})"
+ATTACHMENT_FILES_CALLBACK_PREFIX = "files:"
 
 # Расписание: `weekday` в бэкенде — 0 = понедельник … 6 = воскресенье.
 WEEKDAY_NAMES = (
@@ -180,6 +189,11 @@ def _render(
                 # Просрочку помечаем только невыполненному заданию: для сданной
                 # работы «просрочено» — шум, пользователю важен один маркер.
                 line += OVERDUE_MARK
+            # Сколько файлов приложено к заданию (Шаг 12.2). Считаем по длине
+            # списка из ответа бэкенда, сами file_id в тексте не показываем.
+            attachments_count = len(item.get("attachments") or [])
+            if attachments_count:
+                line += ATTACHMENT_MARK_TEMPLATE.format(count=attachments_count)
             lines.append(line)
 
             marker = "↩️" if completed else "✅"
@@ -187,14 +201,25 @@ def _render(
             # разметку в тексте инлайн-кнопок, поэтому «&amp;» показался бы
             # пользователю буквально.
             button_label = _truncate(raw_description, DESCRIPTION_BUTTON_LIMIT)
-            rows.append(
-                [
+            row = [
+                InlineKeyboardButton(
+                    text=f"{marker} {number}. {button_label}",
+                    callback_data=f"toggle:{item['id']}",
+                )
+            ]
+            if attachments_count:
+                # Вторая кнопка в ТОМ ЖЕ ряду: иначе список с вложениями
+                # растягивается вдвое по высоте и кнопки-переключатели
+                # соседних заданий разъезжаются.
+                row.append(
                     InlineKeyboardButton(
-                        text=f"{marker} {number}. {button_label}",
-                        callback_data=f"toggle:{item['id']}",
+                        text=ATTACHMENT_BUTTON_TEMPLATE.format(
+                            count=attachments_count
+                        ),
+                        callback_data=f"{ATTACHMENT_FILES_CALLBACK_PREFIX}{item['id']}",
                     )
-                ]
-            )
+                )
+            rows.append(row)
 
     if shown < total:
         lines.append("")
@@ -300,13 +325,18 @@ def format_search_results(
     return header + list_text, keyboard
 
 
-def format_homework_draft(draft: dict) -> str:
+def format_homework_draft(draft: dict, attachments_count: int = 0) -> str:
     """Собрать предпросмотр черновика ДЗ (HTML) для подтверждения.
 
     `draft` — ответ бэкенда (`HomeworkDraftOut`): subject, description, deadline,
     needs_clarification, clarification_question, is_duplicate,
     duplicate_description. Всё, что пришло от LLM, экранируется: сообщение
     уходит с `parse_mode=HTML`.
+
+    `attachments_count` — сколько файлов пользователь уже приложил к черновику
+    (оно живёт в FSM, а не в ответе бэкенда: подтверждение файлы только
+    принимает). Ноль — строки о вложениях нет, чтобы предпросмотр текстового
+    задания выглядел как раньше.
     """
     subject = draft.get("subject")
     description = draft.get("description") or ""
@@ -329,6 +359,9 @@ def format_homework_draft(draft: dict) -> str:
         f"Задание: {_escape(_truncate(description, DESCRIPTION_TEXT_LIMIT))}",
         f"Срок: {deadline_text}",
     ]
+
+    if attachments_count > 0:
+        lines.append(f"{DRAFT_ATTACHMENTS_PREFIX} {attachments_count} шт.")
 
     if draft.get("needs_clarification"):
         question = draft.get("clarification_question") or DRAFT_NO_SUBJECT

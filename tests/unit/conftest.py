@@ -75,11 +75,35 @@ class FakeSession(BaseSession):
             self.next_message_id += 1
             self.sent.append(
                 {
+                    "method": name,
                     "message_id": sent_message.message_id,
                     "chat_id": method.chat_id,
                     "text": method.text,
                     "reply_markup": method.reply_markup,
                     "parse_mode": method.parse_mode,
+                }
+            )
+            return sent_message
+        if name in ("SendPhoto", "SendDocument"):
+            # Отправка вложения по `file_id` (Шаг 12.2). Возвращаем настоящий
+            # `Message`, как и для текста, и пишем в тот же журнал `sent`:
+            # тестам важно видеть порядок отправок вперемешку с текстом.
+            sent_message = Message(
+                message_id=self.next_message_id,
+                date=datetime.now(timezone.utc),
+                chat=Chat(id=method.chat_id, type=ChatType.PRIVATE),
+            )
+            self.next_message_id += 1
+            file_id = method.photo if name == "SendPhoto" else method.document
+            self.sent.append(
+                {
+                    "method": name,
+                    "message_id": sent_message.message_id,
+                    "chat_id": method.chat_id,
+                    "text": method.caption,
+                    "reply_markup": getattr(method, "reply_markup", None),
+                    "parse_mode": method.parse_mode,
+                    "file_id": file_id,
                 }
             )
             return sent_message
@@ -162,6 +186,51 @@ def make_message(
         text=text,
         **extra,
     )
+
+
+def photo_sizes(
+    file_id: str = "photo-file-id", file_size: int | None = None
+) -> list[dict]:
+    """Превью фото, как в апдейте Telegram: последним идёт самое большое.
+
+    Хендлер берёт `message.photo[-1]`, поэтому в тестах важен именно последний
+    элемент и именно у него — `file_id` и `file_size`.
+    """
+    sizes: list[dict] = [
+        {
+            "file_id": "photo-small",
+            "file_unique_id": "u-photo-small",
+            "width": 90,
+            "height": 60,
+        }
+    ]
+    largest: dict = {
+        "file_id": file_id,
+        "file_unique_id": "u-photo-large",
+        "width": 1280,
+        "height": 720,
+    }
+    if file_size is not None:
+        largest["file_size"] = file_size
+    sizes.append(largest)
+    return sizes
+
+
+def document_object(
+    file_id: str = "document-file-id",
+    file_size: int | None = None,
+    file_name: str = "homework.pdf",
+) -> dict:
+    """Документ для апдейта: `message.document`."""
+    payload: dict = {
+        "file_id": file_id,
+        "file_unique_id": "u-document",
+        "file_name": file_name,
+        "mime_type": "application/pdf",
+    }
+    if file_size is not None:
+        payload["file_size"] = file_size
+    return payload
 
 
 def make_callback(data: str, user_id: int, message: Message) -> CallbackQuery:

@@ -186,7 +186,36 @@ async def test_save_homework_sends_confirmed_fields(fake_http: _Recorder) -> Non
         "description": "№5",
         "deadline": "2026-10-05",
         "duplicate_of_id": 7,
+        "attachments": [],
     }
+
+
+@pytest.mark.anyio
+async def test_save_homework_sends_attachments(fake_http: _Recorder) -> None:
+    """Приложенные файлы уходят в confirm — иначе бэкенд о них не знает."""
+    fake_http.queue(_json_response(200, {"id": 42}))
+    attachments = [
+        {"telegram_file_id": "AgAC-photo", "file_type": "photo"},
+        {"telegram_file_id": "BQAC-doc", "file_type": "document"},
+    ]
+
+    await api_client.save_homework(
+        555, "матан №5", "Математика", "№5", None, attachments=attachments
+    )
+
+    assert fake_http.calls[0]["kwargs"]["json"]["attachments"] == attachments
+
+
+@pytest.mark.anyio
+async def test_save_homework_sends_empty_attachments_by_default(
+    fake_http: _Recorder,
+) -> None:
+    """Без вложений поле приходит пустым списком, а не отсутствует."""
+    fake_http.queue(_json_response(200, {"id": 42}))
+
+    await api_client.save_homework(555, "матан №5", "Математика", "№5", None)
+
+    assert fake_http.calls[0]["kwargs"]["json"]["attachments"] == []
 
 
 @pytest.mark.anyio
@@ -206,6 +235,45 @@ async def test_save_homework_propagates_403(fake_http: _Recorder) -> None:
 
     with pytest.raises(ApiError) as exc_info:
         await api_client.save_homework(555, "ДЗ", "Математика", "№5", None)
+
+    assert exc_info.value.status_code == 403
+
+
+@pytest.mark.anyio
+async def test_get_homework_returns_item_with_attachments(
+    fake_http: _Recorder,
+) -> None:
+    item = {
+        "id": 7,
+        "subject": "Математика",
+        "attachments": [
+            {"id": 1, "telegram_file_id": "AgAC-photo", "file_type": "photo"}
+        ],
+    }
+    fake_http.queue(_json_response(200, item))
+
+    assert await api_client.get_homework(555, 7) == item
+
+    call = fake_http.calls[0]
+    assert call["method"] == "GET"
+    assert call["url"] == "/homework/7"
+    assert call["kwargs"]["params"] == {"telegram_user_id": 555}
+
+
+@pytest.mark.anyio
+async def test_get_homework_returns_none_on_404(fake_http: _Recorder) -> None:
+    """404 — и несуществующее задание, и задание чужой группы."""
+    fake_http.queue(_json_response(404, {"detail": "Homework item not found"}))
+
+    assert await api_client.get_homework(555, 999) is None
+
+
+@pytest.mark.anyio
+async def test_get_homework_propagates_403(fake_http: _Recorder) -> None:
+    fake_http.queue(_json_response(403, {"detail": "forbidden"}))
+
+    with pytest.raises(ApiError) as exc_info:
+        await api_client.get_homework(555, 7)
 
     assert exc_info.value.status_code == 403
 

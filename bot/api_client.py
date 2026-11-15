@@ -243,6 +243,7 @@ async def save_homework(
     description: str | None,
     deadline: str | None,
     duplicate_of_id: int | None = None,
+    attachments: list[dict] | None = None,
 ) -> dict:
     """POST /homework — сохранить подтверждённый черновик.
 
@@ -250,6 +251,11 @@ async def save_homework(
     пользователь. `duplicate_of_id` — id уже существующего задания: если он
     передан, бэкенд вернёт его же с `is_duplicate=True` и новую запись не
     создаст.
+
+    `attachments` — список `{"telegram_file_id": ..., "file_type": ...}`
+    (`photo`/`document`), приложенный к черновику в боте. Пустое значение
+    отправляется явным `[]`: бэкенд принимает поле как необязательное, но
+    явный список читается однозначно.
     """
     response = await _request(
         "POST",
@@ -261,8 +267,26 @@ async def save_homework(
             "description": description,
             "deadline": deadline,
             "duplicate_of_id": duplicate_of_id,
+            "attachments": attachments or [],
         },
     )
+    return response.json()
+
+
+async def get_homework(telegram_user_id: int, homework_id: int) -> dict | None:
+    """GET /homework/{id} — одно задание со вложениями; None, если его нет.
+
+    404 приходит и на несуществующее задание, и на задание чужой группы: бэкенд
+    намеренно не различает эти случаи, поэтому и бот не различает.
+    """
+    response = await _request(
+        "GET",
+        f"/homework/{homework_id}",
+        params={"telegram_user_id": telegram_user_id},
+        allowed_statuses=(404,),
+    )
+    if response.status_code == 404:
+        return None
     return response.json()
 
 
