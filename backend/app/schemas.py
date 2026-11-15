@@ -23,6 +23,10 @@ class GroupStatusOut(BaseModel):
     posting_policy: str
     is_owner: bool
     can_post: bool
+    # Режим расписания и чётность ИДУЩЕЙ недели: бот и будущий Mini App видят
+    # их сразу, без отдельного запроса. None — режим "weekly" (чётности нет).
+    schedule_mode: str = "weekly"
+    current_week_parity: str | None = None
 
 
 class JoinGroupRequest(BaseModel):
@@ -85,6 +89,15 @@ class SubjectOut(BaseModel):
     created_at: datetime
 
 
+# Режим расписания группы: каждую неделю или по чётности недель.
+ScheduleMode = Literal["weekly", "biweekly"]
+# Чётность недели: "odd" — нечётная, "even" — чётная.
+WeekParity = Literal["odd", "even"]
+# Тип недели, в которую стоит слот расписания: каждую, только нечётную,
+# только чётную. В режиме "weekly" осмысленно только "every".
+WeekType = Literal["every", "odd", "even"]
+
+
 class ScheduleEntryCreateRequest(BaseModel):
     """Добавить предмет в расписание дня. Менять расписание может только владелец."""
 
@@ -93,6 +106,8 @@ class ScheduleEntryCreateRequest(BaseModel):
     # а не констрейнтом БД — валидация живёт в сервисном слое.
     weekday: int = Field(ge=0, le=6)
     subject: str
+    # По умолчанию "every": старый payload без поля продолжает работать.
+    week_type: WeekType = "every"
 
 
 class ScheduleEntryDeleteRequest(BaseModel):
@@ -106,6 +121,29 @@ class ScheduleEntryOut(BaseModel):
     id: int
     weekday: int
     subject: str
+    # Тип недели отдаётся всегда (даже "every"), чтобы у бота не было развилки.
+    week_type: str = "every"
+
+
+class ScheduleModeUpdateRequest(BaseModel):
+    """Переключение режима расписания группы. Доступно только владельцу."""
+
+    telegram_user_id: int
+    schedule_mode: ScheduleMode
+    # «Какая неделя идёт сейчас» — нужно только при первом включении biweekly:
+    # якорь чётности из этого значения ставит CRUD.
+    current_week_parity: WeekParity | None = None
+
+
+class ScheduleModeOut(BaseModel):
+    """Текущий режим расписания и чётность идущей недели.
+
+    current_week_parity=None для "weekly" и для "biweekly" без якоря:
+    в еженедельном режиме чётности в модели нет.
+    """
+
+    schedule_mode: str
+    current_week_parity: str | None = None
 
 
 # Вложения к заданию: бот присылает Telegram file_id, а не сами файлы —

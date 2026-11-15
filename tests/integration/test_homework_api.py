@@ -333,6 +333,46 @@ def test_draft_with_scheduled_deadline_still_writes_nothing(
     assert _counts(session_factory) == before == (0, 1)
 
 
+def test_draft_fills_deadline_from_even_slot_in_biweekly(
+    owner_client, parser_calls, monkeypatch
+) -> None:
+    """Сквозной путь 13.2: biweekly через HTTP → слот «только чётная» → автодедлайн.
+
+    Текущая неделя объявлена нечётной, слот предмета стоит в тот же день
+    недели, но только на чётной. Значит ближайшее занятие — через полный цикл,
+    на следующей неделе, а не в пределах текущей (где занятия нет).
+    """
+    today = date.today()
+    mode = owner_client.post(
+        "/schedule/mode",
+        json={
+            "telegram_user_id": OWNER_TG_ID,
+            "schedule_mode": "biweekly",
+            "current_week_parity": "odd",
+        },
+    )
+    assert mode.status_code == 200, mode.text
+    assert mode.json()["current_week_parity"] == "odd"
+
+    slot = owner_client.post(
+        "/schedule",
+        json={
+            "telegram_user_id": OWNER_TG_ID,
+            "weekday": today.weekday(),
+            "subject": "Математика",
+            "week_type": "even",
+        },
+    )
+    assert slot.status_code == 200, slot.text
+    assert slot.json()["week_type"] == "even"
+    _parser_returns_deadline(monkeypatch, None)
+
+    draft = _draft(owner_client)
+
+    assert draft["deadline"] == (today + timedelta(days=7)).isoformat()
+    assert draft["deadline_from_schedule"] is True
+
+
 # --- подтверждение: запись без LLM ---
 
 

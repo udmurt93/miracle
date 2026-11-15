@@ -26,16 +26,36 @@ def _join(
 
 
 def _add_entry(
-    client: TestClient, telegram_user_id: int, weekday: int, subject: str
+    client: TestClient,
+    telegram_user_id: int,
+    weekday: int,
+    subject: str,
+    week_type: str | None = None,
 ):
-    return client.post(
-        "/schedule",
-        json={
-            "telegram_user_id": telegram_user_id,
-            "weekday": weekday,
-            "subject": subject,
-        },
-    )
+    body = {
+        "telegram_user_id": telegram_user_id,
+        "weekday": weekday,
+        "subject": subject,
+    }
+    # None — поля в запросе нет: проверяем обратную совместимость (default "every").
+    if week_type is not None:
+        body["week_type"] = week_type
+    return client.post("/schedule", json=body)
+
+
+def _set_mode(
+    client: TestClient,
+    telegram_user_id: int,
+    schedule_mode: str,
+    current_week_parity: str | None = None,
+):
+    body = {
+        "telegram_user_id": telegram_user_id,
+        "schedule_mode": schedule_mode,
+    }
+    if current_week_parity is not None:
+        body["current_week_parity"] = current_week_parity
+    return client.post("/schedule/mode", json=body)
 
 
 def _delete_entry(client: TestClient, telegram_user_id: int, entry_id: int):
@@ -57,6 +77,8 @@ def test_owner_adds_schedule_entries_and_lists_them_by_weekday(client) -> None:
     assert added.json()["weekday"] == 2
     assert added.json()["subject"] == "Физика"
     assert added.json()["id"] > 0
+    # Поле не передавали — слот всё равно «каждую неделю».
+    assert added.json()["week_type"] == "every"
 
     assert _add_entry(client, 1001, weekday=0, subject="Математика").status_code == 200
 
@@ -65,7 +87,7 @@ def test_owner_adds_schedule_entries_and_lists_them_by_weekday(client) -> None:
     assert [entry["weekday"] for entry in listed.json()] == [0, 2]
     assert [entry["subject"] for entry in listed.json()] == ["Математика", "Физика"]
     # В ответе нет лишних полей: subject_id наружу не отдаётся.
-    assert set(listed.json()[0]) == {"id", "weekday", "subject"}
+    assert set(listed.json()[0]) == {"id", "weekday", "subject", "week_type"}
 
     # Владелец состоит в созданной группе — расписание привязано именно к ней.
     me = client.get("/groups/me", params={"telegram_user_id": 1001})
@@ -179,6 +201,7 @@ def test_user_without_group_gets_404_on_all_schedule_endpoints(client) -> None:
     assert _list_entries(client, 4001).status_code == 404
     assert _add_entry(client, 4001, weekday=0, subject="Математика").status_code == 404
     assert _delete_entry(client, 4001, entry_id=1).status_code == 404
+    assert _set_mode(client, 4001, "biweekly", "odd").status_code == 404
 
 
 def test_unknown_user_gets_404_on_all_schedule_endpoints(client) -> None:
@@ -187,3 +210,146 @@ def test_unknown_user_gets_404_on_all_schedule_endpoints(client) -> None:
         _add_entry(client, 999_999, weekday=0, subject="Математика").status_code == 404
     )
     assert _delete_entry(client, 999_999, entry_id=1).status_code == 404
+    assert _set_mode(client, 999_999, "biweekly", "odd").status_code == 404
+
+
+# --- режимы расписания и типы недель (Шаг 13.2) ---
+
+
+def _me(client: TestClient, telegram_user_id: int):
+    return client.get("/groups/me", params={"telegram_user_id": telegram_user_id})
+
+
+def test_owner_switches_to_biweekly_with_current_parity(client) -> None:
+    _create_group(client, 1001)
+
+    # Новая группа еженедельная: чётности в модели нет.
+    me = _me(client, 1001)
+    assert me.status_code == 200, me.text
+    assert me.json()["schedule_mode"] == "weekly"
+    assert me.json()["current_week_parity"] is None
+
+    odd = _set_mode(client, 1001, "biweekly", "odd")
+    assert odd.status_code == 200, odd.text
+    assert odd.json() == {"schedule_mode": "biweekly", "current_week_parity": "odd"}
+    # Статус группы отдаёт то же самое: боту не нужен отдельный запрос.
+    assert _me(client, 1001).json()["schedule_mode"] == "biweekly"
+    assert _me(client, 1001).json()["current_week_parity"] == "odd"
+
+    even = _set_mode(client, 1001, "biweekly", "even")
+    assert even.status_code == 200, even.text
+    # Сегодняшнюю неделю объявили чётной — её чётность и возвращается.
+    assert even.json()["current_week_parity"] == "even"
+    assert _me(client, 1001).json()["current_week_parity"] == "even"
+
+
+def test_biweekly_requires_parity_only_until_anchor_is_saved(client) -> None:
+    _create_group(client, 1001)
+
+    first = _set_mode(client, 1001, "biweekly")
+    assert first.status_code == 400, first.text
+    # Отказ ничего не переключил и не оставил группу в «полурежиме».
+    assert _me(client, 1001).json()["schedule_mode"] == "weekly"
+    assert _me(client, 1001).json()["current_week_parity"] is None
+
+    assert _set_mode(client, 1001, "biweekly", "odd").status_code == 200
+
+    # Якорь уже сохранён: повторное включение чётности не требует.
+    again = _set_mode(client, 1001, "biweekly")
+    assert again.status_code == 200, again.text
+    assert again.json() == {"schedule_mode": "biweekly", "current_week_parity": "odd"}
+
+
+def test_switching_back_to_weekly_keeps_slots_and_drops_parity(client) -> None:
+    _create_group(client, 1001)
+    assert _set_mode(client, 1001, "biweekly", "odd").status_code == 200
+    every_id = _add_entry(client, 1001, weekday=0, subject="Математика").json()["id"]
+    odd_id = _add_entry(
+        client, 1001, weekday=0, subject="Математика", week_type="odd"
+    ).json()["id"]
+
+    back = _set_mode(client, 1001, "weekly")
+    assert back.status_code == 200, back.text
+    assert back.json() == {"schedule_mode": "weekly", "current_week_parity": None}
+    assert _me(client, 1001).json()["schedule_mode"] == "weekly"
+    assert _me(client, 1001).json()["current_week_parity"] is None
+
+    # Режим не стирает расписание: оба слота на месте со своими типами недель.
+    listed = _list_entries(client, 1001).json()
+    assert {entry["id"] for entry in listed} == {every_id, odd_id}
+    assert {entry["week_type"] for entry in listed} == {"every", "odd"}
+
+
+def test_mode_change_is_owner_only(client) -> None:
+    group = _create_group(client, 1001)
+    assert _join(client, group["invite_code"], 2001, "Пётр").status_code == 200
+
+    forbidden = _set_mode(client, 2001, "biweekly", "odd")
+
+    assert forbidden.status_code == 403, forbidden.text
+    # Режим группы не изменился.
+    assert _me(client, 1001).json()["schedule_mode"] == "weekly"
+
+
+def test_mode_change_rejects_unknown_mode_and_parity(client) -> None:
+    _create_group(client, 1001)
+
+    assert _set_mode(client, 1001, "monthly").status_code == 422
+    assert _set_mode(client, 1001, "biweekly", "sometimes").status_code == 422
+    # Схема отклонила запрос до эндпоинта: режим прежний.
+    assert _me(client, 1001).json()["schedule_mode"] == "weekly"
+
+
+def test_biweekly_allows_odd_and_even_slots_for_same_day_and_subject(client) -> None:
+    _create_group(client, 1001)
+    assert _set_mode(client, 1001, "biweekly", "odd").status_code == 200
+
+    odd = _add_entry(client, 1001, weekday=0, subject="Физкультура", week_type="odd")
+    even = _add_entry(client, 1001, weekday=0, subject="Физкультура", week_type="even")
+    assert odd.status_code == 200, odd.text
+    assert even.status_code == 200, even.text
+    # Чётные и нечётные занятия — разные записи, а не дубль.
+    assert odd.json()["id"] != even.json()["id"]
+    assert odd.json()["week_type"] == "odd"
+    assert even.json()["week_type"] == "even"
+
+    # Идемпотентность сохранена в пределах своего типа недели.
+    repeated = _add_entry(
+        client, 1001, weekday=0, subject="Физкультура", week_type="odd"
+    )
+    assert repeated.json()["id"] == odd.json()["id"]
+
+    listed = _list_entries(client, 1001).json()
+    assert [(entry["weekday"], entry["week_type"]) for entry in listed] == [
+        (0, "even"),
+        (0, "odd"),
+    ]
+
+
+def test_weekly_schedule_rejects_odd_and_even_slots(client) -> None:
+    _create_group(client, 1001)
+
+    for week_type in ("odd", "even"):
+        response = _add_entry(
+            client, 1001, weekday=0, subject="Физкультура", week_type=week_type
+        )
+        # В еженедельном режиме такой слот молча не учитывался бы автодедлайном.
+        assert response.status_code == 400, response.text
+
+    assert _list_entries(client, 1001).json() == []
+    # «Каждую неделю» по-прежнему можно.
+    assert (
+        _add_entry(client, 1001, weekday=0, subject="Физкультура").status_code == 200
+    )
+    assert len(_list_entries(client, 1001).json()) == 1
+
+
+def test_unknown_week_type_returns_422(client) -> None:
+    _create_group(client, 1001)
+
+    response = _add_entry(
+        client, 1001, weekday=0, subject="Физкультура", week_type="sometimes"
+    )
+
+    assert response.status_code == 422, response.text
+    assert _list_entries(client, 1001).json() == []

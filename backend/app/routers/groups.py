@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from datetime import date
+
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -48,12 +50,25 @@ def _require_owner(session: Session, requester: User) -> Group:
 
 def _to_group_status(session: Session, user: User, group: Group) -> GroupStatusOut:
     """Собрать статус группы глазами пользователя для ответа API."""
+    # Чётность идущей недели считает бэкенд, а не клиенты: правило якоря
+    # (parity_anchor — понедельник НЕЧЁТНОЙ недели) должно жить в одном месте.
+    # В режиме "weekly" чётности в модели нет, поэтому None.
+    is_biweekly = (
+        group.schedule_mode == crud.SCHEDULE_MODE_BIWEEKLY
+        and group.parity_anchor is not None
+    )
     return GroupStatusOut(
         id=group.id,
         invite_code=group.invite_code,
         posting_policy=group.posting_policy,
         is_owner=user.id == group.owner_user_id,
         can_post=crud.user_can_post(session, user),
+        schedule_mode=group.schedule_mode,
+        current_week_parity=(
+            crud.get_week_parity(date.today(), group.parity_anchor)
+            if is_biweekly
+            else None
+        ),
     )
 
 
