@@ -16,7 +16,7 @@ from aiogram.fsm.storage.base import StorageKey
 from bot import api_client
 from bot.api_client import ApiError
 from bot.handlers.homework import CLARIFICATION_LIMIT_TEXT, MAX_CLARIFICATION_ROUNDS
-from bot.states import HomeworkStates
+from bot.states import HomeworkStates, SearchStates
 from tests.unit.conftest import feed_callback, feed_message
 
 # Ответ POST /homework/draft (HomeworkDraftOut).
@@ -716,6 +716,222 @@ async def test_list_with_items_sends_html(
     assert last["parse_mode"] == "HTML"
     assert "<b>Математика</b>" in last["text"]
     assert last["reply_markup"] is not None
+
+
+@pytest.mark.anyio
+async def test_list_requests_actual_only_and_shows_archive_button(
+    dp, bot, session_fake, monkeypatch
+) -> None:
+    calls: list[tuple] = []
+
+    async def fake_list(user_id, include_archived=False):
+        calls.append((user_id, include_archived))
+        return HOMEWORK_ITEMS
+
+    _patch(monkeypatch, list_homework=fake_list)
+
+    await feed_message(dp, bot, "/list", 2108)
+
+    assert calls == [(2108, False)]
+    assert _buttons(session_fake.sent[-1]["reply_markup"])[-1] == "list:archive:1"
+
+
+@pytest.mark.anyio
+async def test_archive_toggle_loads_archive_and_switches_button(
+    dp, bot, session_fake, monkeypatch
+) -> None:
+    calls: list[tuple] = []
+
+    async def fake_list(user_id, include_archived=False):
+        calls.append((user_id, include_archived))
+        return HOMEWORK_ITEMS
+
+    _patch(monkeypatch, list_homework=fake_list)
+
+    await feed_callback(dp, bot, "list:archive:1", 2109)
+
+    assert calls == [(2109, True)]
+    assert session_fake.answered[-1]["text"] is None
+    edit = session_fake.edits[-1]
+    assert edit["parse_mode"] == "HTML"
+    assert "<b>Математика</b>" in edit["text"]
+    assert _buttons(edit["reply_markup"])[-1] == "list:archive:0"
+
+
+@pytest.mark.anyio
+async def test_archive_toggle_without_group_shows_onboarding(
+    dp, bot, session_fake, monkeypatch
+) -> None:
+    async def fake_list(*args, **kwargs):
+        return None
+
+    _patch(monkeypatch, list_homework=fake_list)
+
+    await feed_callback(dp, bot, "list:archive:1", 2110)
+
+    assert "Вы ещё не в группе." in session_fake.sent[-1]["text"]
+    assert session_fake.sent[-1]["reply_markup"] is not None
+    assert session_fake.edits == []
+
+
+# --- поиск по заданиям ---
+
+
+SEARCH_ITEMS = [
+    {
+        "id": 11,
+        "subject": "История",
+        "description": "Параграф 12 упр 4",
+        "deadline": None,
+        "completed_by": [],
+    }
+]
+
+
+@pytest.mark.anyio
+async def test_search_with_argument_searches_immediately(
+    dp, bot, session_fake, monkeypatch
+) -> None:
+    search_calls: list[tuple] = []
+
+    async def fake_search(user_id: int, query: str):
+        search_calls.append((user_id, query))
+        return SEARCH_ITEMS
+
+    _patch(monkeypatch, search_homework=fake_search)
+
+    await feed_message(dp, bot, "/search параграф 12", 2111)
+
+    assert search_calls == [(2111, "параграф 12")]
+    last = session_fake.sent[-1]
+    assert last["parse_mode"] == "HTML"
+    assert "🔍 <b>Найдено по запросу «параграф 12»:</b>" in last["text"]
+    assert "Параграф 12 упр 4" in last["text"]
+    # Команда с аргументом не включает FSM: запрос уже есть.
+    assert await _state(dp, bot, 2111) is None
+
+
+@pytest.mark.anyio
+async def test_search_without_argument_asks_query_and_next_text_searches(
+    dp, bot, session_fake, monkeypatch, draft_and_save
+) -> None:
+    draft_calls, save_calls = draft_and_save
+    search_calls: list[tuple] = []
+
+    async def fake_group(user_id: int) -> dict:
+        return {"id": 1, "invite_code": "ABC1234", "is_owner": True}
+
+    async def fake_search(user_id: int, query: str):
+        search_calls.append((user_id, query))
+        return SEARCH_ITEMS
+
+    _patch(monkeypatch, get_my_group=fake_group, search_homework=fake_search)
+
+    await feed_message(dp, bot, "/search", 2112)
+
+    assert (
+        session_fake.sent[-1]["text"]
+        == "Введите слово или фразу для поиска по заданиям:"
+    )
+    assert _buttons(session_fake.sent[-1]["reply_markup"]) == ["search:cancel"]
+    assert await _state(dp, bot, 2112) == SearchStates.waiting_for_query
+
+    await feed_message(dp, bot, "параграф", 2112, update_id=3)
+
+    assert search_calls == [(2112, "параграф")]
+    # Текст в ожидании запроса — это поиск, а не новое домашнее задание.
+    assert draft_calls == []
+    assert save_calls == []
+    assert await _state(dp, bot, 2112) is None
+    assert "Найдено по запросу «параграф»" in session_fake.sent[-1]["text"]
+
+
+@pytest.mark.anyio
+async def test_search_without_argument_and_without_group_shows_onboarding(
+    dp, bot, session_fake, monkeypatch
+) -> None:
+    async def fake_group(user_id: int):
+        return None
+
+    search_calls: list = []
+
+    async def fake_search(*args, **kwargs):
+        search_calls.append(args)
+        return []
+
+    _patch(monkeypatch, get_my_group=fake_group, search_homework=fake_search)
+
+    await feed_message(dp, bot, "/search", 2113)
+
+    assert "Вы ещё не в группе." in session_fake.sent[-1]["text"]
+    assert session_fake.sent[-1]["reply_markup"] is not None
+    assert search_calls == []
+    assert await _state(dp, bot, 2113) is None
+
+
+@pytest.mark.anyio
+async def test_search_without_group_by_argument_shows_onboarding(
+    dp, bot, session_fake, monkeypatch
+) -> None:
+    async def fake_search(*args, **kwargs):
+        return None
+
+    _patch(monkeypatch, search_homework=fake_search)
+
+    await feed_message(dp, bot, "/search параграф", 2114)
+
+    assert "Вы ещё не в группе." in session_fake.sent[-1]["text"]
+    assert session_fake.sent[-1]["reply_markup"] is not None
+
+
+@pytest.mark.anyio
+async def test_search_nothing_found_message(
+    dp, bot, session_fake, monkeypatch
+) -> None:
+    async def fake_search(*args, **kwargs):
+        return []
+
+    _patch(monkeypatch, search_homework=fake_search)
+
+    await feed_message(dp, bot, "/search зебра", 2115)
+
+    assert session_fake.sent[-1]["text"] == "По запросу «зебра» ничего не найдено."
+    assert session_fake.sent[-1]["reply_markup"] is None
+
+
+@pytest.mark.anyio
+async def test_search_empty_query_400_asks_for_text(
+    dp, bot, session_fake, monkeypatch
+) -> None:
+    """400 от бэкенда — просьба ввести текст, а не «сервис недоступен»."""
+
+    async def fake_search(*args, **kwargs):
+        raise ApiError(400, "Search query is empty")
+
+    _patch(monkeypatch, search_homework=fake_search)
+
+    await feed_message(dp, bot, "/search 7", 2116)
+
+    assert session_fake.sent[-1]["text"] == "Введите непустой запрос: слово или фразу."
+
+
+@pytest.mark.anyio
+async def test_search_cancel_clears_state_and_edits_message(
+    dp, bot, session_fake, monkeypatch
+) -> None:
+    async def fake_group(user_id: int) -> dict:
+        return {"id": 1, "invite_code": "ABC1234", "is_owner": True}
+
+    _patch(monkeypatch, get_my_group=fake_group)
+
+    await feed_message(dp, bot, "/search", 2117)
+    assert await _state(dp, bot, 2117) == SearchStates.waiting_for_query
+
+    await feed_callback(dp, bot, "search:cancel", 2117, update_id=3)
+
+    assert session_fake.edits[-1]["text"] == "Поиск отменён."
+    assert session_fake.edits[-1]["reply_markup"].inline_keyboard == []
+    assert await _state(dp, bot, 2117) is None
 
 
 # --- отметки выполнения ---

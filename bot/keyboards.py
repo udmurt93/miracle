@@ -108,3 +108,16 @@ def schedule_cancel_keyboard() -> InlineKeyboardMarkup:
         ]
     )
 
+
+def search_cancel_keyboard() -> InlineKeyboardMarkup:
+    """Единственная кнопка «Отмена» — пока ждём поисковый запрос."""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="❌ Отмена",
+                    callback_data="search:cancel",
+                )
+            ]
+        ]
+    )

@@ -38,6 +38,7 @@ dp.include_router(homework_handlers.router)
 BOT_COMMANDS = [
     BotCommand(command="start", description="Начало"),
     BotCommand(command="list", description="Список заданий"),
+    BotCommand(command="search", description="Поиск заданий"),
     BotCommand(command="schedule", description="Расписание"),
     BotCommand(command="leave", description="Выйти из группы"),
     BotCommand(command="members", description="Участники и права"),

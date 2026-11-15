@@ -6,6 +6,7 @@
 с кнопками) и `waiting_for_clarification` (ждём уточнение текстом).
 `ScheduleStates` — добавление предмета в расписание: день недели уже выбран и
 лежит в данных состояния, ждём название предмета текстом.
+`SearchStates` — `/search` без аргументов: ждём слово или фразу для поиска.
 """
 
 from aiogram.fsm.state import State, StatesGroup
@@ -22,3 +23,7 @@ class HomeworkStates(StatesGroup):
 
 class ScheduleStates(StatesGroup):
     waiting_for_subject = State()
+
+
+class SearchStates(StatesGroup):
+    waiting_for_query = State()

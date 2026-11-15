@@ -270,6 +270,55 @@ async def test_list_homework_none_on_404_and_list_on_200(
 
 
 @pytest.mark.anyio
+async def test_list_homework_passes_include_archived(fake_http: _Recorder) -> None:
+    """Флаг архива уходит в query всегда явно — и False, и True."""
+    fake_http.queue(_json_response(200, []))
+    fake_http.queue(_json_response(200, [{"id": 1}]))
+
+    await api_client.list_homework(555)
+    await api_client.list_homework(555, include_archived=True)
+
+    assert fake_http.calls[0]["url"] == "/homework"
+    assert fake_http.calls[0]["kwargs"]["params"] == {
+        "telegram_user_id": 555,
+        "include_archived": False,
+    }
+    assert fake_http.calls[1]["kwargs"]["params"] == {
+        "telegram_user_id": 555,
+        "include_archived": True,
+    }
+
+
+@pytest.mark.anyio
+async def test_search_homework_none_on_404_and_list_on_200(
+    fake_http: _Recorder,
+) -> None:
+    fake_http.queue(_json_response(404, {"detail": "User is not in a group"}))
+    fake_http.queue(_json_response(200, [{"id": 3, "description": "параграф 12"}]))
+
+    assert await api_client.search_homework(555, "параграф") is None
+    assert await api_client.search_homework(555, "параграф") == [
+        {"id": 3, "description": "параграф 12"}
+    ]
+
+    call = fake_http.calls[1]
+    assert call["method"] == "GET"
+    assert call["url"] == "/homework/search"
+    assert call["kwargs"]["params"] == {"telegram_user_id": 555, "q": "параграф"}
+
+
+@pytest.mark.anyio
+async def test_search_homework_propagates_400(fake_http: _Recorder) -> None:
+    """Пустой запрос — ошибка вызывающего кода, а не пустой результат."""
+    fake_http.queue(_json_response(400, {"detail": "Search query is empty"}))
+
+    with pytest.raises(ApiError) as exc_info:
+        await api_client.search_homework(555, "   ")
+
+    assert exc_info.value.status_code == 400
+
+
+@pytest.mark.anyio
 async def test_list_members_none_on_404_and_403_propagates(
     fake_http: _Recorder,
 ) -> None:

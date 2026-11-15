@@ -6,6 +6,8 @@ from datetime import date
 
 from bot.formatting import (
     DESCRIPTION_TEXT_LIMIT,
+    EMPTY_ACTUAL_LIST_TEXT,
+    EMPTY_LIST_TEXT,
     MEMBER_NAME_BUTTON_LIMIT,
     SCHEDULE_EMPTY_TEXT,
     SCHEDULE_SUBJECT_BUTTON_LIMIT,
@@ -15,6 +17,7 @@ from bot.formatting import (
     format_homework_list,
     format_members,
     format_schedule,
+    format_search_results,
 )
 
 
@@ -512,4 +515,185 @@ def test_schedule_unknown_weekday_rendered_as_is() -> None:
 
     assert "<b>9</b>" in text
     assert "• Математика" in text
+
+
+# --- просроченные задания (Шаг 11.2) ---
+
+
+def test_overdue_uncompleted_item_is_marked() -> None:
+    items = [_item(1, "Математика", "№5", deadline="2026-10-05")]
+
+    text, _ = format_homework_list(
+        items, telegram_user_id=100, today=date(2026, 10, 6)
+    )
+
+    assert "1. №5 до 05.10 ⚠️ (просрочено)" in text
+
+
+def test_overdue_completed_item_has_only_checkmark() -> None:
+    """Сданная работа не помечается просроченной: важен один маркер."""
+    items = [
+        _item(1, "Математика", "№5", deadline="2026-10-05", completed_by=[100])
+    ]
+
+    text, _ = format_homework_list(
+        items, telegram_user_id=100, today=date(2026, 10, 6)
+    )
+
+    assert "1. №5 до 05.10 ✅" in text
+    assert "просрочено" not in text
+
+
+def test_deadline_today_or_in_future_is_not_overdue() -> None:
+    items = [
+        _item(1, "Математика", "сегодня", deadline="2026-10-05"),
+        _item(2, "Математика", "завтра", deadline="2026-10-06"),
+    ]
+
+    text, _ = format_homework_list(
+        items, telegram_user_id=100, today=date(2026, 10, 5)
+    )
+
+    assert "просрочено" not in text
+    assert "1. сегодня до 05.10" in text
+    assert "2. завтра до 06.10" in text
+
+
+def test_item_without_deadline_is_never_overdue() -> None:
+    """Без срока задание не бывает просроченным (как и в фильтре бэкенда)."""
+    items = [_item(1, "Математика", "№5", deadline=None)]
+
+    text, _ = format_homework_list(
+        items, telegram_user_id=100, today=date(2026, 10, 5)
+    )
+
+    assert "просрочено" not in text
+
+
+def test_overdue_mark_ignores_garbage_deadline() -> None:
+    items = [_item(1, "Математика", "№5", deadline="не дата")]
+
+    text, _ = format_homework_list(
+        items, telegram_user_id=100, today=date(2026, 10, 5)
+    )
+
+    assert "просрочено" not in text
+    assert "до " not in text
+
+
+# --- переключатель архива (Шаг 11.2) ---
+
+
+def test_archive_toggle_adds_show_button_for_actual_list() -> None:
+    items = [_item(1, "Математика", "№5")]
+
+    _, keyboard = format_homework_list(
+        items,
+        telegram_user_id=100,
+        include_archived=False,
+        show_archive_toggle=True,
+    )
+
+    assert keyboard.inline_keyboard[-1][0].text == "📦 Показать архив"
+    assert keyboard.inline_keyboard[-1][0].callback_data == "list:archive:1"
+    # Кнопки заданий остались на месте, переключатель идёт последней строкой.
+    assert keyboard.inline_keyboard[0][0].callback_data == "toggle:1"
+
+
+def test_archive_toggle_adds_hide_button_for_archive() -> None:
+    items = [_item(1, "Математика", "№5")]
+
+    _, keyboard = format_homework_list(
+        items,
+        telegram_user_id=100,
+        include_archived=True,
+        show_archive_toggle=True,
+    )
+
+    assert keyboard.inline_keyboard[-1][0].text == "📋 Только актуальные"
+    assert keyboard.inline_keyboard[-1][0].callback_data == "list:archive:0"
+
+
+def test_archive_toggle_keeps_keyboard_on_empty_actual_list() -> None:
+    """Если все задания ушли в архив, кнопка архива должна остаться."""
+    text, keyboard = format_homework_list(
+        [],
+        telegram_user_id=100,
+        include_archived=False,
+        show_archive_toggle=True,
+    )
+
+    assert text == EMPTY_ACTUAL_LIST_TEXT
+    assert keyboard.inline_keyboard[-1][0].callback_data == "list:archive:1"
+
+
+def test_archive_toggle_on_empty_archive_keeps_plain_text() -> None:
+    text, keyboard = format_homework_list(
+        [],
+        telegram_user_id=100,
+        include_archived=True,
+        show_archive_toggle=True,
+    )
+
+    assert text == EMPTY_LIST_TEXT
+    assert keyboard.inline_keyboard[-1][0].callback_data == "list:archive:0"
+
+
+def test_empty_list_without_toggle_keeps_old_behaviour() -> None:
+    text, keyboard = format_homework_list([], telegram_user_id=100)
+
+    assert text == EMPTY_LIST_TEXT
+    assert keyboard is None
+
+
+# --- результаты поиска (Шаг 11.2) ---
+
+
+def test_search_results_empty_reports_nothing_found() -> None:
+    text, keyboard = format_search_results([], telegram_user_id=100, query="параграф")
+
+    assert text == "По запросу «параграф» ничего не найдено."
+    assert keyboard is None
+
+
+def test_search_results_render_header_and_items() -> None:
+    items = [
+        _item(1, "История", "Параграф 12 упр 4", deadline="2026-10-05"),
+    ]
+
+    text, keyboard = format_search_results(
+        items, telegram_user_id=100, query="параграф", today=date(2026, 10, 6)
+    )
+
+    assert text.startswith("🔍 <b>Найдено по запросу «параграф»:</b>\n\n")
+    assert "<b>История</b>" in text
+    assert "1. Параграф 12 упр 4 до 05.10 ⚠️ (просрочено)" in text
+    # Кнопки отметки выполнения берутся из общего форматтера списка.
+    assert keyboard.inline_keyboard[0][0].callback_data == "toggle:1"
+    # Переключателя архива в результатах поиска нет.
+    assert all(
+        button.callback_data != "list:archive:1"
+        for row in keyboard.inline_keyboard
+        for button in row
+    )
+
+
+def test_search_results_escapes_query_in_header_and_empty_text() -> None:
+    text, _ = format_search_results([], telegram_user_id=100, query="<b>&x")
+
+    assert "&lt;b&gt;&amp;x" in text
+    assert "<b>&x" not in text
+
+
+def test_search_results_honour_limit() -> None:
+    items = [_item(index, "Математика", f"задание {index}") for index in range(1, 5)]
+
+    text, keyboard = format_search_results(
+        items, telegram_user_id=100, query="задание", limit=2
+    )
+
+    assert "1. задание 1" in text
+    assert "3. задание 3" not in text
+    assert "Показаны первые 2 из 4" in text
+    assert len(keyboard.inline_keyboard) == 2
 

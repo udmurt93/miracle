@@ -12,6 +12,12 @@
 уточнение к текущему черновику. В `confirming` текст не обрабатывается вообще:
 там ждём нажатия кнопки.
 
+`/list` показывает актуальные задания и внизу кнопку переключения на архив
+(`list:archive:<0|1>`). `/search` ищет по предмету и описанию всех заданий
+группы: с аргументом (`/search параграф 12`) — сразу, без аргумента — через
+FSM (`SearchStates.waiting_for_query`), чтобы запрос можно было набрать
+обычным текстом.
+
 Кнопки подтверждения привязаны к конкретному сообщению-предпросмотру: его id
 лежит в FSM (`draft_message_id`). После повторного разбора предыдущий предпросмотр
 остаётся в чате с живыми на вид кнопками, и без такой привязки нажатие на них
@@ -27,19 +33,25 @@ import httpx
 from aiogram import F, Router
 from aiogram.enums import ChatAction, ChatType
 from aiogram.exceptions import TelegramBadRequest
-from aiogram.filters import Command, StateFilter
+from aiogram.filters import Command, CommandObject, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message
 
 from bot import api_client
 from bot.api_client import ApiError
-from bot.formatting import format_deadline, format_homework_draft, format_homework_list
+from bot.formatting import (
+    format_deadline,
+    format_homework_draft,
+    format_homework_list,
+    format_search_results,
+)
 from bot.keyboards import (
     empty_keyboard,
     homework_confirmation_keyboard,
     onboarding_keyboard,
+    search_cancel_keyboard,
 )
-from bot.states import HomeworkStates
+from bot.states import HomeworkStates, SearchStates
 
 logger = logging.getLogger("miracle.bot.homework")
 
@@ -53,6 +65,9 @@ CANCELLED_TEXT = "Отменено, задание не записано"
 CLARIFICATION_LIMIT_TEXT = (
     "Слишком много уточнений. Подтвердите черновик или отправьте задание заново."
 )
+SEARCH_PROMPT_TEXT = "Введите слово или фразу для поиска по заданиям:"
+SEARCH_EMPTY_QUERY_TEXT = "Введите непустой запрос: слово или фразу."
+SEARCH_CANCELLED_TEXT = "Поиск отменён."
 
 # Сколько раундов уточнения допускаем на один черновик. Каждый раунд — это
 # повторный разбор в LLM, а в промпт уходит исходный текст плюс ВЕСЬ список
@@ -259,11 +274,11 @@ async def _confirm_draft(
     await _edit_message(callback, _format_saved_result(result))
 
 
-@router.message(Command("list"))
-async def handle_list(message: Message) -> None:
-    """Показать отсортированный список ДЗ группы (по предметам)."""
+async def _send_homework_list(message: Message, include_archived: bool) -> None:
+    """Показать список ДЗ (актуальные или с архивом) с кнопкой переключения."""
+    user_id = message.from_user.id
     try:
-        items = await api_client.list_homework(message.from_user.id)
+        items = await api_client.list_homework(user_id, include_archived)
     except ApiError as error:
         await _handle_api_error(message, error, "list_homework")
         return
@@ -279,8 +294,138 @@ async def handle_list(message: Message) -> None:
         )
         return
 
-    text, keyboard = format_homework_list(items, message.from_user.id)
+    text, keyboard = format_homework_list(
+        items,
+        user_id,
+        include_archived=include_archived,
+        show_archive_toggle=True,
+    )
     await message.answer(text, parse_mode="HTML", reply_markup=keyboard)
+
+
+@router.message(Command("list"))
+async def handle_list(message: Message) -> None:
+    """Показать отсортированный список ДЗ группы (по предметам).
+
+    По умолчанию — только актуальные: архив открывается кнопкой внизу
+    (`list:archive:1`), а не смешивается со свежими заданиями.
+    """
+    await _send_homework_list(message, include_archived=False)
+
+
+@router.callback_query(F.data.startswith("list:archive:"))
+async def handle_archive_toggle(callback: CallbackQuery) -> None:
+    """Переключить список между актуальными заданиями и архивом."""
+    include_archived = callback.data.rsplit(":", 1)[-1] == "1"
+    user_id = callback.from_user.id
+
+    try:
+        items = await api_client.list_homework(user_id, include_archived)
+    except ApiError as error:
+        await _handle_callback_api_error(callback, error, "list_homework")
+        return
+    except (httpx.ConnectError, httpx.TimeoutException) as error:
+        logger.warning("Backend unavailable on list_homework: %s", error)
+        await _answer_callback_error(callback, SERVICE_UNAVAILABLE_TEXT)
+        return
+
+    if items is None:
+        # Пока сообщение висело в чате, пользователь мог выйти из группы.
+        await _answer_callback_error(
+            callback, "Вы ещё не в группе.", onboarding_keyboard()
+        )
+        return
+
+    text, keyboard = format_homework_list(
+        items,
+        user_id,
+        include_archived=include_archived,
+        show_archive_toggle=True,
+    )
+    await callback.answer()
+    try:
+        await callback.message.edit_text(
+            text, parse_mode="HTML", reply_markup=keyboard
+        )
+    except TelegramBadRequest as error:
+        # Повторное нажатие на ту же кнопку даёт идентичный текст — не ошибка.
+        if "message is not modified" not in str(error):
+            raise
+
+
+async def _send_search_results(message: Message, query: str) -> None:
+    """Найти задания по запросу и показать результаты."""
+    user_id = message.from_user.id
+    try:
+        items = await api_client.search_homework(user_id, query)
+    except ApiError as error:
+        if error.status_code == 400:
+            # Пустой запрос — не сбой бэкенда, а просьба ввести текст.
+            await message.answer(SEARCH_EMPTY_QUERY_TEXT)
+            return
+        await _handle_api_error(message, error, "search_homework")
+        return
+    except (httpx.ConnectError, httpx.TimeoutException) as error:
+        logger.warning("Backend unavailable on search_homework: %s", error)
+        await message.answer(SERVICE_UNAVAILABLE_TEXT)
+        return
+
+    if items is None:
+        await message.answer(
+            "Вы ещё не в группе.",
+            reply_markup=onboarding_keyboard(),
+        )
+        return
+
+    text, keyboard = format_search_results(items, user_id, query)
+    await message.answer(text, parse_mode="HTML", reply_markup=keyboard)
+
+
+@router.message(Command("search"))
+async def handle_search_command(
+    message: Message, command: CommandObject, state: FSMContext
+) -> None:
+    """`/search текст` — искать сразу; `/search` — спросить запрос текстом.
+
+    Команда объявлена до broad-хендлера свободного текста, поэтому `/search`
+    никогда не уходит в разбор домашнего задания.
+    """
+    # Команда всегда начинает заново: незавершённое добавление в расписание или
+    # черновик ДЗ не должны «съесть» поисковый запрос.
+    await state.clear()
+    query = (command.args or "").strip()
+
+    if query:
+        await _send_search_results(message, query)
+        return
+
+    try:
+        group = await api_client.get_my_group(message.from_user.id)
+    except ApiError as error:
+        await _handle_api_error(message, error, "get_my_group")
+        return
+    except (httpx.ConnectError, httpx.TimeoutException) as error:
+        logger.warning("Backend unavailable on get_my_group: %s", error)
+        await message.answer(SERVICE_UNAVAILABLE_TEXT)
+        return
+
+    if group is None:
+        await message.answer(
+            "Вы ещё не в группе.",
+            reply_markup=onboarding_keyboard(),
+        )
+        return
+
+    await state.set_state(SearchStates.waiting_for_query)
+    await message.answer(SEARCH_PROMPT_TEXT, reply_markup=search_cancel_keyboard())
+
+
+@router.callback_query(F.data == "search:cancel")
+async def handle_search_cancel(callback: CallbackQuery, state: FSMContext) -> None:
+    """Отменить ожидание поискового запроса."""
+    await state.clear()
+    await callback.answer()
+    await _edit_message(callback, SEARCH_CANCELLED_TEXT)
 
 
 @router.message(F.chat.type == ChatType.PRIVATE, StateFilter(None), F.text, _is_not_command)
@@ -321,6 +466,24 @@ async def handle_clarification_text(message: Message, state: FSMContext) -> None
 
     clarifications = [*(data.get("clarifications") or []), text]
     await _start_draft(message, state, raw_text, clarifications)
+
+
+@router.message(
+    F.chat.type == ChatType.PRIVATE,
+    StateFilter(SearchStates.waiting_for_query),
+    F.text,
+    _is_not_command,
+)
+async def handle_search_query_text(message: Message, state: FSMContext) -> None:
+    """Пользователь набрал поисковый запрос после `/search` без аргументов."""
+    text = (message.text or "").strip()
+    if not text:
+        # Одни пробелы — не сбрасываем ожидание: человек просто нажал Enter.
+        await message.answer(SEARCH_PROMPT_TEXT, reply_markup=search_cancel_keyboard())
+        return
+
+    await state.clear()
+    await _send_search_results(message, text)
 
 
 @router.message(F.chat.type == ChatType.PRIVATE, StateFilter(None), ~F.text)

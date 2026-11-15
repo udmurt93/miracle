@@ -266,12 +266,40 @@ async def save_homework(
     return response.json()
 
 
-async def list_homework(telegram_user_id: int) -> list[dict] | None:
-    """GET /homework — список ДЗ группы; None, если юзер ещё не в группе."""
+async def list_homework(
+    telegram_user_id: int, include_archived: bool = False
+) -> list[dict] | None:
+    """GET /homework — список ДЗ группы; None, если юзер ещё не в группе.
+
+    Без `include_archived` бэкенд сам скрывает архив (просрочка больше 7 дней),
+    поэтому флаг передаётся всегда явно: так запрос читается однозначно и не
+    зависит от значения по умолчанию на другой стороне.
+    """
     response = await _request(
         "GET",
         "/homework",
-        params={"telegram_user_id": telegram_user_id},
+        params={
+            "telegram_user_id": telegram_user_id,
+            "include_archived": include_archived,
+        },
+        allowed_statuses=(404,),
+    )
+    if response.status_code == 404:
+        return None
+    return response.json()
+
+
+async def search_homework(telegram_user_id: int, query: str) -> list[dict] | None:
+    """GET /homework/search — поиск по предмету и описанию всех заданий группы.
+
+    None, если юзера нет или он ещё не в группе (404). Пустой запрос бэкенд
+    отвергает 400 — это ошибка вызывающего кода, поэтому она летит как
+    ApiError, а не превращается в пустой список.
+    """
+    response = await _request(
+        "GET",
+        "/homework/search",
+        params={"telegram_user_id": telegram_user_id, "q": query},
         allowed_statuses=(404,),
     )
     if response.status_code == 404:

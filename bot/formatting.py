@@ -21,6 +21,21 @@ from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 # Подпись для заданий без определённого предмета (LLM не смогла его найти).
 NO_SUBJECT_LABEL = "Без предмета"
 EMPTY_LIST_TEXT = "Заданий пока нет."
+# Вариант текста, когда актуальных заданий нет, но архив доступен по кнопке:
+# иначе пользователь прочитал бы «заданий нет», хотя они есть в архиве.
+EMPTY_ACTUAL_LIST_TEXT = "Актуальных заданий нет."
+
+# Пометка просроченного задания: срок уже прошёл, а пользователь его не сдал.
+OVERDUE_MARK = " ⚠️ (просрочено)"
+
+# Переключатель архива внизу списка (Шаг 11.2).
+ARCHIVE_SHOW_BUTTON_TEXT = "📦 Показать архив"
+ARCHIVE_HIDE_BUTTON_TEXT = "📋 Только актуальные"
+ARCHIVE_SHOW_CALLBACK = "list:archive:1"
+ARCHIVE_HIDE_CALLBACK = "list:archive:0"
+
+# Поиск по заданиям (Шаг 11.2).
+SEARCH_EMPTY_TEMPLATE = "По запросу «{query}» ничего не найдено."
 
 # Лимит длины сообщения Telegram.
 TEXT_LIMIT = 4096
@@ -74,30 +89,37 @@ def _escape(text: str) -> str:
     return html.escape(text, quote=False)
 
 
+def _deadline_as_date(value: object) -> date | None:
+    """Разобрать дедлайн в `date`; мусор и None дают None.
+
+    Принимает ISO-строку (`"2026-10-15"`), `date` или `datetime`. Отдельная
+    функция нужна, чтобы сравнение срока с сегодняшним днём (пометка
+    просрочки) и его показ в тексте трактовали входные данные одинаково.
+    """
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    if isinstance(value, str):
+        try:
+            return date.fromisoformat(value)
+        except ValueError:
+            return None
+    return None
+
+
 def format_deadline(value: object) -> str | None:
     """Привести дедлайн к «дд.мм», иначе None.
 
     Принимает ISO-строку (`"2026-10-15"`), `date` или `datetime`; мусор и
     None дают None, чтобы вызывающий код не падал на неожиданном значении.
     """
-    if value is None:
+    parsed = _deadline_as_date(value)
+    if parsed is None:
         return None
-    if isinstance(value, datetime):
-        day = value.day
-        month = value.month
-    elif isinstance(value, date):
-        day = value.day
-        month = value.month
-    elif isinstance(value, str):
-        try:
-            parsed = date.fromisoformat(value)
-        except ValueError:
-            return None
-        day = parsed.day
-        month = parsed.month
-    else:
-        return None
-    return f"{day:02d}.{month:02d}"
+    return f"{parsed.day:02d}.{parsed.month:02d}"
 
 
 def _group_by_subject(
@@ -127,8 +149,13 @@ def _render(
     telegram_user_id: int,
     shown: int,
     total: int,
+    reference_date: date,
 ) -> tuple[str, InlineKeyboardMarkup | None]:
-    """Собрать текст и клавиатуру для первых `shown` заданий."""
+    """Собрать текст и клавиатуру для первых `shown` заданий.
+
+    `reference_date` — «сегодня» для пометки просрочки; передаётся снаружи,
+    чтобы тесты не зависели от календаря.
+    """
     lines: list[str] = []
     rows: list[list[InlineKeyboardButton]] = []
     number = 0
@@ -142,12 +169,17 @@ def _render(
             # Сначала обрезаем сырой текст, потом экранируем: иначе можно
             # разрезать HTML-сущность (&amp;) пополам.
             line = f"{number}. {_escape(_truncate(raw_description, DESCRIPTION_TEXT_LIMIT))}"
-            deadline = format_deadline(item.get("deadline"))
+            deadline_date = _deadline_as_date(item.get("deadline"))
+            deadline = format_deadline(deadline_date)
             if deadline is not None:
                 line += f" до {deadline}"
             completed = telegram_user_id in (item.get("completed_by") or [])
             if completed:
                 line += " ✅"
+            elif deadline_date is not None and deadline_date < reference_date:
+                # Просрочку помечаем только невыполненному заданию: для сданной
+                # работы «просрочено» — шум, пользователю важен один маркер.
+                line += OVERDUE_MARK
             lines.append(line)
 
             marker = "↩️" if completed else "✅"
@@ -172,10 +204,30 @@ def _render(
     return "\n".join(lines), keyboard
 
 
+def _archive_toggle_row(include_archived: bool) -> list[InlineKeyboardButton]:
+    """Одна кнопка-переключатель архива (всегда нижней строкой списка)."""
+    if include_archived:
+        return [
+            InlineKeyboardButton(
+                text=ARCHIVE_HIDE_BUTTON_TEXT,
+                callback_data=ARCHIVE_HIDE_CALLBACK,
+            )
+        ]
+    return [
+        InlineKeyboardButton(
+            text=ARCHIVE_SHOW_BUTTON_TEXT,
+            callback_data=ARCHIVE_SHOW_CALLBACK,
+        )
+    ]
+
+
 def format_homework_list(
     items: list[dict],
     telegram_user_id: int,
     limit: int = 30,
+    today: date | None = None,
+    include_archived: bool = False,
+    show_archive_toggle: bool = False,
 ) -> tuple[str, InlineKeyboardMarkup | None]:
     """Отформатировать список ДЗ: текст (HTML) и клавиатуру отметок.
 
@@ -184,17 +236,68 @@ def format_homework_list(
     `limit`, показываем первые `limit` и подписываем, сколько всего. Если
     даже урезанный текст не влезает в лимит Telegram (4096), показываем
     меньше заданий и обновляем подпись «Показаны первые N из M».
+
+    `today` — «сегодня» для пометки просрочки: инъектируется, чтобы тест на
+    границу не зависел от календаря (как `today` в `crud.list_homework`).
+    `include_archived`/`show_archive_toggle` описывают активный фильтр списка:
+    при `show_archive_toggle=True` внизу клавиатуры появляется кнопка
+    переключения архива, и она остаётся даже на пустом списке — иначе из
+    группы, где все задания старше 7 дней, архив было бы не открыть.
     """
+    reference_date = today or date.today()
+
     if not items:
-        return EMPTY_LIST_TEXT, None
+        if not show_archive_toggle:
+            return EMPTY_LIST_TEXT, None
+        # Архив показан, но и он пуст — «Заданий пока нет» честнее.
+        text = EMPTY_LIST_TEXT if include_archived else EMPTY_ACTUAL_LIST_TEXT
+        return text, InlineKeyboardMarkup(
+            inline_keyboard=[_archive_toggle_row(include_archived)]
+        )
 
     total = len(items)
     shown = max(1, min(total, limit))
     while True:
-        text, keyboard = _render(items, telegram_user_id, shown, total)
+        text, keyboard = _render(
+            items, telegram_user_id, shown, total, reference_date
+        )
         if len(text) <= TEXT_LIMIT or shown <= 1:
-            return text, keyboard
+            break
         shown -= 1
+
+    if show_archive_toggle:
+        rows = list(keyboard.inline_keyboard) if keyboard is not None else []
+        rows.append(_archive_toggle_row(include_archived))
+        keyboard = InlineKeyboardMarkup(inline_keyboard=rows)
+
+    return text, keyboard
+
+
+def format_search_results(
+    items: list[dict],
+    telegram_user_id: int,
+    query: str,
+    limit: int = 20,
+    today: date | None = None,
+) -> tuple[str, InlineKeyboardMarkup | None]:
+    """Собрать результаты поиска по заданиям: заголовок с запросом + список.
+
+    Тело списка рисует `format_homework_list`, чтобы кнопки отметки выполнения
+    и нумерация были ровно такими же, как в `/list`. Переключателя архива здесь
+    нет: поиск и так смотрит все задания группы, включая архивные.
+    """
+    if not items:
+        return SEARCH_EMPTY_TEMPLATE.format(query=_escape(query)), None
+
+    list_text, keyboard = format_homework_list(
+        items,
+        telegram_user_id,
+        limit=limit,
+        today=today,
+        show_archive_toggle=False,
+    )
+    header = f"🔍 <b>Найдено по запросу «{_escape(query)}»:</b>\n\n"
+    return header + list_text, keyboard
 
 
 def format_homework_draft(draft: dict) -> str:
