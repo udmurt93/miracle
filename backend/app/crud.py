@@ -5,10 +5,11 @@ import secrets
 from datetime import date, datetime, timedelta, timezone
 
 from sqlalchemy import case, or_, select, update
-from sqlalchemy.orm import Session, joinedload
+from sqlalchemy.orm import Session, joinedload, selectinload
 
 from backend.app.llm.schemas import ParsedHomework
 from backend.app.models import (
+    Attachment,
     Completion,
     Group,
     HomeworkItem,
@@ -410,8 +411,15 @@ def create_homework(
     user: User,
     parsed: ParsedHomework,
     raw_text: str,
+    attachments: list[dict] | None = None,
 ) -> HomeworkItem:
-    """Сохранить HomeworkItem из результата парсинга."""
+    """Сохранить HomeworkItem из результата парсинга.
+
+    attachments — список словарей `{"telegram_file_id": ..., "file_type": ...}`
+    в том порядке, в каком их прислали. Записи Attachment создаются после самого
+    задания (нужен homework_item_id), поэтому flush сначала задания, затем
+    вложений: без него id задания ещё нет, а без второго flush у вложений нет id.
+    """
     subject = get_or_create_subject(session, group, parsed.subject)
     item = HomeworkItem(
         group_id=group.id,
@@ -423,7 +431,42 @@ def create_homework(
     )
     session.add(item)
     session.flush()
+
+    if attachments:
+        for attachment in attachments:
+            session.add(
+                Attachment(
+                    homework_item_id=item.id,
+                    telegram_file_id=attachment["telegram_file_id"],
+                    file_type=attachment["file_type"],
+                )
+            )
+        session.flush()
     return item
+
+
+def get_homework_by_id(
+    session: Session, group_id: int, homework_id: int
+) -> HomeworkItem | None:
+    """Задание группы по id; чужое задание — тот же None, что и несуществующее.
+
+    group_id — часть условия, а не отдельная проверка после выборки: иначе
+    вложения чужой группы можно было бы прочитать, угадав id.
+    """
+    return session.scalar(
+        select(HomeworkItem)
+        .options(
+            joinedload(HomeworkItem.subject),
+            # Коллекция грузится одним запросом на все задания, а не по запросу
+            # на строку. Порядок вложений задаёт сериализатор (см. router):
+            # `order_by()` у loader-опций в этой версии SQLAlchemy нет.
+            selectinload(HomeworkItem.attachments),
+        )
+        .where(
+            HomeworkItem.id == homework_id,
+            HomeworkItem.group_id == group_id,
+        )
+    )
 
 
 def list_homework(
@@ -441,6 +484,7 @@ def list_homework(
     """
     stmt = (
         select(HomeworkItem)
+        .options(selectinload(HomeworkItem.attachments))
         .outerjoin(Subject, HomeworkItem.subject_id == Subject.id)
         .where(HomeworkItem.group_id == group_id)
     )
@@ -581,7 +625,10 @@ def search_homework(
 
     items = session.scalars(
         select(HomeworkItem)
-        .options(joinedload(HomeworkItem.subject))
+        .options(
+            joinedload(HomeworkItem.subject),
+            selectinload(HomeworkItem.attachments),
+        )
         .where(HomeworkItem.group_id == group_id)
     )
 

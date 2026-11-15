@@ -10,8 +10,9 @@ from backend.app import crud
 from backend.app.db import get_db
 from backend.app.llm.parser import check_duplicate, parse_homework_text
 from backend.app.llm.schemas import ParsedHomework
-from backend.app.models import Group, HomeworkItem, Subject, User
+from backend.app.models import Attachment, Group, HomeworkItem, Subject, User
 from backend.app.schemas import (
+    AttachmentOut,
     HomeworkConfirmRequest,
     HomeworkDraftOut,
     HomeworkDraftRequest,
@@ -19,6 +20,24 @@ from backend.app.schemas import (
 )
 
 router = APIRouter(prefix="/homework", tags=["homework"])
+
+
+def _to_attachment_out(attachments: list[Attachment]) -> list[AttachmentOut]:
+    """Вложения задания в порядке id.
+
+    Порядок задаётся здесь, а не в запросе: `order_by()` у `selectinload`,
+    которым грузятся коллекции, в текущей версии SQLAlchemy отсутствует.
+    Сортировка нужна, чтобы бот (12.2) показывал файлы в стабильном порядке,
+    а не в том, какой случайно вернула СУБД.
+    """
+    return [
+        AttachmentOut(
+            id=attachment.id,
+            telegram_file_id=attachment.telegram_file_id,
+            file_type=attachment.file_type,
+        )
+        for attachment in sorted(attachments, key=lambda attachment: attachment.id)
+    ]
 
 
 def _to_homework_out(
@@ -43,6 +62,7 @@ def _to_homework_out(
         created_at=item.created_at,
         completed_by=[c.user.telegram_user_id for c in item.completions],
         is_duplicate=is_duplicate,
+        attachments=_to_attachment_out(item.attachments),
     )
 
 
@@ -180,6 +200,8 @@ def confirm_homework_endpoint(
     if payload.duplicate_of_id is not None:
         existing = session.get(HomeworkItem, payload.duplicate_of_id)
         if existing is not None and existing.group_id == group.id:
+            # Дубликат не перезаписывается: возвращаем существующее задание
+            # с его собственными вложениями и ничего не дописываем.
             return _to_homework_out(existing, is_duplicate=True)
 
     parsed = ParsedHomework(
@@ -192,7 +214,14 @@ def confirm_homework_endpoint(
         needs_clarification=False,
         clarification_question=None,
     )
-    item = crud.create_homework(session, group, user, parsed, payload.raw_text)
+    item = crud.create_homework(
+        session,
+        group,
+        user,
+        parsed,
+        payload.raw_text,
+        [attachment.model_dump() for attachment in payload.attachments],
+    )
     session.commit()
     session.refresh(item)
     return _to_homework_out(item, parsed)
@@ -212,9 +241,10 @@ def list_homework_endpoint(
     return [_to_homework_out(item) for item in items]
 
 
-# Статический путь `/search` объявлен ПЕРЕД `/{homework_id}/...`-путями:
-# у тех на один сегмент больше, так что пересечься они не могут, но порядок
-# оставлен «от частного к общему», чтобы это было видно и при будущих правках.
+# Статический путь `/search` объявлен ПЕРЕД динамическим `/{homework_id}`:
+# иначе `GET /homework/search` попал бы в динамический роут и вернул бы 422
+# «search не является int». Порядок «от частного к общему» важен, поэтому
+# новые статические пути тоже должны объявляться выше.
 @router.get("/search", response_model=list[HomeworkOut])
 def search_homework_endpoint(
     telegram_user_id: int,
@@ -228,6 +258,24 @@ def search_homework_endpoint(
     _user, group = _resolve_group_for_user(session, telegram_user_id)
     items = crud.search_homework(session, group.id, q)
     return [_to_homework_out(item) for item in items]
+
+
+@router.get("/{homework_id}", response_model=HomeworkOut)
+def get_homework_endpoint(
+    homework_id: int,
+    telegram_user_id: int,
+    session: Session = Depends(get_db),
+) -> HomeworkOut:
+    """Одно задание своей группы вместе с вложениями (для отправки файлов в боте).
+
+    Задание чужой группы неотличимо от несуществующего: 404 в обоих случаях.
+    """
+    _user, group = _resolve_group_for_user(session, telegram_user_id)
+
+    item = crud.get_homework_by_id(session, group.id, homework_id)
+    if item is None:
+        raise HTTPException(status_code=404, detail="Homework item not found")
+    return _to_homework_out(item)
 
 
 @router.post("/{homework_id}/toggle-completion")

@@ -6,7 +6,7 @@ from sqlalchemy import func, select
 
 from backend.app import crud
 from backend.app.llm.schemas import ParsedHomework
-from backend.app.models import HomeworkItem, Subject
+from backend.app.models import Attachment, HomeworkItem, Subject
 from backend.app.routers import homework as homework_router
 from backend.app.schemas import HomeworkDraftRequest
 
@@ -83,7 +83,7 @@ def _draft(client: TestClient, raw_text: str = RAW_TEXT, clarifications=None) ->
     return response.json()
 
 
-def _confirm(client: TestClient, **overrides) -> dict:
+def _confirm_body(**overrides) -> dict:
     body = {
         "telegram_user_id": OWNER_TG_ID,
         "raw_text": RAW_TEXT,
@@ -92,7 +92,11 @@ def _confirm(client: TestClient, **overrides) -> dict:
         "deadline": PARSED.deadline.isoformat() if PARSED.deadline else None,
     }
     body.update(overrides)
-    response = client.post("/homework", json=body)
+    return body
+
+
+def _confirm(client: TestClient, **overrides) -> dict:
+    response = client.post("/homework", json=_confirm_body(**overrides))
     assert response.status_code == 200, response.text
     return response.json()
 
@@ -676,3 +680,195 @@ def test_search_unknown_user_returns_404(client) -> None:
         "/homework/search", params={"telegram_user_id": 123456, "q": "параграф"}
     )
     assert response.status_code == 404
+
+
+# --- вложения (Шаг 12.1) ---
+
+ATTACHMENTS = [
+    {"telegram_file_id": "photo-file-id", "file_type": "photo"},
+    {"telegram_file_id": "document-file-id", "file_type": "document"},
+]
+
+ATTACHMENTS_AS_PAIRS = [
+    ("photo-file-id", "photo"),
+    ("document-file-id", "document"),
+]
+
+
+def _attachment_pairs(items: list[dict]) -> list[tuple[str, str]]:
+    return [(item["telegram_file_id"], item["file_type"]) for item in items]
+
+
+def _attachment_count(session_factory) -> int:
+    with session_factory() as session:
+        return session.scalar(select(func.count()).select_from(Attachment))
+
+
+def test_confirm_saves_attachments_and_returns_them_everywhere(
+    owner_client, parser_calls, session_factory
+) -> None:
+    created = _confirm(owner_client, attachments=ATTACHMENTS)
+
+    # Порядок — по id, то есть порядок передачи ботом.
+    assert _attachment_pairs(created["attachments"]) == ATTACHMENTS_AS_PAIRS
+    assert [attachment["id"] for attachment in created["attachments"]] == sorted(
+        attachment["id"] for attachment in created["attachments"]
+    )
+    assert _attachment_count(session_factory) == 2
+
+    listed = owner_client.get("/homework", params={"telegram_user_id": OWNER_TG_ID})
+    assert listed.status_code == 200, listed.text
+    assert listed.json()[0]["attachments"] == created["attachments"]
+
+    found = owner_client.get(
+        "/homework/search",
+        params={"telegram_user_id": OWNER_TG_ID, "q": "стр"},
+    )
+    assert found.status_code == 200, found.text
+    assert found.json()[0]["attachments"] == created["attachments"]
+
+    single = owner_client.get(
+        f"/homework/{created['id']}", params={"telegram_user_id": OWNER_TG_ID}
+    )
+    assert single.status_code == 200, single.text
+    assert single.json()["attachments"] == created["attachments"]
+
+
+def test_confirm_without_attachments_returns_empty_list(
+    owner_client, parser_calls, session_factory
+) -> None:
+    """Старый payload без поля attachments продолжает работать."""
+    created = _confirm(owner_client)
+
+    assert created["attachments"] == []
+    assert _attachment_count(session_factory) == 0
+
+    single = owner_client.get(
+        f"/homework/{created['id']}", params={"telegram_user_id": OWNER_TG_ID}
+    )
+    assert single.status_code == 200, single.text
+    assert single.json()["attachments"] == []
+
+
+def test_confirm_accepts_exactly_max_attachments(
+    owner_client, parser_calls, session_factory
+) -> None:
+    exactly_five = [
+        {"telegram_file_id": f"file-{index}", "file_type": "photo"}
+        for index in range(5)
+    ]
+
+    created = _confirm(owner_client, attachments=exactly_five)
+
+    assert len(created["attachments"]) == 5
+    assert _attachment_count(session_factory) == 5
+
+
+def test_confirm_rejects_invalid_attachments(owner_client, session_factory) -> None:
+    too_many = [
+        {"telegram_file_id": f"file-{index}", "file_type": "photo"}
+        for index in range(6)
+    ]
+    invalid_cases = [
+        # больше лимита
+        too_many,
+        # пустой file_id (в том числе из одних пробелов)
+        [{"telegram_file_id": "   ", "file_type": "photo"}],
+        # неизвестный тип
+        [{"telegram_file_id": "file-id", "file_type": "audio"}],
+    ]
+
+    for attachments in invalid_cases:
+        response = owner_client.post(
+            "/homework", json=_confirm_body(attachments=attachments)
+        )
+        assert response.status_code in (400, 422), response.text
+
+    # Схема отклонила запрос до эндпоинта: ни задания, ни вложений.
+    assert _counts(session_factory) == (0, 0)
+    assert _attachment_count(session_factory) == 0
+
+
+def test_confirm_duplicate_keeps_existing_attachments_and_adds_nothing(
+    owner_client, parser_calls, session_factory
+) -> None:
+    first = _confirm(owner_client, attachments=ATTACHMENTS)
+
+    second = _confirm(
+        owner_client,
+        description="То же самое другими словами",
+        duplicate_of_id=first["id"],
+        attachments=[{"telegram_file_id": "extra-file-id", "file_type": "photo"}],
+    )
+
+    assert second["id"] == first["id"]
+    assert second["is_duplicate"] is True
+    # Вложения существующего задания не перезаписываются и не дублируются.
+    assert _attachment_pairs(second["attachments"]) == ATTACHMENTS_AS_PAIRS
+    assert _attachment_count(session_factory) == 2
+    assert _counts(session_factory) == (1, 1)
+
+
+def test_get_homework_by_id_returns_item_for_own_group_member(
+    owner_client, client, parser_calls
+) -> None:
+    created = _confirm(owner_client, attachments=ATTACHMENTS)
+    group = owner_client.get(
+        "/groups/me", params={"telegram_user_id": OWNER_TG_ID}
+    ).json()
+    joined = client.post(
+        "/groups/join",
+        json={
+            "telegram_user_id": 701,
+            "full_name": "Пётр",
+            "invite_code": group["invite_code"],
+        },
+    )
+    assert joined.status_code == 200, joined.text
+
+    # Читать задания может любой участник, даже без права публикации.
+    response = client.get(
+        f"/homework/{created['id']}", params={"telegram_user_id": 701}
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["id"] == created["id"]
+    assert _attachment_pairs(response.json()["attachments"]) == ATTACHMENTS_AS_PAIRS
+
+
+def test_get_homework_by_id_returns_404_for_foreign_group_item(
+    owner_client, client, parser_calls
+) -> None:
+    client.post("/groups", json={"telegram_user_id": 999})
+    foreign = _confirm_item(
+        client, "История", "Параграф 12", None, telegram_user_id=999
+    )
+
+    response = owner_client.get(
+        f"/homework/{foreign['id']}", params={"telegram_user_id": OWNER_TG_ID}
+    )
+
+    assert response.status_code == 404
+
+
+def test_get_homework_by_id_returns_404_for_unknown_item_and_users(
+    owner_client, client, parser_calls
+) -> None:
+    created = _confirm(owner_client)
+
+    unknown_item = owner_client.get(
+        "/homework/999999", params={"telegram_user_id": OWNER_TG_ID}
+    )
+    assert unknown_item.status_code == 404
+
+    client.post("/users/register", json={"telegram_user_id": 505})
+    without_group = client.get(
+        f"/homework/{created['id']}", params={"telegram_user_id": 505}
+    )
+    assert without_group.status_code == 404
+
+    unknown_user = client.get(
+        f"/homework/{created['id']}", params={"telegram_user_id": 123456}
+    )
+    assert unknown_user.status_code == 404
+

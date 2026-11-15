@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 from datetime import date, datetime
+from typing import Literal, get_args
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 class CreateGroupRequest(BaseModel):
@@ -107,6 +108,40 @@ class ScheduleEntryOut(BaseModel):
     subject: str
 
 
+# Вложения к заданию: бот присылает Telegram file_id, а не сами файлы —
+# они остаются в Telegram, бэкенд хранит только ссылку на них.
+AttachmentFileType = Literal["photo", "document"]
+# Набор допустимых типов выводится из Literal, чтобы схема и константа
+# не разъехались при добавлении нового типа.
+ALLOWED_ATTACHMENT_TYPES = set(get_args(AttachmentFileType))
+# Сколько файлов принимаем к одному заданию.
+MAX_ATTACHMENTS_PER_HOMEWORK = 5
+
+
+class AttachmentCreate(BaseModel):
+    """Вложение, приложенное к подтверждаемому заданию."""
+
+    telegram_file_id: str
+    file_type: AttachmentFileType
+
+    @field_validator("telegram_file_id")
+    @classmethod
+    def _file_id_not_blank(cls, value: str) -> str:
+        """Пустой file_id — не вложение: отсекаем и пробелы по краям."""
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("telegram_file_id must not be blank")
+        return stripped
+
+
+class AttachmentOut(BaseModel):
+    """Вложение в ответе API. file_type строкой — расширяемо без ломки схемы."""
+
+    id: int
+    telegram_file_id: str
+    file_type: str
+
+
 class HomeworkDraftRequest(BaseModel):
     """Черновой разбор сообщения: пользователь ещё не подтвердил задание."""
 
@@ -142,6 +177,11 @@ class HomeworkConfirmRequest(BaseModel):
     description: str | None
     deadline: date | None
     duplicate_of_id: int | None = None
+    # Вложения, приложенные к сообщению в боте. Пустой список — обычный случай.
+    # Лимит проверяется схемой (422), а не в роутере: запись не трогается вовсе.
+    attachments: list[AttachmentCreate] = Field(
+        default_factory=list, max_length=MAX_ATTACHMENTS_PER_HOMEWORK
+    )
 
 
 class HomeworkOut(BaseModel):
@@ -154,3 +194,5 @@ class HomeworkOut(BaseModel):
     created_at: datetime
     completed_by: list[int]
     is_duplicate: bool = False
+    # По умолчанию пусто: старые клиенты/тесты получают прежний контракт.
+    attachments: list[AttachmentOut] = []

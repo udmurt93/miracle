@@ -6,7 +6,7 @@ from sqlalchemy.orm import Session
 
 from backend.app import crud
 from backend.app.llm.schemas import ParsedHomework
-from backend.app.models import Completion, Group, ScheduleEntry, Subject, User
+from backend.app.models import Attachment, Completion, Group, ScheduleEntry, Subject, User
 
 
 def _parsed(
@@ -503,6 +503,69 @@ def test_create_homework_without_subject(session: Session) -> None:
 
     assert item.subject_id is None
     assert item.subject is None
+
+
+# --- вложения (Шаг 12.1) ---
+
+ATTACHMENTS = [
+    {"telegram_file_id": "photo-file-id", "file_type": "photo"},
+    {"telegram_file_id": "document-file-id", "file_type": "document"},
+]
+
+
+def test_create_homework_without_attachments_saves_none(session: Session) -> None:
+    group, user = crud.create_group(session, owner_telegram_user_id=42)
+
+    item = crud.create_homework(session, group, user, _parsed(), "текст")
+
+    assert list(item.attachments) == []
+    assert session.scalar(select(func.count()).select_from(Attachment)) == 0
+
+
+def test_create_homework_saves_attachments_in_given_order(session: Session) -> None:
+    group, user = crud.create_group(session, owner_telegram_user_id=42)
+
+    item = crud.create_homework(
+        session, group, user, _parsed(), "текст", attachments=ATTACHMENTS
+    )
+    session.flush()
+
+    # Вложения привязаны к заданию и получили id в порядке передачи.
+    assert session.scalar(select(func.count()).select_from(Attachment)) == 2
+    assert sorted(
+        (attachment.telegram_file_id, attachment.file_type)
+        for attachment in item.attachments
+    ) == [("document-file-id", "document"), ("photo-file-id", "photo")]
+    assert {attachment.homework_item_id for attachment in item.attachments} == {item.id}
+
+    # Чтение из БД: порядок определяется id, то есть порядком передачи.
+    reloaded = crud.get_homework_by_id(session, group.id, item.id)
+    assert reloaded is not None
+    assert [
+        (attachment.telegram_file_id, attachment.file_type)
+        for attachment in sorted(reloaded.attachments, key=lambda a: a.id)
+    ] == [
+        ("photo-file-id", "photo"),
+        ("document-file-id", "document"),
+    ]
+
+
+def test_get_homework_by_id_rejects_unknown_id_and_foreign_group(
+    session: Session,
+) -> None:
+    group_a, user_a = crud.create_group(session, owner_telegram_user_id=42)
+    group_b, _user_b = crud.create_group(session, owner_telegram_user_id=43)
+    item = crud.create_homework(session, group_a, user_a, _parsed(), "a")
+
+    found = crud.get_homework_by_id(session, group_a.id, item.id)
+    assert found is not None
+    assert found.id == item.id
+    assert found.subject is not None
+    assert found.subject.name == "Математика"
+
+    # Чужое задание неотличимо от несуществующего.
+    assert crud.get_homework_by_id(session, group_b.id, item.id) is None
+    assert crud.get_homework_by_id(session, group_a.id, 999999) is None
 
 
 def test_list_homework_orders_by_subject_deadline_and_created_at(
