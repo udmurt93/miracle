@@ -501,7 +501,7 @@ async def test_list_schedule_none_on_404_and_list_on_200(
 
 @pytest.mark.anyio
 async def test_add_schedule_entry_payload_and_403(fake_http: _Recorder) -> None:
-    entry = {"id": 7, "weekday": 2, "subject": "Математика"}
+    entry = {"id": 7, "weekday": 2, "subject": "Математика", "week_type": "every"}
     fake_http.queue(_json_response(200, entry))
     fake_http.queue(
         _json_response(403, {"detail": "Only the group owner can change the schedule"})
@@ -512,16 +512,83 @@ async def test_add_schedule_entry_payload_and_403(fake_http: _Recorder) -> None:
     call = fake_http.calls[0]
     assert call["method"] == "POST"
     assert call["url"] == "/schedule"
+    # По умолчанию слот еженедельный: поле уходит всегда, чтобы поведение не
+    # зависело от дефолта на другой стороне.
     assert call["kwargs"]["json"] == {
         "telegram_user_id": 555,
         "weekday": 2,
         "subject": "Математика",
+        "week_type": "every",
     }
 
     # 403 (не владелец) — ошибка для хендлера, а не «ничего не произошло».
     with pytest.raises(ApiError) as exc_info:
         await api_client.add_schedule_entry(555, 2, "Математика")
     assert exc_info.value.status_code == 403
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("week_type", ["odd", "even"])
+async def test_add_schedule_entry_passes_week_type(
+    fake_http: _Recorder, week_type: str
+) -> None:
+    fake_http.queue(_json_response(200, {"id": 7, "weekday": 2, "week_type": week_type}))
+
+    await api_client.add_schedule_entry(555, 2, "Физкультура", week_type=week_type)
+
+    assert fake_http.calls[0]["kwargs"]["json"] == {
+        "telegram_user_id": 555,
+        "weekday": 2,
+        "subject": "Физкультура",
+        "week_type": week_type,
+    }
+
+
+@pytest.mark.anyio
+async def test_set_schedule_mode_payload_and_errors(fake_http: _Recorder) -> None:
+    mode = {"schedule_mode": "biweekly", "current_week_parity": "odd"}
+    fake_http.queue(_json_response(200, mode))
+    fake_http.queue(_json_response(400, {"detail": "Current week parity is required"}))
+    fake_http.queue(_json_response(403, {"detail": "Only the group owner can change"}))
+
+    assert await api_client.set_schedule_mode(555, "biweekly", "odd") == mode
+
+    call = fake_http.calls[0]
+    assert call["method"] == "POST"
+    assert call["url"] == "/schedule/mode"
+    assert call["kwargs"]["json"] == {
+        "telegram_user_id": 555,
+        "schedule_mode": "biweekly",
+        "current_week_parity": "odd",
+    }
+
+    # 400 (biweekly без чётности) и 403 (не владелец) — ошибки для хендлера.
+    with pytest.raises(ApiError) as exc_info:
+        await api_client.set_schedule_mode(555, "biweekly")
+    assert exc_info.value.status_code == 400
+
+    with pytest.raises(ApiError) as exc_info:
+        await api_client.set_schedule_mode(555, "weekly")
+    assert exc_info.value.status_code == 403
+
+
+@pytest.mark.anyio
+async def test_set_schedule_mode_sends_null_parity_explicitly(
+    fake_http: _Recorder,
+) -> None:
+    """Без чётности поле всё равно уходит — со значением null."""
+    fake_http.queue(
+        _json_response(200, {"schedule_mode": "weekly", "current_week_parity": None})
+    )
+
+    await api_client.set_schedule_mode(555, "weekly")
+
+    assert fake_http.calls[0]["kwargs"]["json"] == {
+        "telegram_user_id": 555,
+        "schedule_mode": "weekly",
+        "current_week_parity": None,
+    }
+
 
 
 @pytest.mark.anyio

@@ -8,8 +8,8 @@
 needs_clarification, clarification_question, created_at, completed_by,
 is_duplicate, attachments (список `AttachmentOut`: id, telegram_file_id,
 file_type). Для состава группы — `MemberOut`: telegram_user_id, full_name,
-is_owner, can_post. Для расписания — `ScheduleEntryOut`: id, weekday, subject
-(0 = понедельник … 6 = воскресенье).
+is_owner, can_post. Для расписания — `ScheduleEntryOut`: id, weekday, subject,
+week_type (0 = понедельник … 6 = воскресенье; week_type — every/odd/even).
 """
 
 from __future__ import annotations
@@ -84,6 +84,39 @@ SCHEDULE_EMPTY_TEXT = "Расписание пока не заполнено."
 SCHEDULE_SUBJECT_BUTTON_LIMIT = 25
 SCHEDULE_ADD_BUTTON_TEXT = "➕ Добавить предмет"
 SCHEDULE_ADD_CALLBACK = "sched_add:start"
+
+# Режимы расписания и типы недели слота (Шаг 13.3). Значения совпадают с
+# бэкендом (crud.SCHEDULE_MODE_*, crud.WEEK_TYPE_*).
+SCHEDULE_MODE_WEEKLY = "weekly"
+SCHEDULE_MODE_BIWEEKLY = "biweekly"
+WEEK_TYPE_EVERY = "every"
+WEEK_TYPE_ODD = "odd"
+WEEK_TYPE_EVEN = "even"
+PARITY_ODD = "odd"
+PARITY_EVEN = "even"
+
+# Шапка режима «две недели» и подпись текущей недели в ней.
+SCHEDULE_BIWEEKLY_HEADER = "📅 Режим: 2 недели"
+SCHEDULE_PARITY_SUFFIXES = {
+    PARITY_ODD: " (сейчас нечётная)",
+    PARITY_EVEN: " (сейчас чётная)",
+}
+# Пометки мигающих слотов — и в тексте, и в подписи кнопки удаления.
+WEEK_TYPE_SUFFIXES = {
+    WEEK_TYPE_ODD: " (нечёт)",
+    WEEK_TYPE_EVEN: " (чёт)",
+}
+# Пояснение для режима одной недели, когда в расписании остались odd/even-слоты.
+SCHEDULE_PARITY_UNUSED_HINT = (
+    "ℹ️ Пары с пометкой (чёт)/(нечёт) не учитываются в сроках, "
+    "пока включён режим одной недели."
+)
+# Управление режимом в клавиатуре владельца (ниже кнопки добавления).
+SCHEDULE_ENABLE_BIWEEKLY_BUTTON_TEXT = "🔁 Режим: 2 недели (чёт/нечёт)"
+SCHEDULE_CHANGE_PARITY_BUTTON_TEXT = "🔄 Сменить чётность недели"
+SCHEDULE_ENABLE_WEEKLY_BUTTON_TEXT = "🔁 Режим: 1 неделя"
+SCHEDULE_ENABLE_BIWEEKLY_CALLBACK = "sched_mode:biweekly"
+SCHEDULE_ENABLE_WEEKLY_CALLBACK = "sched_mode:weekly"
 
 
 def _truncate(text: str, limit: int) -> str:
@@ -485,25 +518,61 @@ def _group_by_weekday(entries: list[dict]) -> list[tuple[object, list[dict]]]:
     return [(weekday, groups[weekday]) for weekday in sorted(groups, key=sort_key)]
 
 
+def _week_type_suffix(entry: dict) -> str:
+    """Пометка мигающего слота: « (нечёт)» / « (чёт)», для `every` — пусто.
+
+    Отсутствие `week_type` в ответе трактуется как `every`: так вёл себя
+    контракт до Шага 13.2, и такие ответы не должны печатать пометку.
+    """
+    week_type = entry.get("week_type") or WEEK_TYPE_EVERY
+    return WEEK_TYPE_SUFFIXES.get(week_type, "")
+
+
+def has_parity_entries(entries: list[dict]) -> bool:
+    """Есть ли в расписании слоты, привязанные к чётности недели."""
+    return any(
+        (entry.get("week_type") or WEEK_TYPE_EVERY) in WEEK_TYPE_SUFFIXES
+        for entry in entries
+    )
+
+
 def format_schedule(
     entries: list[dict],
     is_owner: bool,
     limit: int = 30,
+    schedule_mode: str = SCHEDULE_MODE_WEEKLY,
+    current_week_parity: str | None = None,
 ) -> tuple[str, InlineKeyboardMarkup | None]:
     """Собрать расписание группы: текст (HTML) и клавиатуру управления.
 
-    `entries` — ответ бэкенда (`ScheduleEntryOut`): id, weekday, subject.
-    Слоты группируются по дню недели, предметы экранируются: сообщение уходит с
-    `parse_mode=HTML`. Участник только смотрит (`keyboard is None`), владелец
-    получает кнопку удаления на каждый показанный слот и кнопку добавления —
-    она есть всегда, даже при пустом расписании. Если слотов больше `limit`,
-    показываем первые `limit` и подписываем, сколько всего.
+    `entries` — ответ бэкенда (`ScheduleEntryOut`): id, weekday, subject,
+    week_type. Слоты группируются по дню недели, предметы экранируются:
+    сообщение уходит с `parse_mode=HTML`. Участник только смотрит
+    (`keyboard is None`), владелец получает кнопку удаления на каждый
+    показанный слот, кнопку добавления и управление режимом расписания.
+
+    `schedule_mode`/`current_week_parity` — режим группы и чётность идущей
+    недели (оба поля приходят из `GET /groups/me`). В режиме `biweekly` в шапку
+    выводится режим и текущая неделя, а мигающие слоты помечаются « (нечёт)» /
+    « (чёт)»; в режиме `weekly` такие пометки не влияют на сроки, поэтому внизу
+    появляется пояснение — иначе пользователь не поймёт, почему у предмета
+    пропал дедлайн после переключения режима.
+
+    Если слотов больше `limit`, показываем первые `limit` и подписываем,
+    сколько всего.
     """
     total = len(entries)
     shown = max(0, min(total, limit))
     shown_entries = entries[:shown]
 
     lines: list[str] = []
+    if schedule_mode == SCHEDULE_MODE_BIWEEKLY:
+        # В weekly шапки нет: режим по умолчанию не заслуживает строки.
+        lines.append(
+            SCHEDULE_BIWEEKLY_HEADER
+            + SCHEDULE_PARITY_SUFFIXES.get(current_week_parity or "", "")
+        )
+
     if not entries:
         lines.append(SCHEDULE_EMPTY_TEXT)
     else:
@@ -512,11 +581,18 @@ def format_schedule(
             for entry in day_entries:
                 # Предмет приходит из ответа бэкенда, но фактически его вводил
                 # пользователь — экранируем.
-                lines.append(f"• {_escape(entry.get('subject') or '')}")
+                lines.append(
+                    f"• {_escape(entry.get('subject') or '')}"
+                    f"{_week_type_suffix(entry)}"
+                )
 
         if shown < total:
             lines.append("")
             lines.append(f"Показаны первые {shown} из {total}")
+
+    if schedule_mode != SCHEDULE_MODE_BIWEEKLY and has_parity_entries(entries):
+        lines.append("")
+        lines.append(SCHEDULE_PARITY_UNUSED_HINT)
 
     if not is_owner:
         # Обычный участник расписание только читает.
@@ -533,6 +609,7 @@ def format_schedule(
                     text=(
                         f"🗑 {_weekday_short(entry.get('weekday'))}: "
                         f"{_truncate(raw_subject, SCHEDULE_SUBJECT_BUTTON_LIMIT)}"
+                        f"{_week_type_suffix(entry)}"
                     ),
                     callback_data=f"sched_del:{entry['id']}",
                 )
@@ -546,6 +623,39 @@ def format_schedule(
             )
         ]
     )
+    rows.extend(_schedule_mode_rows(schedule_mode))
 
     return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def _schedule_mode_rows(schedule_mode: str) -> list[list[InlineKeyboardButton]]:
+    """Кнопки управления режимом расписания (только для владельца).
+
+    В обоих режимах включение `biweekly` открывает выбор чётности, поэтому
+    callback у «включить» и «сменить чётность» один и тот же.
+    """
+    if schedule_mode == SCHEDULE_MODE_BIWEEKLY:
+        return [
+            [
+                InlineKeyboardButton(
+                    text=SCHEDULE_CHANGE_PARITY_BUTTON_TEXT,
+                    callback_data=SCHEDULE_ENABLE_BIWEEKLY_CALLBACK,
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text=SCHEDULE_ENABLE_WEEKLY_BUTTON_TEXT,
+                    callback_data=SCHEDULE_ENABLE_WEEKLY_CALLBACK,
+                )
+            ],
+        ]
+    return [
+        [
+            InlineKeyboardButton(
+                text=SCHEDULE_ENABLE_BIWEEKLY_BUTTON_TEXT,
+                callback_data=SCHEDULE_ENABLE_BIWEEKLY_CALLBACK,
+            )
+        ]
+    ]
+
 

@@ -109,6 +109,71 @@ def schedule_cancel_keyboard() -> InlineKeyboardMarkup:
     )
 
 
+def schedule_parity_keyboard() -> InlineKeyboardMarkup:
+    """Выбор чётности идущей недели при включении режима «две недели».
+
+    Бэкенду нужна точка отсчёта: без неё он не знает, какая неделя сейчас
+    нечётная, и отвечает 400.
+    """
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="1️⃣ Нечётная",
+                    callback_data="sched_parity:odd",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="2️⃣ Чётная",
+                    callback_data="sched_parity:even",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="❌ Отмена",
+                    callback_data="sched_add:cancel",
+                )
+            ],
+        ]
+    )
+
+
+def schedule_week_type_keyboard() -> InlineKeyboardMarkup:
+    """Выбор типа недели для нового слота в режиме «две недели».
+
+    Значения совпадают с `week_type` бэкенда; `every` — пара каждую неделю.
+    """
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="Каждую неделю",
+                    callback_data="sched_wtype:every",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="Только нечётная",
+                    callback_data="sched_wtype:odd",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="Только чётная",
+                    callback_data="sched_wtype:even",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text="❌ Отмена",
+                    callback_data="sched_add:cancel",
+                )
+            ],
+        ]
+    )
+
+
 def search_cancel_keyboard() -> InlineKeyboardMarkup:
     """Единственная кнопка «Отмена» — пока ждём поисковый запрос."""
     return InlineKeyboardMarkup(

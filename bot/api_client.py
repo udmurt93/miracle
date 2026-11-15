@@ -358,12 +358,19 @@ async def list_schedule(telegram_user_id: int) -> list[dict] | None:
 
 
 async def add_schedule_entry(
-    telegram_user_id: int, weekday: int, subject: str
+    telegram_user_id: int,
+    weekday: int,
+    subject: str,
+    week_type: str = "every",
 ) -> dict:
     """POST /schedule — добавить предмет в день недели.
 
+    `week_type` — тип недели слота: `every` (каждую неделю), `odd` (только
+    нечётная) или `even` (только чётная). В режиме одной недели бэкенд
+    отвечает 400 на `odd`/`even`: такой слот не учитывался бы в сроках.
+
     Только владелец: 403 пробрасывается как есть. 400 — имя предмета из одних
-    пробелов, 404 — юзера нет / он не в группе.
+    пробелов или `odd`/`even` в режиме `weekly`, 404 — юзера нет / он не в группе.
     """
     response = await _request(
         "POST",
@@ -372,6 +379,31 @@ async def add_schedule_entry(
             "telegram_user_id": telegram_user_id,
             "weekday": weekday,
             "subject": subject,
+            "week_type": week_type,
+        },
+    )
+    return response.json()
+
+
+async def set_schedule_mode(
+    telegram_user_id: int,
+    schedule_mode: str,
+    current_week_parity: str | None = None,
+) -> dict:
+    """POST /schedule/mode — переключить режим расписания (только владелец).
+
+    `current_week_parity` обязателен при первом включении `biweekly` (иначе 400:
+    бэкенду не от чего отсчитывать чётность). Ответ — `{schedule_mode,
+    current_week_parity}` с уже вычисленной чётностью идущей недели.
+    403/404/400 пробрасываются как `ApiError`.
+    """
+    response = await _request(
+        "POST",
+        "/schedule/mode",
+        json={
+            "telegram_user_id": telegram_user_id,
+            "schedule_mode": schedule_mode,
+            "current_week_parity": current_week_parity,
         },
     )
     return response.json()

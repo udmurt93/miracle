@@ -4,12 +4,19 @@ from __future__ import annotations
 
 from datetime import date
 
+import pytest
+
 from bot.formatting import (
     DESCRIPTION_TEXT_LIMIT,
     EMPTY_ACTUAL_LIST_TEXT,
     EMPTY_LIST_TEXT,
     MEMBER_NAME_BUTTON_LIMIT,
+    SCHEDULE_BIWEEKLY_HEADER,
+    SCHEDULE_CHANGE_PARITY_BUTTON_TEXT,
     SCHEDULE_EMPTY_TEXT,
+    SCHEDULE_ENABLE_BIWEEKLY_BUTTON_TEXT,
+    SCHEDULE_ENABLE_WEEKLY_BUTTON_TEXT,
+    SCHEDULE_PARITY_UNUSED_HINT,
     SCHEDULE_SUBJECT_BUTTON_LIMIT,
     TEXT_LIMIT,
     format_deadline,
@@ -486,9 +493,17 @@ def test_members_long_name_truncated_in_button_only() -> None:
 # --- расписание ---
 
 
-def _slot(entry_id: int, weekday: int, subject: str) -> dict:
-    """Один слот расписания в форме ответа `ScheduleEntryOut`."""
-    return {"id": entry_id, "weekday": weekday, "subject": subject}
+def _slot(
+    entry_id: int, weekday: int, subject: str, week_type: str | None = "every"
+) -> dict:
+    """Один слот расписания в форме ответа `ScheduleEntryOut`.
+
+    `week_type=None` — ответ бэкенда до Шага 13.2, где поля ещё не было.
+    """
+    entry = {"id": entry_id, "weekday": weekday, "subject": subject}
+    if week_type is not None:
+        entry["week_type"] = week_type
+    return entry
 
 
 def test_schedule_groups_entries_by_weekday() -> None:
@@ -522,10 +537,10 @@ def test_schedule_empty_for_owner_still_has_add_button() -> None:
     text, keyboard = format_schedule([], is_owner=True)
 
     assert text == SCHEDULE_EMPTY_TEXT
-    assert [row[0].text for row in keyboard.inline_keyboard] == [
-        "➕ Добавить предмет"
-    ]
-    assert keyboard.inline_keyboard[-1][0].callback_data == "sched_add:start"
+    # Первая строка клавиатуры — добавление слота, ниже — управление режимом.
+    assert keyboard.inline_keyboard[0][0].text == "➕ Добавить предмет"
+    assert keyboard.inline_keyboard[0][0].callback_data == "sched_add:start"
+    assert keyboard.inline_keyboard[-1][0].callback_data == "sched_mode:biweekly"
 
 
 def test_schedule_owner_gets_delete_button_per_slot_and_add_button() -> None:
@@ -533,7 +548,7 @@ def test_schedule_owner_gets_delete_button_per_slot_and_add_button() -> None:
 
     _, keyboard = format_schedule(entries, is_owner=True)
 
-    delete_buttons = [row[0] for row in keyboard.inline_keyboard[:-1]]
+    delete_buttons = [row[0] for row in keyboard.inline_keyboard[:-2]]
     assert [button.text for button in delete_buttons] == [
         "🗑 Ср: Математика",
         "🗑 Пт: Английский язык",
@@ -542,8 +557,9 @@ def test_schedule_owner_gets_delete_button_per_slot_and_add_button() -> None:
         "sched_del:7",
         "sched_del:8",
     ]
-    # Кнопка добавления — всегда последней строкой.
-    assert keyboard.inline_keyboard[-1][0].callback_data == "sched_add:start"
+    # Кнопка добавления идёт сразу после удаления, режим — нижней строкой.
+    assert keyboard.inline_keyboard[-2][0].callback_data == "sched_add:start"
+    assert keyboard.inline_keyboard[-1][0].callback_data == "sched_mode:biweekly"
 
 
 def test_schedule_html_escaped_in_text_but_not_in_button() -> None:
@@ -577,8 +593,8 @@ def test_schedule_limit_truncates_and_shows_counter() -> None:
     assert "• Предмет 2" in text
     assert "Предмет 3" not in text
     assert "Показаны первые 2 из 4" in text
-    # Две кнопки удаления по показанным слотам плюс кнопка добавления.
-    assert len(keyboard.inline_keyboard) == 3
+    # Две кнопки удаления по показанным слотам, кнопка добавления и режима.
+    assert len(keyboard.inline_keyboard) == 4
 
 
 def test_schedule_unknown_weekday_rendered_as_is() -> None:
@@ -587,6 +603,146 @@ def test_schedule_unknown_weekday_rendered_as_is() -> None:
 
     assert "<b>9</b>" in text
     assert "• Математика" in text
+
+
+# --- режимы расписания и чётность недель (Шаг 13.3) ---
+
+
+def test_schedule_weekly_has_no_mode_header() -> None:
+    """В режиме одной недели шапки нет: это режим по умолчанию."""
+    text, _ = format_schedule([_slot(1, 0, "Математика")], is_owner=False)
+
+    assert SCHEDULE_BIWEEKLY_HEADER not in text
+    assert text.startswith("<b>Понедельник</b>")
+
+
+@pytest.mark.parametrize(
+    ("parity", "expected"),
+    [
+        ("odd", f"{SCHEDULE_BIWEEKLY_HEADER} (сейчас нечётная)"),
+        ("even", f"{SCHEDULE_BIWEEKLY_HEADER} (сейчас чётная)"),
+        (None, SCHEDULE_BIWEEKLY_HEADER),
+    ],
+)
+def test_schedule_biweekly_header_shows_current_week(parity, expected) -> None:
+    entries = [_slot(1, 0, "Физкультура", week_type="odd")]
+
+    text, _ = format_schedule(
+        entries,
+        is_owner=False,
+        schedule_mode="biweekly",
+        current_week_parity=parity,
+    )
+
+    assert text.split("\n")[0] == expected
+
+
+def test_schedule_biweekly_marks_parity_slots_in_text() -> None:
+    entries = [
+        _slot(1, 0, "Физкультура", week_type="odd"),
+        _slot(2, 0, "Химия", week_type="even"),
+        _slot(3, 0, "Математика", week_type="every"),
+        _slot(4, 0, "История", week_type=None),
+    ]
+
+    text, _ = format_schedule(
+        entries, is_owner=False, schedule_mode="biweekly", current_week_parity="odd"
+    )
+
+    assert "• Физкультура (нечёт)" in text
+    assert "• Химия (чёт)" in text
+    # every и ответ старого бэкенда (без поля) — без пометки.
+    lines = text.split("\n")
+    assert "• Математика" in lines
+    assert "• История" in lines
+
+
+def test_schedule_biweekly_marks_parity_slots_in_delete_buttons() -> None:
+    entries = [
+        _slot(1, 0, "Физкультура", week_type="odd"),
+        _slot(2, 0, "Химия", week_type="even"),
+        _slot(3, 0, "Математика", week_type="every"),
+    ]
+
+    _, keyboard = format_schedule(
+        entries, is_owner=True, schedule_mode="biweekly", current_week_parity="odd"
+    )
+
+    assert [row[0].text for row in keyboard.inline_keyboard[:3]] == [
+        "🗑 Пн: Физкультура (нечёт)",
+        "🗑 Пн: Химия (чёт)",
+        "🗑 Пн: Математика",
+    ]
+
+
+def test_schedule_biweekly_owner_gets_parity_and_weekly_buttons() -> None:
+    _, keyboard = format_schedule(
+        [_slot(1, 0, "Математика")],
+        is_owner=True,
+        schedule_mode="biweekly",
+        current_week_parity="odd",
+    )
+
+    add_row, parity_row, weekly_row = keyboard.inline_keyboard[-3:]
+    assert add_row[0].callback_data == "sched_add:start"
+    assert parity_row[0].text == SCHEDULE_CHANGE_PARITY_BUTTON_TEXT
+    # Та же кнопка открывает выбор чётности и на первом включении режима.
+    assert parity_row[0].callback_data == "sched_mode:biweekly"
+    assert weekly_row[0].text == SCHEDULE_ENABLE_WEEKLY_BUTTON_TEXT
+    assert weekly_row[0].callback_data == "sched_mode:weekly"
+
+
+def test_schedule_weekly_owner_gets_biweekly_button() -> None:
+    _, keyboard = format_schedule([_slot(1, 0, "Математика")], is_owner=True)
+
+    mode_row = keyboard.inline_keyboard[-1]
+    assert mode_row[0].text == SCHEDULE_ENABLE_BIWEEKLY_BUTTON_TEXT
+    assert mode_row[0].callback_data == "sched_mode:biweekly"
+
+
+def test_schedule_participant_gets_no_mode_buttons() -> None:
+    """Режим переключает только владелец — у участника клавиатуры нет."""
+    text, keyboard = format_schedule(
+        [_slot(1, 0, "Математика", week_type="odd")],
+        is_owner=False,
+        schedule_mode="biweekly",
+        current_week_parity="odd",
+    )
+
+    assert keyboard is None
+    # Пометки и шапка при этом видны всем: это часть расписания, не управление.
+    assert "• Математика (нечёт)" in text
+    assert SCHEDULE_BIWEEKLY_HEADER in text
+
+
+def test_schedule_weekly_with_parity_slots_shows_hint() -> None:
+    """Слоты odd/even остались после переключения на одну неделю."""
+    entries = [
+        _slot(1, 0, "Физкультура", week_type="odd"),
+        _slot(2, 1, "Математика", week_type="every"),
+    ]
+
+    text, _ = format_schedule(entries, is_owner=False, schedule_mode="weekly")
+
+    assert SCHEDULE_PARITY_UNUSED_HINT in text
+    # Пояснение — внизу текста, после самих слотов.
+    assert text.index("• Математика") < text.index(SCHEDULE_PARITY_UNUSED_HINT)
+
+
+def test_schedule_weekly_without_parity_slots_has_no_hint() -> None:
+    text, _ = format_schedule(
+        [_slot(1, 0, "Математика", week_type="every")], is_owner=False
+    )
+
+    assert SCHEDULE_PARITY_UNUSED_HINT not in text
+
+
+def test_schedule_old_response_without_week_type_has_no_hint() -> None:
+    """Ответ бэкенда до 13.2 не содержит week_type — ни пометок, ни пояснения."""
+    text, _ = format_schedule([_slot(1, 0, "Математика", week_type=None)], is_owner=False)
+
+    assert "• Математика" in text
+    assert SCHEDULE_PARITY_UNUSED_HINT not in text
 
 
 # --- просроченные задания (Шаг 11.2) ---
