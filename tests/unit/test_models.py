@@ -38,12 +38,32 @@ def test_unique_constraints() -> None:
     assert frozenset({"invite_code"}) in _unique_column_sets("groups")
     assert frozenset({"telegram_user_id"}) in _unique_column_sets("users")
     assert frozenset({"group_id", "name"}) in _unique_column_sets("subjects")
-    assert frozenset({"group_id", "weekday", "subject_id"}) in _unique_column_sets(
-        "schedule_entries"
-    )
+    assert frozenset(
+        {"group_id", "weekday", "subject_id", "week_type"}
+    ) in _unique_column_sets("schedule_entries")
     assert frozenset({"homework_item_id", "user_id"}) in _unique_column_sets(
         "completions"
     )
+
+
+def test_schedule_mode_and_week_type_defaults() -> None:
+    groups = Base.metadata.tables["groups"]
+    schedule_entries = Base.metadata.tables["schedule_entries"]
+
+    # Новые группы остаются еженедельными, старые слоты — «каждую неделю»:
+    # на этом держится совместимость с уже существующими данными.
+    assert groups.c.schedule_mode.nullable is False
+    assert str(groups.c.schedule_mode.default.arg) == "weekly"
+    assert str(groups.c.schedule_mode.server_default.arg) == "weekly"
+    assert groups.c.schedule_mode.type.length == 20
+
+    # Якоря чётности у новой группы нет: он появляется только с biweekly.
+    assert groups.c.parity_anchor.nullable is True
+
+    assert schedule_entries.c.week_type.nullable is False
+    assert str(schedule_entries.c.week_type.default.arg) == "every"
+    assert str(schedule_entries.c.week_type.server_default.arg) == "every"
+    assert schedule_entries.c.week_type.type.length == 10
 
 
 def test_foreign_keys() -> None:
@@ -78,6 +98,7 @@ def test_nullability_rules() -> None:
     assert Base.metadata.tables["users"].c.group_id.nullable is True
     assert Base.metadata.tables["groups"].c.invite_code.nullable is False
     assert Base.metadata.tables["groups"].c.owner_user_id.nullable is False
+    assert Base.metadata.tables["schedule_entries"].c.week_type.nullable is False
 
 
 def test_relationships_are_configured() -> None:

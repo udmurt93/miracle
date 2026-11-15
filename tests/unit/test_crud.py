@@ -393,8 +393,339 @@ def test_get_next_lesson_date_defaults_to_today(session: Session) -> None:
     assert crud.get_next_lesson_date(session, group.id, math.id) == tomorrow
 
 
-# --- предметы и задания ---
+# --- режимы расписания, чётность недель и типы недель слотов (Шаг 13.1) ---
 
+# MONDAY (2026-10-12) — понедельник НЕЧЁТНОЙ недели, если он же и якорь.
+ODD_MONDAY = MONDAY
+EVEN_MONDAY = MONDAY + timedelta(days=7)
+
+
+def test_get_week_parity_counts_weeks_from_anchor() -> None:
+    assert crud.get_week_parity(ODD_MONDAY, ODD_MONDAY) == crud.WEEK_TYPE_ODD
+    assert (
+        crud.get_week_parity(ODD_MONDAY + timedelta(days=7), ODD_MONDAY)
+        == crud.WEEK_TYPE_EVEN
+    )
+    assert (
+        crud.get_week_parity(ODD_MONDAY + timedelta(days=14), ODD_MONDAY)
+        == crud.WEEK_TYPE_ODD
+    )
+    # Неделя ДО якоря — чётная (чередование симметрично в обе стороны).
+    assert (
+        crud.get_week_parity(ODD_MONDAY - timedelta(days=7), ODD_MONDAY)
+        == crud.WEEK_TYPE_EVEN
+    )
+
+
+def test_get_week_parity_uses_whole_week_of_any_day() -> None:
+    # Любой день внутри недели даёт чётность её понедельника.
+    for offset in range(1, 7):
+        assert (
+            crud.get_week_parity(ODD_MONDAY + timedelta(days=offset), ODD_MONDAY)
+            == crud.WEEK_TYPE_ODD
+        )
+        assert (
+            crud.get_week_parity(EVEN_MONDAY + timedelta(days=offset), ODD_MONDAY)
+            == crud.WEEK_TYPE_EVEN
+        )
+    # Якорь не обязан быть понедельником: его неделя всё равно считается
+    # целиком, поэтому среда того же понедельника даёт тот же ответ.
+    assert (
+        crud.get_week_parity(ODD_MONDAY, ODD_MONDAY + timedelta(days=2))
+        == crud.WEEK_TYPE_ODD
+    )
+
+
+def test_new_group_is_weekly_without_anchor(session: Session) -> None:
+    group, _owner = crud.create_group(session, owner_telegram_user_id=42)
+
+    assert group.schedule_mode == crud.SCHEDULE_MODE_WEEKLY
+    assert group.parity_anchor is None
+
+
+def test_set_group_schedule_mode_biweekly_anchors_odd_week(session: Session) -> None:
+    group, _owner = crud.create_group(session, owner_telegram_user_id=42)
+
+    # Сегодня среда нечётной недели → якорь = понедельник этой недели.
+    crud.set_group_schedule_mode(
+        session,
+        group,
+        crud.SCHEDULE_MODE_BIWEEKLY,
+        current_week_parity=crud.WEEK_TYPE_ODD,
+        today=ODD_MONDAY + timedelta(days=2),
+    )
+
+    assert group.schedule_mode == crud.SCHEDULE_MODE_BIWEEKLY
+    assert group.parity_anchor == ODD_MONDAY
+
+
+def test_set_group_schedule_mode_biweekly_anchors_even_week_one_back(
+    session: Session,
+) -> None:
+    group, _owner = crud.create_group(session, owner_telegram_user_id=42)
+
+    # Сегодня чётная неделя → якорь (понедельник НЕЧЁТНОЙ) на неделю раньше.
+    crud.set_group_schedule_mode(
+        session,
+        group,
+        crud.SCHEDULE_MODE_BIWEEKLY,
+        current_week_parity=crud.WEEK_TYPE_EVEN,
+        today=EVEN_MONDAY,
+    )
+
+    assert group.parity_anchor == ODD_MONDAY
+    assert crud.get_week_parity(EVEN_MONDAY, group.parity_anchor) == crud.WEEK_TYPE_EVEN
+    assert crud.get_week_parity(ODD_MONDAY, group.parity_anchor) == crud.WEEK_TYPE_ODD
+
+
+def test_set_group_schedule_mode_keeps_slots_and_anchor_on_weekly(
+    session: Session,
+) -> None:
+    group, _owner = crud.create_group(session, owner_telegram_user_id=42)
+    subject = _subject_with_slots(session, group, "Физкультура", [0])
+    crud.upsert_schedule_entry(
+        session, group.id, weekday=0, subject_id=subject.id, week_type=crud.WEEK_TYPE_ODD
+    )
+    crud.set_group_schedule_mode(
+        session, group, crud.SCHEDULE_MODE_BIWEEKLY, current_week_parity="odd", today=MONDAY
+    )
+
+    crud.set_group_schedule_mode(session, group, crud.SCHEDULE_MODE_WEEKLY)
+
+    assert group.schedule_mode == crud.SCHEDULE_MODE_WEEKLY
+    # Возврат в biweekly не должен требовать повторного ввода чётности.
+    assert group.parity_anchor == MONDAY
+    # Слоты не удаляются: расписание — данные группы, а не режима.
+    assert len(crud.list_schedule(session, group.id)) == 2
+
+    crud.set_group_schedule_mode(session, group, crud.SCHEDULE_MODE_BIWEEKLY)
+
+    assert group.schedule_mode == crud.SCHEDULE_MODE_BIWEEKLY
+    assert group.parity_anchor == MONDAY
+
+
+def test_set_group_schedule_mode_validation(session: Session) -> None:
+    group, _owner = crud.create_group(session, owner_telegram_user_id=42)
+
+    with pytest.raises(ValueError):
+        crud.set_group_schedule_mode(session, group, "monthly")
+
+    with pytest.raises(ValueError):
+        crud.set_group_schedule_mode(
+            session, group, crud.SCHEDULE_MODE_BIWEEKLY, current_week_parity="whatever"
+        )
+
+    # biweekly без якоря и без «какая неделя сейчас» не включается.
+    with pytest.raises(ValueError):
+        crud.set_group_schedule_mode(session, group, crud.SCHEDULE_MODE_BIWEEKLY)
+
+    # Ни одна из неудачных попыток не изменила группу.
+    assert group.schedule_mode == crud.SCHEDULE_MODE_WEEKLY
+    assert group.parity_anchor is None
+
+
+def test_upsert_schedule_entry_week_types_are_independent(session: Session) -> None:
+    group, _owner = crud.create_group(session, owner_telegram_user_id=42)
+    subject = crud.get_or_create_subject(session, group, "Физкультура")
+    assert subject is not None
+
+    every = crud.upsert_schedule_entry(session, group.id, 0, subject.id)
+    odd = crud.upsert_schedule_entry(
+        session, group.id, 0, subject.id, week_type=crud.WEEK_TYPE_ODD
+    )
+    even = crud.upsert_schedule_entry(
+        session, group.id, 0, subject.id, week_type=crud.WEEK_TYPE_EVEN
+    )
+
+    # Один предмет в один день недели на разных неделях — разные слоты.
+    assert len({every.id, odd.id, even.id}) == 3
+    assert every.week_type == crud.WEEK_TYPE_EVERY  # значение по умолчанию
+    assert session.scalar(select(func.count()).select_from(ScheduleEntry)) == 3
+
+    # Идемпотентность — в пределах своего типа недели.
+    assert (
+        crud.upsert_schedule_entry(
+            session, group.id, 0, subject.id, week_type=crud.WEEK_TYPE_ODD
+        ).id
+        == odd.id
+    )
+    assert session.scalar(select(func.count()).select_from(ScheduleEntry)) == 3
+
+
+def test_upsert_schedule_entry_rejects_unknown_week_type(session: Session) -> None:
+    group, _owner = crud.create_group(session, owner_telegram_user_id=42)
+    subject = crud.get_or_create_subject(session, group, "Физкультура")
+    assert subject is not None
+
+    with pytest.raises(ValueError):
+        crud.upsert_schedule_entry(session, group.id, 0, subject.id, week_type="sometimes")
+
+    assert session.scalar(select(func.count()).select_from(ScheduleEntry)) == 0
+
+
+def test_list_schedule_orders_by_weekday_then_week_type(session: Session) -> None:
+    group, _owner = crud.create_group(session, owner_telegram_user_id=42)
+    subject = crud.get_or_create_subject(session, group, "Физкультура")
+    assert subject is not None
+
+    # Порядок добавления обратный ожидаемому: сортировка по типу недели
+    # (лексикографически "even" < "every" < "odd") не зависит от id.
+    odd = crud.upsert_schedule_entry(
+        session, group.id, 1, subject.id, week_type=crud.WEEK_TYPE_ODD
+    )
+    every = crud.upsert_schedule_entry(session, group.id, 1, subject.id)
+    even = crud.upsert_schedule_entry(
+        session, group.id, 1, subject.id, week_type=crud.WEEK_TYPE_EVEN
+    )
+
+    chemistry = crud.get_or_create_subject(session, group, "Химия")
+    assert chemistry is not None
+    other_day_slot = crud.upsert_schedule_entry(session, group.id, 2, chemistry.id)
+
+    entries = crud.list_schedule(session, group.id)
+
+    assert [entry.id for entry in entries][:3] == [even.id, every.id, odd.id]
+    assert entries[-1].id == other_day_slot.id
+    assert [entry.week_type for entry in entries][:3] == [
+        crud.WEEK_TYPE_EVEN,
+        crud.WEEK_TYPE_EVERY,
+        crud.WEEK_TYPE_ODD,
+    ]
+
+
+def _biweekly_group(
+    session: Session,
+    current_week_parity: str = crud.WEEK_TYPE_ODD,
+    today: date = MONDAY,
+) -> Group:
+    group, _owner = crud.create_group(session, owner_telegram_user_id=42)
+    crud.set_group_schedule_mode(
+        session,
+        group,
+        crud.SCHEDULE_MODE_BIWEEKLY,
+        current_week_parity=current_week_parity,
+        today=today,
+    )
+    return group
+
+
+def test_get_next_lesson_date_biweekly_skips_current_week_for_even_slot(
+    session: Session,
+) -> None:
+    # Текущая неделя (относительно MONDAY) — нечётная.
+    group = _biweekly_group(session)
+    subject = crud.get_or_create_subject(session, group, "Физкультура")
+    assert subject is not None
+    crud.upsert_schedule_entry(
+        session,
+        group.id,
+        weekday=1,
+        subject_id=subject.id,
+        week_type=crud.WEEK_TYPE_EVEN,
+    )
+
+    # Вторник нечётной недели не подходит, ближайший вторник чётной — через 8 дней.
+    assert crud.get_next_lesson_date(
+        session, group.id, subject.id, MONDAY
+    ) == MONDAY + timedelta(days=8)
+
+
+def test_get_next_lesson_date_biweekly_needs_the_second_week_of_the_cycle(
+    session: Session,
+) -> None:
+    group = _biweekly_group(session)
+    subject = crud.get_or_create_subject(session, group, "Физкультура")
+    assert subject is not None
+    crud.upsert_schedule_entry(
+        session,
+        group.id,
+        weekday=MONDAY.weekday(),
+        subject_id=subject.id,
+        week_type=crud.WEEK_TYPE_EVEN,
+    )
+
+    # От понедельника ЧЁТНОЙ недели следующий чётный понедельник — только
+    # через полный цикл (14 дней): горизонт 7 дней его бы не нашёл.
+    assert crud.get_next_lesson_date(
+        session, group.id, subject.id, EVEN_MONDAY
+    ) == EVEN_MONDAY + timedelta(days=14)
+
+
+def test_get_next_lesson_date_biweekly_every_slot_matches_any_week(
+    session: Session,
+) -> None:
+    group = _biweekly_group(session)
+    subject = crud.get_or_create_subject(session, group, "Математика")
+    assert subject is not None
+    crud.upsert_schedule_entry(
+        session, group.id, weekday=3, subject_id=subject.id
+    )
+
+    # «every»-слот работает и в нечётную, и в чётную неделю.
+    assert crud.get_next_lesson_date(
+        session, group.id, subject.id, MONDAY
+    ) == MONDAY + timedelta(days=3)
+    assert crud.get_next_lesson_date(
+        session, group.id, subject.id, EVEN_MONDAY
+    ) == EVEN_MONDAY + timedelta(days=3)
+
+
+def test_get_next_lesson_date_weekly_ignores_parity_slots(session: Session) -> None:
+    group, _owner = crud.create_group(session, owner_telegram_user_id=42)
+    subject = crud.get_or_create_subject(session, group, "Физкультура")
+    assert subject is not None
+    crud.upsert_schedule_entry(
+        session,
+        group.id,
+        weekday=0,
+        subject_id=subject.id,
+        week_type=crud.WEEK_TYPE_ODD,
+    )
+    crud.upsert_schedule_entry(
+        session,
+        group.id,
+        weekday=2,
+        subject_id=subject.id,
+        week_type=crud.WEEK_TYPE_EVEN,
+    )
+
+    # В еженедельном режиме слоты odd/even не срабатывают вовсе.
+    assert crud.get_next_lesson_date(session, group.id, subject.id, MONDAY) is None
+
+    # «every» рядом с ними работает как раньше.
+    crud.upsert_schedule_entry(
+        session, group.id, weekday=4, subject_id=subject.id
+    )
+
+    assert crud.get_next_lesson_date(
+        session, group.id, subject.id, MONDAY
+    ) == MONDAY + timedelta(days=4)
+
+
+def test_get_next_lesson_date_biweekly_without_anchor_falls_back_to_weekly(
+    session: Session,
+) -> None:
+    group, _owner = crud.create_group(session, owner_telegram_user_id=42)
+    # Такого состояния не должно быть через set_group_schedule_mode, но
+    # прямой апдейт в БД не должен ронять расчёт дедлайна.
+    group.schedule_mode = crud.SCHEDULE_MODE_BIWEEKLY
+    group.parity_anchor = None
+    session.flush()
+
+    subject = crud.get_or_create_subject(session, group, "Физкультура")
+    assert subject is not None
+    crud.upsert_schedule_entry(
+        session,
+        group.id,
+        weekday=0,
+        subject_id=subject.id,
+        week_type=crud.WEEK_TYPE_ODD,
+    )
+
+    assert crud.get_next_lesson_date(session, group.id, subject.id, MONDAY) is None
+
+
+# --- предметы и задания ---
 
 def test_get_or_create_bare_user_is_idempotent_and_updates_name(session: Session) -> None:
     first = crud.get_or_create_bare_user(session, 42, "Иван")

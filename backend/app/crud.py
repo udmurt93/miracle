@@ -30,6 +30,28 @@ POSTING_POLICY_OWNER_ONLY = "owner_only"
 POSTING_POLICY_EVERYONE = "everyone"
 POSTING_POLICIES = (POSTING_POLICY_OWNER_ONLY, POSTING_POLICY_EVERYONE)
 
+# Режим расписания группы: "weekly" — занятие каждую неделю, "biweekly" —
+# с учётом чётности недели (якорь чётности живёт в Group.parity_anchor).
+SCHEDULE_MODE_WEEKLY = "weekly"
+SCHEDULE_MODE_BIWEEKLY = "biweekly"
+ALLOWED_SCHEDULE_MODES = {SCHEDULE_MODE_WEEKLY, SCHEDULE_MODE_BIWEEKLY}
+
+# Тип недели слота: "every" — каждую неделю, "odd"/"even" — только в
+# нечётную/чётную. В режиме "weekly" слоты odd/even не срабатывают.
+WEEK_TYPE_EVERY = "every"
+WEEK_TYPE_ODD = "odd"
+WEEK_TYPE_EVEN = "even"
+ALLOWED_WEEK_TYPES = {WEEK_TYPE_EVERY, WEEK_TYPE_ODD, WEEK_TYPE_EVEN}
+
+# Чётность недели называется теми же словами, что и тип недели слота:
+# слот "odd" нужен ровно в неделю, чья чётность — "odd".
+WEEK_PARITIES = (WEEK_TYPE_ODD, WEEK_TYPE_EVEN)
+
+# Горизонт поиска ближайшего занятия: в biweekly полный цикл — две недели,
+# поэтому «even»-слот текущей недели может стать только следующим занятием.
+BIWEEKLY_LOOKAHEAD_DAYS = 14
+WEEKLY_LOOKAHEAD_DAYS = 7
+
 # Сколько дней просроченное задание ещё считается актуальным в списке.
 # Дедлайн, прошедший больше недели назад, уезжает в архив.
 ARCHIVED_GRACE_DAYS = 7
@@ -245,20 +267,108 @@ def grant_can_post_to_all_members(session: Session, group_id: int) -> None:
     session.flush()
 
 
+def _week_monday(value: date) -> date:
+    """Понедельник недели, в которую попадает дата."""
+    return value - timedelta(days=value.weekday())
+
+
+def get_week_parity(target_date: date, parity_anchor: date) -> str:
+    """Чётность недели target_date относительно якоря ("odd" или "even").
+
+    parity_anchor — понедельник НЕЧЁТНОЙ недели, поэтому чётное число полных
+    недель от него даёт "odd", нечётное — "even". Считаются именно
+    понедельники: тогда любой день внутри недели (вт..вс) даёт ту же чётность,
+    что и её понедельник, независимо от того, в какой день пришла цель.
+    """
+    weeks_diff = (
+        _week_monday(target_date) - _week_monday(parity_anchor)
+    ).days // 7
+    return WEEK_TYPE_ODD if weeks_diff % 2 == 0 else WEEK_TYPE_EVEN
+
+
+def set_group_schedule_mode(
+    session: Session,
+    group: Group,
+    schedule_mode: str,
+    current_week_parity: str | None = None,
+    today: date | None = None,
+) -> Group:
+    """Переключить режим расписания группы ("weekly" / "biweekly").
+
+    При включении biweekly нужен якорь чётности: либо уже сохранённый в
+    группе, либо current_week_parity — «какая неделя идёт сейчас». Якорь
+    всегда хранится понедельником нечётной недели, поэтому при
+    current_week_parity="even" отсчёт уезжает на неделю назад: сегодняшняя
+    неделя чётная, значит предыдущая — нечётная, она и есть якорь.
+
+    Переход на weekly не удаляет ни слоты, ни parity_anchor: возврат в
+    biweekly не должен требовать повторного ввода чётности, а слоты
+    odd/even просто перестают учитываться в расчёте дедлайна.
+    """
+    if schedule_mode not in ALLOWED_SCHEDULE_MODES:
+        raise ValueError(
+            f"Unknown schedule mode {schedule_mode!r}; "
+            f"expected one of {sorted(ALLOWED_SCHEDULE_MODES)}"
+        )
+
+    if schedule_mode == SCHEDULE_MODE_BIWEEKLY:
+        if current_week_parity is not None and current_week_parity not in WEEK_PARITIES:
+            raise ValueError(
+                f"Unknown week parity {current_week_parity!r}; "
+                f"expected one of {list(WEEK_PARITIES)}"
+            )
+        if current_week_parity is not None:
+            current_monday = _week_monday(
+                today if today is not None else date.today()
+            )
+            group.parity_anchor = (
+                current_monday
+                if current_week_parity == WEEK_TYPE_ODD
+                else current_monday - timedelta(days=7)
+            )
+        elif group.parity_anchor is None:
+            raise ValueError(
+                "biweekly schedule requires parity_anchor or current_week_parity"
+            )
+
+    group.schedule_mode = schedule_mode
+    session.flush()
+    return group
+
+
 def upsert_schedule_entry(
-    session: Session, group_id: int, weekday: int, subject_id: int
+    session: Session,
+    group_id: int,
+    weekday: int,
+    subject_id: int,
+    week_type: str = WEEK_TYPE_EVERY,
 ) -> ScheduleEntry:
-    """Добавить предмет в расписание дня (идемпотентно)."""
+    """Добавить предмет в расписание дня (идемпотентно).
+
+    Идемпотентность — в пределах типа недели: один и тот же предмет в один
+    день недели может стоять и в "odd", и в "even" (в вузе пара бывает
+    раз в две недели), но второй такой же слот того же типа не создаётся.
+    """
+    if week_type not in ALLOWED_WEEK_TYPES:
+        raise ValueError(
+            f"Unknown week type {week_type!r}; "
+            f"expected one of {sorted(ALLOWED_WEEK_TYPES)}"
+        )
+
     entry = session.scalar(
         select(ScheduleEntry).where(
             ScheduleEntry.group_id == group_id,
             ScheduleEntry.weekday == weekday,
             ScheduleEntry.subject_id == subject_id,
+            ScheduleEntry.week_type == week_type,
         )
     )
     if entry is None:
         entry = ScheduleEntry(
-            group_id=group_id, weekday=weekday, subject_id=subject_id
+            group_id=group_id,
+            weekday=weekday,
+            subject_id=subject_id,
+            week_type=week_type,
         )
         session.add(entry)
         session.flush()
@@ -286,7 +396,7 @@ def delete_schedule_entry(session: Session, group_id: int, entry_id: int) -> boo
 
 
 def list_schedule(session: Session, group_id: int) -> list[ScheduleEntry]:
-    """Расписание группы: по дню недели, затем по id слота.
+    """Расписание группы: по дню недели, типу недели, затем по id слота.
 
     Порядок внутри дня — по id, а не по предмету: он стабилен и понятен
     (порядок добавления), тогда как id предмета зависит от момента его
@@ -297,7 +407,11 @@ def list_schedule(session: Session, group_id: int) -> list[ScheduleEntry]:
         select(ScheduleEntry)
         .options(joinedload(ScheduleEntry.subject))
         .where(ScheduleEntry.group_id == group_id)
-        .order_by(ScheduleEntry.weekday.asc(), ScheduleEntry.id.asc())
+        .order_by(
+            ScheduleEntry.weekday.asc(),
+            ScheduleEntry.week_type.asc(),
+            ScheduleEntry.id.asc(),
+        )
     )
     return list(session.scalars(stmt).all())
 
@@ -310,29 +424,57 @@ def get_next_lesson_date(
 ) -> date | None:
     """Дата ближайшего занятия по предмету СТРОГО после after_date.
 
-    after_date=None → сегодня (date.today()). Дни недели слотов берутся из
-    расписания группы для этого предмета; слотов нет → None.
+    after_date=None → сегодня (date.today()). Учитывается режим расписания
+    группы:
+
+    - "biweekly" с якорем чётности — перебор до 14 дней: дата подходит, если
+      в этот день недели есть слот "every" или слот с типом недели, равным
+      чётности самой даты. Полный цикл чередования — две недели, поэтому
+      горизонт 14, а не 7: иначе «even»-слот текущей недели никогда не
+      находился бы, и дедлайн молча пропадал.
+    - "weekly" (или якоря нет) — перебор 7 дней, но подходят только слоты
+      "every". Слоты odd/even в еженедельном режиме игнорируются: группа,
+      вернувшаяся с biweekly, не должна получать дедлайны по чётности.
 
     Сегодняшний день (offset 0) не рассматривается никогда: если единственное
     занятие предмета выпадает на тот же день недели, что и after_date, вернётся
-    дата ровно через 7 дней — «срок сдать к занятию», а не «сдать сегодня».
+    дата через неделю (в biweekly — через две, если слот только на другой
+    чётности), то есть «срок сдать к занятию», а не «сдать сегодня».
     """
     base = after_date if after_date is not None else date.today()
 
-    weekdays = set(
-        session.scalars(
-            select(ScheduleEntry.weekday).where(
-                ScheduleEntry.group_id == group_id,
-                ScheduleEntry.subject_id == subject_id,
-            )
-        ).all()
-    )
-    if not weekdays:
+    slots = session.execute(
+        select(ScheduleEntry.weekday, ScheduleEntry.week_type).where(
+            ScheduleEntry.group_id == group_id,
+            ScheduleEntry.subject_id == subject_id,
+        )
+    ).all()
+    if not slots:
         return None
 
-    for offset in range(1, 8):
+    group = session.get(Group, group_id)
+    anchor = group.parity_anchor if group is not None else None
+    biweekly = (
+        group is not None
+        and group.schedule_mode == SCHEDULE_MODE_BIWEEKLY
+        and anchor is not None
+    )
+
+    # День недели → типы недель, в которые в этот день есть занятие.
+    week_types_by_weekday: dict[int, set[str]] = {}
+    for weekday, week_type in slots:
+        week_types_by_weekday.setdefault(weekday, set()).add(week_type)
+
+    horizon = (
+        BIWEEKLY_LOOKAHEAD_DAYS if biweekly else WEEKLY_LOOKAHEAD_DAYS
+    )
+
+    for offset in range(1, horizon + 1):
         candidate = base + timedelta(days=offset)
-        if candidate.weekday() in weekdays:
+        week_types = week_types_by_weekday.get(candidate.weekday(), set())
+        if WEEK_TYPE_EVERY in week_types:
+            return candidate
+        if biweekly and get_week_parity(candidate, anchor) in week_types:
             return candidate
     return None
 

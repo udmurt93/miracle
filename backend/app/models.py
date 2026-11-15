@@ -36,6 +36,14 @@ class Group(Base):
     posting_policy: Mapped[str] = mapped_column(
         String, nullable=False, server_default="owner_only"
     )
+    # Режим расписания: "weekly" (каждую неделю) или "biweekly" (по чётности).
+    schedule_mode: Mapped[str] = mapped_column(
+        String(20), nullable=False, default="weekly", server_default="weekly"
+    )
+    # Понедельник НЕЧЁТНОЙ ("odd") недели — точка отсчёта чередования.
+    # Хранится именно понедельник нечётной недели, а не произвольная дата:
+    # одна колонка без второго флага однозначно задаёт чётность любой недели.
+    parity_anchor: Mapped[date | None] = mapped_column(Date, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime, server_default=func.now(), nullable=False
     )
@@ -112,8 +120,8 @@ class ScheduleEntry(Base):
     __tablename__ = "schedule_entries"
     __table_args__ = (
         UniqueConstraint(
-            "group_id", "weekday", "subject_id",
-            name="uq_schedule_entries_group_id_weekday_subject_id",
+            "group_id", "weekday", "subject_id", "week_type",
+            name="uq_schedule_entries_group_id_weekday_subject_id_week_type",
         ),
     )
 
@@ -123,6 +131,10 @@ class ScheduleEntry(Base):
     weekday: Mapped[int] = mapped_column(Integer, nullable=False)
     subject_id: Mapped[int] = mapped_column(
         ForeignKey("subjects.id"), nullable=False
+    )
+    # Какие недели занятие: "every" (каждую), "odd" (только нечётные), "even".
+    week_type: Mapped[str] = mapped_column(
+        String(10), nullable=False, default="every", server_default="every"
     )
     created_at: Mapped[datetime] = mapped_column(
         DateTime, server_default=func.now(), nullable=False
