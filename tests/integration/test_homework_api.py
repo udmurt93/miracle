@@ -5,6 +5,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import func, select
 
 from backend.app import crud
+from backend.app.llm.parser import LLMParsingError, LLMUnavailableError
 from backend.app.llm.schemas import ParsedHomework
 from backend.app.models import Attachment, HomeworkItem, Subject
 from backend.app.routers import homework as homework_router
@@ -912,3 +913,72 @@ def test_get_homework_by_id_returns_404_for_unknown_item_and_users(
     )
     assert unknown_user.status_code == 404
 
+
+# --- Шаг 14.1: ошибки LLM в HTTP-кодах ---
+
+
+def test_draft_maps_llm_unavailable_to_503(owner_client, monkeypatch) -> None:
+    def boom(*args, **kwargs):
+        raise LLMUnavailableError("Gemini transport error RemoteProtocolError")
+
+    monkeypatch.setattr(homework_router, "parse_homework_text", boom)
+
+    response = owner_client.post(
+        "/homework/draft",
+        json={"telegram_user_id": OWNER_TG_ID, "raw_text": RAW_TEXT},
+    )
+
+    assert response.status_code == 503
+    assert response.json()["detail"] == "LLM service is temporarily unavailable"
+
+
+def test_draft_maps_llm_parsing_error_to_502(owner_client, monkeypatch) -> None:
+    def boom(*args, **kwargs):
+        raise LLMParsingError("{bad json", "LLM response failed validation")
+
+    monkeypatch.setattr(homework_router, "parse_homework_text", boom)
+
+    response = owner_client.post(
+        "/homework/draft",
+        json={"telegram_user_id": OWNER_TG_ID, "raw_text": RAW_TEXT},
+    )
+
+    assert response.status_code == 502
+    assert response.json()["detail"] == "Failed to parse LLM response"
+
+
+def test_draft_maps_duplicate_check_failure_to_503(
+    owner_client, parser_calls, monkeypatch
+) -> None:
+    """Проверка дубликатов идёт тем же путём: её 503 не должен стать 500."""
+    _create(owner_client)
+
+    def boom(*args, **kwargs):
+        raise LLMUnavailableError("Gemini API error 503 UNAVAILABLE: overloaded")
+
+    monkeypatch.setattr(homework_router, "check_duplicate", boom)
+
+    response = owner_client.post(
+        "/homework/draft",
+        json={"telegram_user_id": OWNER_TG_ID, "raw_text": RAW_TEXT},
+    )
+
+    assert response.status_code == 503
+
+
+def test_draft_llm_errors_do_not_write_to_db(
+    owner_client, monkeypatch, session_factory
+) -> None:
+    def boom(*args, **kwargs):
+        raise LLMUnavailableError("Gemini API error 503 UNAVAILABLE: overloaded")
+
+    monkeypatch.setattr(homework_router, "parse_homework_text", boom)
+    before = _counts(session_factory)
+
+    response = owner_client.post(
+        "/homework/draft",
+        json={"telegram_user_id": OWNER_TG_ID, "raw_text": RAW_TEXT},
+    )
+
+    assert response.status_code == 503
+    assert _counts(session_factory) == before

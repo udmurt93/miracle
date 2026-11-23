@@ -1,6 +1,9 @@
+import io
 import json
+import zipfile
 from datetime import date
 
+import httpx
 import pytest
 import tenacity
 from google.genai import errors as genai_errors
@@ -11,9 +14,17 @@ from backend.app.llm.parser import (
     LLMParsingError,
     LLMUnavailableError,
     check_duplicate,
+    extract_text_from_table,
     parse_homework_text,
+    parse_schedule_image,
+    parse_schedule_text,
 )
-from backend.app.llm.schemas import DuplicateCheckResult, ParsedHomework
+from backend.app.llm.schemas import (
+    DuplicateCheckResult,
+    ParsedHomework,
+    ParsedSchedule,
+    ParsedScheduleSlot,
+)
 
 TODAY = date(2026, 9, 25)
 
@@ -620,3 +631,397 @@ def test_check_duplicate_retries_transient_503() -> None:
 
     assert result == 1
     assert len(client.models.calls) == 2
+
+
+# --- Шаг 14.1: сетевые обрывы и разбор расписания -------------------------
+
+
+def _remote_protocol_error() -> httpx.RemoteProtocolError:
+    """Обрыв соединения — то, что живой чек 13.2 поймал на реальном Gemini."""
+    return httpx.RemoteProtocolError(
+        "Server disconnected without sending a response"
+    )
+
+
+def test_retries_transport_error_then_succeeds() -> None:
+    """2 сетевых обрыва (RemoteProtocolError, ConnectError) → успех на 3-й."""
+    payload = json.dumps(
+        {
+            "subject": "Математика",
+            "description": "№124–126",
+            "deadline": None,
+            "needs_clarification": False,
+            "clarification_question": None,
+        }
+    )
+    client = _ScriptedClient(
+        [_remote_protocol_error(), httpx.ConnectError("connection refused"), payload]
+    )
+
+    result = parse_homework_text(
+        "математика 124-126",
+        known_subjects=["Математика"],
+        today=TODAY,
+        client=client,
+    )
+
+    assert result.subject == "Математика"
+    assert len(client.models.calls) == 3
+
+
+def test_all_attempts_transport_error_raise_llm_unavailable_error() -> None:
+    """3 сетевых обрыва подряд → LLMUnavailableError, а не голый httpx-эксепшен."""
+    client = _ScriptedClient([_remote_protocol_error()] * 3)
+
+    with pytest.raises(LLMUnavailableError) as exc_info:
+        parse_homework_text(
+            "математика 124-126",
+            known_subjects=["Математика"],
+            today=TODAY,
+            client=client,
+        )
+
+    assert len(client.models.calls) == 3
+    assert "RemoteProtocolError" in str(exc_info.value)
+
+
+def test_check_duplicate_wraps_transport_error_after_retries() -> None:
+    candidates = [
+        {"id": 1, "raw_text": "математика стр 5", "description": "Стр. 5"},
+    ]
+    client = _ScriptedClient([httpx.ReadTimeout("timed out")] * 3)
+
+    with pytest.raises(LLMUnavailableError):
+        check_duplicate("математика стр 5", candidates, client=client)
+
+    assert len(client.models.calls) == 3
+
+
+def test_schedule_text_returns_normalized_slots() -> None:
+    payload = json.dumps(
+        {
+            "slots": [
+                {"weekday": 0, "subject": "  математика  ", "week_type": "every"},
+                {"weekday": 2, "subject": "Русский язык", "week_type": "even"},
+            ]
+        }
+    )
+    client = _FakeClient(payload)
+
+    result = parse_schedule_text(
+        "Понедельник: математика. Среда: русский язык (чёт).",
+        known_subjects=["Математика"],
+        schedule_mode="biweekly",
+        client=client,
+    )
+
+    assert [(s.weekday, s.subject, s.week_type) for s in result.slots] == [
+        (0, "Математика", "every"),
+        (2, "Русский язык", "even"),
+    ]
+    call = client.models.calls[0]
+    assert call["contents"].startswith("Понедельник")
+    assert call["config"].response_schema is ParsedSchedule
+    assert "Математика" in call["config"].system_instruction
+
+
+def test_schedule_text_empty_input_does_not_call_llm() -> None:
+    class _ExplodingClient:
+        @property
+        def models(self):
+            raise AssertionError("LLM must not be called for blank schedule text")
+
+    for raw_text in ("", "   \n\t "):
+        result = parse_schedule_text(raw_text, client=_ExplodingClient())
+        assert result.slots == []
+
+
+def test_schedule_text_weekly_mode_forces_every_week_type() -> None:
+    """Гарантия кодом: в режиме одной недели odd/even от модели не проходят."""
+    payload = json.dumps(
+        {
+            "slots": [
+                {"weekday": 0, "subject": "Физика", "week_type": "odd"},
+                {"weekday": 0, "subject": "Химия", "week_type": "even"},
+            ]
+        }
+    )
+
+    result = parse_schedule_text(
+        "Понедельник: физика (нечёт), химия (чёт)",
+        schedule_mode="weekly",
+        client=_FakeClient(payload),
+    )
+
+    assert [slot.week_type for slot in result.slots] == ["every", "every"]
+
+
+def test_schedule_text_biweekly_mode_keeps_week_type() -> None:
+    payload = json.dumps(
+        {
+            "slots": [
+                {"weekday": 1, "subject": "Физика", "week_type": "odd"},
+                {"weekday": 1, "subject": "Физкультура", "week_type": "even"},
+            ]
+        }
+    )
+
+    result = parse_schedule_text(
+        "Вторник: физика (числитель), физкультура (знаменатель)",
+        schedule_mode="biweekly",
+        client=_FakeClient(payload),
+    )
+
+    assert [slot.week_type for slot in result.slots] == ["odd", "even"]
+
+
+def test_schedule_prompt_mentions_mode_and_week_type_markers() -> None:
+    payload = json.dumps({"slots": []})
+
+    weekly_client = _FakeClient(payload)
+    parse_schedule_text("расписание", schedule_mode="weekly", client=weekly_client)
+    weekly_prompt = weekly_client.models.calls[0]["config"].system_instruction
+    assert "ОДНОЙ неделе" in weekly_prompt
+    assert "week_type='every'" in weekly_prompt
+    assert "slots=[]" in weekly_prompt
+
+    biweekly_client = _FakeClient(payload)
+    parse_schedule_text(
+        "расписание", schedule_mode="biweekly", client=biweekly_client
+    )
+    biweekly_prompt = biweekly_client.models.calls[0]["config"].system_instruction
+    assert "ДВУМ неделям" in biweekly_prompt
+    assert "числитель" in biweekly_prompt
+    assert "знаменатель" in biweekly_prompt
+
+
+def test_schedule_drops_duplicates_and_blank_subjects() -> None:
+    payload = json.dumps(
+        {
+            "slots": [
+                {"weekday": 0, "subject": "Математика", "week_type": "every"},
+                {"weekday": 0, "subject": "  математика ", "week_type": "every"},
+                {"weekday": 0, "subject": "   ", "week_type": "every"},
+                {"weekday": 0, "subject": "", "week_type": "every"},
+                {"weekday": 3, "subject": "История", "week_type": "every"},
+                {"weekday": 3, "subject": "История", "week_type": "odd"},
+            ]
+        }
+    )
+
+    result = parse_schedule_text(
+        "понедельник математика, четверг история",
+        schedule_mode="biweekly",
+        client=_FakeClient(payload),
+    )
+
+    assert [(s.weekday, s.subject, s.week_type) for s in result.slots] == [
+        (0, "Математика", "every"),
+        (3, "История", "every"),
+        (3, "История", "odd"),
+    ]
+
+
+def test_schedule_normalization_drops_weekday_out_of_range() -> None:
+    """День вне 0..6 отбрасывается, даже если объект собрали в обход валидации."""
+    parsed = ParsedSchedule(
+        slots=[
+            ParsedScheduleSlot.model_construct(
+                weekday=9, subject="Математика", week_type="every"
+            ),
+            ParsedScheduleSlot(weekday=1, subject="Физика", week_type="every"),
+        ]
+    )
+
+    result = parser._normalize_parsed_schedule(parsed, "weekly")
+
+    assert [(s.weekday, s.subject) for s in result.slots] == [(1, "Физика")]
+
+
+def test_schedule_text_invalid_response_raises_parsing_error() -> None:
+    """weekday вне 0..6 в ответе модели — LLMParsingError, а не тихая правка."""
+    with pytest.raises(LLMParsingError):
+        parse_schedule_text(
+            "понедельник математика",
+            client=_FakeClient(
+                json.dumps({"slots": [{"weekday": 9, "subject": "X"}]})
+            ),
+        )
+
+
+def test_schedule_text_retries_transport_error() -> None:
+    payload = json.dumps({"slots": [{"weekday": 0, "subject": "Математика"}]})
+    client = _ScriptedClient([_remote_protocol_error(), payload])
+
+    result = parse_schedule_text("понедельник математика", client=client)
+
+    assert len(result.slots) == 1
+    assert len(client.models.calls) == 2
+
+
+def test_schedule_image_passes_bytes_and_mime_type() -> None:
+    payload = json.dumps({"slots": [{"weekday": 4, "subject": "физика"}]})
+    client = _FakeClient(payload)
+    image_bytes = b"\x89PNG\r\n\x1a\n fake image bytes"
+
+    result = parse_schedule_image(
+        image_bytes,
+        "image/png",
+        known_subjects=["Физика"],
+        client=client,
+    )
+
+    assert [(s.weekday, s.subject, s.week_type) for s in result.slots] == [
+        (4, "Физика", "every")
+    ]
+    contents = client.models.calls[0]["contents"]
+    assert isinstance(contents, list) and len(contents) == 2
+    assert "расписани" in contents[0].lower()
+    part = contents[1]
+    assert part.inline_data.data == image_bytes
+    assert part.inline_data.mime_type == "image/png"
+    assert client.models.calls[0]["config"].response_schema is ParsedSchedule
+
+
+def test_schedule_image_rejects_bad_input_without_llm_call() -> None:
+    class _ExplodingClient:
+        @property
+        def models(self):
+            raise AssertionError("LLM must not be called for invalid image input")
+
+    with pytest.raises(ValueError):
+        parse_schedule_image(b"data", "image/gif", client=_ExplodingClient())
+    with pytest.raises(ValueError):
+        parse_schedule_image(b"data", "application/pdf", client=_ExplodingClient())
+    with pytest.raises(ValueError):
+        parse_schedule_image(b"", "image/jpeg", client=_ExplodingClient())
+
+
+# --- Шаг 14.1: чтение таблиц ----------------------------------------------
+
+
+def _zip_bytes(entries: dict[str, str]) -> bytes:
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+        for name, content in entries.items():
+            archive.writestr(name, content)
+    return buffer.getvalue()
+
+
+def _xlsx_bytes(
+    rows_xml: str,
+    shared_strings: list[str],
+    sheet_name: str = "xl/worksheets/sheet1.xml",
+) -> bytes:
+    shared_items = "".join(f"<si><t>{item}</t></si>" for item in shared_strings)
+    return _zip_bytes(
+        {
+            "xl/sharedStrings.xml": (
+                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                '<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+                f"{shared_items}</sst>"
+            ),
+            sheet_name: (
+                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                '<worksheet xmlns="http://schemas.openxmlformats.org/'
+                'spreadsheetml/2006/main">'
+                f"<sheetData>{rows_xml}</sheetData></worksheet>"
+            ),
+        }
+    )
+
+
+def test_extract_csv_utf8_with_bom_and_semicolon() -> None:
+    """Excel-овский CSV: BOM, ';' как разделитель и пустая строка внутри."""
+    content = "День;Предмет\nПонедельник;Математика\n\nСреда;Физика\n"
+    table = extract_text_from_table(content.encode("utf-8-sig"), "schedule.csv")
+
+    assert table == "День | Предмет\nПонедельник | Математика\nСреда | Физика"
+
+
+def test_extract_csv_cp1251() -> None:
+    content = "День;Предмет\nВторник;История\n"
+    table = extract_text_from_table(content.encode("cp1251"), "schedule.CSV")
+
+    assert table == "День | Предмет\nВторник | История"
+
+
+def test_extract_xlsx_reads_shared_strings_inline_and_numbers() -> None:
+    rows_xml = (
+        '<row r="1">'
+        '<c r="A1" t="s"><v>0</v></c>'
+        '<c r="B1" t="s"><v>1</v></c>'
+        "</row>"
+        '<row r="2">'
+        '<c r="A2" t="s"><v>0</v></c>'
+        '<c r="B2" t="s"><v>2</v></c>'
+        '<c r="C2"><v>3</v></c>'
+        "</row>"
+        '<row r="3">'
+        '<c r="A3" t="inlineStr"><is><t>Вторник</t></is></c>'
+        "</row>"
+    )
+    data = _xlsx_bytes(rows_xml, ["День", "Предмет", "Математика"])
+
+    table = extract_text_from_table(data, "schedule.xlsx")
+
+    assert table.splitlines() == [
+        "День | Предмет",
+        "День | Математика | 3",
+        "Вторник",
+    ]
+
+
+def test_extract_xlsx_without_shared_strings_still_reads_numbers() -> None:
+    rows_xml = '<row r="1"><c r="A1"><v>1</v></c><c r="B1"><v>2</v></c></row>'
+    data = _zip_bytes(
+        {
+            "xl/worksheets/sheet1.xml": (
+                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                '<worksheet xmlns="http://schemas.openxmlformats.org/'
+                'spreadsheetml/2006/main">'
+                f"<sheetData>{rows_xml}</sheetData></worksheet>"
+            )
+        }
+    )
+
+    assert extract_text_from_table(data, "schedule.xlsx") == "1 | 2"
+
+
+def test_extract_xlsx_reads_all_sheets_in_numeric_order() -> None:
+    def sheet(rows: str) -> str:
+        return (
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<worksheet xmlns="http://schemas.openxmlformats.org/'
+            'spreadsheetml/2006/main">'
+            f"<sheetData>{rows}</sheetData></worksheet>"
+        )
+
+    data = _zip_bytes(
+        {
+            "xl/worksheets/sheet10.xml": sheet(
+                '<row r="1"><c r="A1" t="inlineStr"><is><t>Десятый</t></is></c></row>'
+            ),
+            "xl/worksheets/sheet2.xml": sheet(
+                '<row r="1"><c r="A1" t="inlineStr"><is><t>Второй</t></is></c></row>'
+            ),
+        }
+    )
+
+    assert extract_text_from_table(data, "schedule.xlsx").splitlines() == [
+        "Второй",
+        "Десятый",
+    ]
+
+
+def test_extract_table_rejects_broken_and_unsupported_files() -> None:
+    with pytest.raises(ValueError):
+        extract_text_from_table(b"not a zip", "schedule.xlsx")
+    with pytest.raises(ValueError):
+        extract_text_from_table(b"", "schedule.csv")
+    with pytest.raises(ValueError):
+        extract_text_from_table(b"a,b", "schedule.xls")
+    with pytest.raises(ValueError):
+        extract_text_from_table(b"a,b", "schedule.pdf")
+    with pytest.raises(ValueError):
+        extract_text_from_table(b"\n\n", "schedule.csv")

@@ -1,6 +1,7 @@
 from datetime import date
+from typing import Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 class ParsedHomework(BaseModel):
@@ -13,3 +14,21 @@ class ParsedHomework(BaseModel):
 
 class DuplicateCheckResult(BaseModel):
     duplicate_of_id: int | None
+
+
+class ParsedScheduleSlot(BaseModel):
+    """Одна пара расписания, распознанная моделью.
+
+    weekday: 0 = понедельник … 6 = воскресенье (как в БД и API расписания).
+    week_type: every — каждую неделю, odd/even — только нечётная/чётная.
+    """
+
+    # ge/le дают 422-подобное поведение при валидации ответа модели: слот с
+    # днём вне диапазона не станет «странной датой», а упадёт в LLMParsingError.
+    weekday: int = Field(..., ge=0, le=6)
+    subject: str
+    week_type: Literal["every", "odd", "even"] = "every"
+
+
+class ParsedSchedule(BaseModel):
+    slots: list[ParsedScheduleSlot] = []

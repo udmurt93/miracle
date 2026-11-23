@@ -8,7 +8,12 @@ from sqlalchemy.orm import Session
 
 from backend.app import crud
 from backend.app.db import get_db
-from backend.app.llm.parser import check_duplicate, parse_homework_text
+from backend.app.llm.parser import (
+    LLMParsingError,
+    LLMUnavailableError,
+    check_duplicate,
+    parse_homework_text,
+)
 from backend.app.llm.schemas import ParsedHomework
 from backend.app.models import Attachment, Group, HomeworkItem, Subject, User
 from backend.app.schemas import (
@@ -64,6 +69,26 @@ def _to_homework_out(
         is_duplicate=is_duplicate,
         attachments=_to_attachment_out(item.attachments),
     )
+
+
+def _call_llm(func, *args, **kwargs):
+    """Вызвать LLM-функцию и перевести её ошибки в HTTP-коды.
+
+    503 — модель недоступна (503/429 после ретраев или сетевой обрыв); это
+    временно, клиент может повторить. 502 — модель ответила, но ответ не
+    разобрался: это ошибка шлюза, а не пользователя. Раньше такие ошибки
+    уходили наружу необработанным 500 (техдолг 13.2).
+    """
+    try:
+        return func(*args, **kwargs)
+    except LLMUnavailableError as exc:
+        raise HTTPException(
+            status_code=503, detail="LLM service is temporarily unavailable"
+        ) from exc
+    except LLMParsingError as exc:
+        raise HTTPException(
+            status_code=502, detail="Failed to parse LLM response"
+        ) from exc
 
 
 def _resolve_group_for_user(session: Session, telegram_user_id: int) -> tuple[User, Group]:
@@ -126,7 +151,8 @@ def draft_homework_endpoint(
     """
     _user, group = _resolve_posting_user(session, payload.telegram_user_id)
 
-    parsed = parse_homework_text(
+    parsed = _call_llm(
+        parse_homework_text,
         payload.raw_text,
         _known_subjects(session, group.id),
         date.today(),
@@ -165,7 +191,7 @@ def draft_homework_endpoint(
             }
             for candidate in candidates_items
         ]
-        found_id = check_duplicate(payload.raw_text, candidates)
+        found_id = _call_llm(check_duplicate, payload.raw_text, candidates)
         existing = next(
             (item for item in candidates_items if item.id == found_id), None
         )
