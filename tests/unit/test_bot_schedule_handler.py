@@ -308,6 +308,84 @@ async def test_non_owner_cannot_start_adding(
 
 
 @pytest.mark.anyio
+async def test_text_on_weekday_step_does_not_start_homework_draft(
+    dp, bot, session_fake, monkeypatch
+) -> None:
+    """Текст между «Добавить» и выбором дня остаётся в расписании."""
+    draft_calls: list[tuple] = []
+
+    async def fake_status(telegram_user_id: int) -> dict:
+        return GROUP_STATUS
+
+    async def fake_draft(*args, **kwargs) -> dict:
+        draft_calls.append((args, kwargs))
+        return {}
+
+    _patch(monkeypatch, get_my_group=fake_status, draft_homework=fake_draft)
+
+    await feed_callback(dp, bot, "sched_add:start", 1001)
+    await feed_message(dp, bot, "Математика", 1001)
+
+    assert draft_calls == []
+    assert session_fake.sent[-1]["text"] == "Выберите день недели:"
+    assert _buttons(session_fake.sent[-1]["reply_markup"])[0] == "sched_day:0"
+    assert await _state(dp, bot, 1001) == ScheduleStates.waiting_for_weekday.state
+
+
+@pytest.mark.anyio
+async def test_text_on_week_type_step_does_not_start_homework_draft(
+    dp, bot, session_fake, monkeypatch
+) -> None:
+    """Текст после выбора дня в biweekly просит выбрать тип недели, а не ДЗ."""
+    draft_calls: list[tuple] = []
+
+    async def fake_status(telegram_user_id: int) -> dict:
+        return BIWEEKLY_STATUS
+
+    async def fake_draft(*args, **kwargs) -> dict:
+        draft_calls.append((args, kwargs))
+        return {}
+
+    _patch(monkeypatch, get_my_group=fake_status, draft_homework=fake_draft)
+
+    await feed_callback(dp, bot, "sched_add:start", 1001)
+    await feed_callback(dp, bot, "sched_day:2", 1001)
+    await feed_message(dp, bot, "Физика", 1001)
+
+    assert draft_calls == []
+    assert session_fake.sent[-1]["text"] == (
+        "День: Среда. На какой неделе проходит предмет?"
+    )
+    assert _buttons(session_fake.sent[-1]["reply_markup"])[0] == "sched_wtype:every"
+    assert await _state(dp, bot, 1001) == ScheduleStates.waiting_for_week_type.state
+
+
+@pytest.mark.anyio
+async def test_text_on_parity_step_does_not_start_homework_draft(
+    dp, bot, session_fake, monkeypatch
+) -> None:
+    """Текст между «Режим: 2 недели» и выбором чётности не уходит в ДЗ."""
+    draft_calls: list[tuple] = []
+
+    async def fake_status(telegram_user_id: int) -> dict:
+        return GROUP_STATUS
+
+    async def fake_draft(*args, **kwargs) -> dict:
+        draft_calls.append((args, kwargs))
+        return {}
+
+    _patch(monkeypatch, get_my_group=fake_status, draft_homework=fake_draft)
+
+    await feed_callback(dp, bot, "sched_mode:biweekly", 1001)
+    await feed_message(dp, bot, "нечётная", 1001)
+
+    assert draft_calls == []
+    assert session_fake.sent[-1]["text"] == "Какая неделя идёт сейчас?"
+    assert _buttons(session_fake.sent[-1]["reply_markup"])[0] == "sched_parity:odd"
+    assert await _state(dp, bot, 1001) == ScheduleStates.waiting_for_parity.state
+
+
+@pytest.mark.anyio
 async def test_add_cancel_clears_state_and_keyboard(
     dp, bot, session_fake, monkeypatch
 ) -> None:
@@ -629,8 +707,9 @@ async def test_biweekly_add_asks_week_type(
         "sched_wtype:even",
         "sched_add:cancel",
     ]
-    # Название предмета ещё не спрашиваем: сначала тип недели.
-    assert await _state(dp, bot, 1001) is None
+    # Название предмета ещё не спрашиваем: сначала тип недели. Но состояние
+    # уже стоит, иначе текст на этом шаге ушёл бы в разбор ДЗ.
+    assert await _state(dp, bot, 1001) == ScheduleStates.waiting_for_week_type.state
 
     await feed_callback(dp, bot, "sched_wtype:even", 1001)
     assert session_fake.edits[-1]["text"] == (

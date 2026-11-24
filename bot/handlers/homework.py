@@ -354,6 +354,9 @@ async def _confirm_draft(
             # ответе черновика; иначе None — сохраняем как новое.
             draft.get("duplicate_of_id"),
             attachments=attachments,
+            # Срок мог быть подобран по расписанию: подтверждаем флаг вместе с
+            # датой, иначе бэкенд зафризит его на сегодняшней дате.
+            deadline_from_schedule=bool(draft.get("deadline_from_schedule")),
         )
     except ApiError as error:
         await _handle_callback_api_error(callback, error, "save_homework")

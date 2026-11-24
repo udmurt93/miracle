@@ -536,6 +536,45 @@ def has_parity_entries(entries: list[dict]) -> bool:
     )
 
 
+def _render_schedule_text(
+    entries: list[dict],
+    shown: int,
+    schedule_mode: str,
+    current_week_parity: str | None,
+) -> str:
+    """Текст расписания для первых `shown` слотов (без клавиатуры)."""
+    lines: list[str] = []
+    if schedule_mode == SCHEDULE_MODE_BIWEEKLY:
+        # В weekly шапки нет: режим по умолчанию не заслуживает строки.
+        lines.append(
+            SCHEDULE_BIWEEKLY_HEADER
+            + SCHEDULE_PARITY_SUFFIXES.get(current_week_parity or "", "")
+        )
+
+    if not entries:
+        lines.append(SCHEDULE_EMPTY_TEXT)
+    else:
+        for weekday, day_entries in _group_by_weekday(entries[:shown]):
+            lines.append(f"<b>{_weekday_name(weekday)}</b>")
+            for entry in day_entries:
+                # Предмет приходит из ответа бэкенда, но фактически его вводил
+                # пользователь — экранируем.
+                lines.append(
+                    f"• {_escape(entry.get('subject') or '')}"
+                    f"{_week_type_suffix(entry)}"
+                )
+
+        if shown < len(entries):
+            lines.append("")
+            lines.append(f"Показаны первые {shown} из {len(entries)}")
+
+    if schedule_mode != SCHEDULE_MODE_BIWEEKLY and has_parity_entries(entries):
+        lines.append("")
+        lines.append(SCHEDULE_PARITY_UNUSED_HINT)
+
+    return "\n".join(lines)
+
+
 def format_schedule(
     entries: list[dict],
     is_owner: bool,
@@ -559,44 +598,27 @@ def format_schedule(
     пропал дедлайн после переключения режима.
 
     Если слотов больше `limit`, показываем первые `limit` и подписываем,
-    сколько всего.
+    сколько всего. Если даже урезанный текст не влезает в лимит Telegram
+    (4096), показываем меньше слотов и обновляем подпись «Показаны первые N».
     """
     total = len(entries)
     shown = max(0, min(total, limit))
-    shown_entries = entries[:shown]
 
-    lines: list[str] = []
-    if schedule_mode == SCHEDULE_MODE_BIWEEKLY:
-        # В weekly шапки нет: режим по умолчанию не заслуживает строки.
-        lines.append(
-            SCHEDULE_BIWEEKLY_HEADER
-            + SCHEDULE_PARITY_SUFFIXES.get(current_week_parity or "", "")
+    # Урезаем по количеству символов, а не только по числу слотов: длинные
+    # названия предметов в сумме дают «Message is too long» на 4096 символах.
+    while True:
+        text = _render_schedule_text(
+            entries, shown, schedule_mode, current_week_parity
         )
+        if len(text) <= TEXT_LIMIT or shown <= 0:
+            break
+        shown -= 1
 
-    if not entries:
-        lines.append(SCHEDULE_EMPTY_TEXT)
-    else:
-        for weekday, day_entries in _group_by_weekday(shown_entries):
-            lines.append(f"<b>{_weekday_name(weekday)}</b>")
-            for entry in day_entries:
-                # Предмет приходит из ответа бэкенда, но фактически его вводил
-                # пользователь — экранируем.
-                lines.append(
-                    f"• {_escape(entry.get('subject') or '')}"
-                    f"{_week_type_suffix(entry)}"
-                )
-
-        if shown < total:
-            lines.append("")
-            lines.append(f"Показаны первые {shown} из {total}")
-
-    if schedule_mode != SCHEDULE_MODE_BIWEEKLY and has_parity_entries(entries):
-        lines.append("")
-        lines.append(SCHEDULE_PARITY_UNUSED_HINT)
+    shown_entries = entries[:shown]
 
     if not is_owner:
         # Обычный участник расписание только читает.
-        return "\n".join(lines), None
+        return text, None
 
     rows: list[list[InlineKeyboardButton]] = []
     for entry in shown_entries:
@@ -625,7 +647,7 @@ def format_schedule(
     )
     rows.extend(_schedule_mode_rows(schedule_mode))
 
-    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
+    return text, InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def _schedule_mode_rows(schedule_mode: str) -> list[list[InlineKeyboardButton]]:

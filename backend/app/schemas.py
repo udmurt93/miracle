@@ -215,6 +215,11 @@ class HomeworkConfirmRequest(BaseModel):
     description: str | None
     deadline: date | None
     duplicate_of_id: int | None = None
+    # True — срок в deadline посчитан по расписанию (черновик так его и вернул).
+    # Флаг едет обратно в confirm, чтобы сохранённое задание продолжало
+    # пересчитывать срок от даты создания для каждого участника, а не замерло
+    # на дате подтверждения. Явный срок пользователя — всегда False.
+    deadline_from_schedule: bool = False
     # Вложения, приложенные к сообщению в боте. Пустой список — обычный случай.
     # Лимит проверяется схемой (422), а не в роутере: запись не трогается вовсе.
     attachments: list[AttachmentCreate] = Field(

@@ -244,6 +244,7 @@ async def save_homework(
     deadline: str | None,
     duplicate_of_id: int | None = None,
     attachments: list[dict] | None = None,
+    deadline_from_schedule: bool = False,
 ) -> dict:
     """POST /homework — сохранить подтверждённый черновик.
 
@@ -251,6 +252,11 @@ async def save_homework(
     пользователь. `duplicate_of_id` — id уже существующего задания: если он
     передан, бэкенд вернёт его же с `is_duplicate=True` и новую запись не
     создаст.
+
+    `deadline_from_schedule` — флаг из черновика: срок посчитан по расписанию,
+    а не назван пользователем. Бэкенд хранит его вместе с заданием, чтобы срок
+    пересчитывался от даты создания по расписанию каждого участника, а не
+    замирал на дате подтверждения.
 
     `attachments` — список `{"telegram_file_id": ..., "file_type": ...}`
     (`photo`/`document`), приложенный к черновику в боте. Пустое значение
@@ -267,6 +273,7 @@ async def save_homework(
             "description": description,
             "deadline": deadline,
             "duplicate_of_id": duplicate_of_id,
+            "deadline_from_schedule": deadline_from_schedule,
             "attachments": attachments or [],
         },
     )

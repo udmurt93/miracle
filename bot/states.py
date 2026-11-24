@@ -4,8 +4,10 @@
 «Присоединиться по коду».
 `HomeworkStates` — диалог подтверждения ДЗ: `confirming` (показан предпросмотр
 с кнопками) и `waiting_for_clarification` (ждём уточнение текстом).
-`ScheduleStates` — добавление предмета в расписание: день недели уже выбран и
-лежит в данных состояния, ждём название предмета текстом.
+`ScheduleStates` — добавление предмета в расписание: `waiting_for_weekday`
+(показан выбор дня), `waiting_for_week_type` (день выбран, ждём тип недели в
+режиме «две недели»), `waiting_for_parity` (ждём выбор чётности текущей недели)
+и `waiting_for_subject` (день и тип выбраны, ждём название предмета текстом).
 `SearchStates` — `/search` без аргументов: ждём слово или фразу для поиска.
 """
 
@@ -22,6 +24,9 @@ class HomeworkStates(StatesGroup):
 
 
 class ScheduleStates(StatesGroup):
+    waiting_for_weekday = State()
+    waiting_for_week_type = State()
+    waiting_for_parity = State()
     waiting_for_subject = State()
 
 

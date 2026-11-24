@@ -49,17 +49,28 @@ def _to_homework_out(
     item: HomeworkItem,
     parsed: ParsedHomework | None = None,
     is_duplicate: bool = False,
+    deadlines: dict[int, date | None] | None = None,
 ) -> HomeworkOut:
     """Собрать ответ API из модели.
 
     needs_clarification/clarification_question не хранятся в БД, поэтому
     заполняем их из результата парсинга на POST и значениями по умолчанию на GET.
+
+    `deadlines` — карта сроков «глазами запрашивающего» (см.
+    `crud.resolve_homework_deadlines`). Для задания со сроком по расписанию в
+    колонке `deadline` лежит NULL, и без карты участник видел бы «срока нет».
+    Если карта не передана (например, в ответе на подтверждение дубликата без
+    расписания), отдаём срок как он сохранён.
     """
+    deadline = item.deadline
+    if deadlines is not None:
+        deadline = deadlines.get(item.id, item.deadline)
+
     return HomeworkOut(
         id=item.id,
         subject=item.subject.name if item.subject is not None else None,
         description=item.description,
-        deadline=item.deadline,
+        deadline=deadline,
         needs_clarification=parsed.needs_clarification if parsed is not None else False,
         clarification_question=(
             parsed.clarification_question if parsed is not None else None
@@ -149,7 +160,7 @@ def draft_homework_endpoint(
     среди существующих. Запись появляется лишь после подтверждения
     (POST /homework), поэтому мусор вроде «машина» в списке не оседает.
     """
-    _user, group = _resolve_posting_user(session, payload.telegram_user_id)
+    user, group = _resolve_posting_user(session, payload.telegram_user_id)
 
     parsed = _call_llm(
         parse_homework_text,
@@ -161,13 +172,14 @@ def draft_homework_endpoint(
 
     subject = crud.find_subject_by_name(session, group.id, parsed.subject)
 
-    # Срок без явного указания пользователя подставляем по расписанию группы.
-    # Это чистое вычисление в памяти: черновик остаётся read-only.
+    # Срок без явного указания пользователя подставляем по его активному
+    # расписанию (личное перекрывает общее). Это чистое вычисление в памяти:
+    # черновик остаётся read-only.
     deadline = parsed.deadline
     deadline_from_schedule = False
     if deadline is None and subject is not None:
         scheduled_deadline = crud.get_next_lesson_date(
-            session, group.id, subject.id
+            session, group.id, subject.id, user_id=user.id
         )
         if scheduled_deadline is not None:
             deadline = scheduled_deadline
@@ -228,7 +240,12 @@ def confirm_homework_endpoint(
         if existing is not None and existing.group_id == group.id:
             # Дубликат не перезаписывается: возвращаем существующее задание
             # с его собственными вложениями и ничего не дописываем.
-            return _to_homework_out(existing, is_duplicate=True)
+            deadlines = crud.resolve_homework_deadlines(
+                session, group.id, [existing], user_id=user.id
+            )
+            return _to_homework_out(
+                existing, is_duplicate=True, deadlines=deadlines
+            )
 
     parsed = ParsedHomework(
         subject=payload.subject,
@@ -247,10 +264,14 @@ def confirm_homework_endpoint(
         parsed,
         payload.raw_text,
         [attachment.model_dump() for attachment in payload.attachments],
+        deadline_from_schedule=payload.deadline_from_schedule,
     )
     session.commit()
     session.refresh(item)
-    return _to_homework_out(item, parsed)
+    deadlines = crud.resolve_homework_deadlines(
+        session, group.id, [item], user_id=user.id
+    )
+    return _to_homework_out(item, parsed, deadlines=deadlines)
 
 
 @router.get("", response_model=list[HomeworkOut])
@@ -260,11 +281,17 @@ def list_homework_endpoint(
     session: Session = Depends(get_db),
 ) -> list[HomeworkOut]:
     """Список заданий группы. По умолчанию без архива (просрочка > 7 дней)."""
-    _user, group = _resolve_group_for_user(session, telegram_user_id)
+    user, group = _resolve_group_for_user(session, telegram_user_id)
     items = crud.list_homework(
-        session, group.id, include_archived=include_archived
+        session,
+        group.id,
+        include_archived=include_archived,
+        user_id=user.id,
     )
-    return [_to_homework_out(item) for item in items]
+    deadlines = crud.resolve_homework_deadlines(
+        session, group.id, items, user_id=user.id
+    )
+    return [_to_homework_out(item, deadlines=deadlines) for item in items]
 
 
 # Статический путь `/search` объявлен ПЕРЕД динамическим `/{homework_id}`:
@@ -281,9 +308,12 @@ def search_homework_endpoint(
     if not q.strip():
         raise HTTPException(status_code=400, detail="Search query is empty")
 
-    _user, group = _resolve_group_for_user(session, telegram_user_id)
+    user, group = _resolve_group_for_user(session, telegram_user_id)
     items = crud.search_homework(session, group.id, q)
-    return [_to_homework_out(item) for item in items]
+    deadlines = crud.resolve_homework_deadlines(
+        session, group.id, items, user_id=user.id
+    )
+    return [_to_homework_out(item, deadlines=deadlines) for item in items]
 
 
 @router.get("/{homework_id}", response_model=HomeworkOut)
@@ -296,12 +326,15 @@ def get_homework_endpoint(
 
     Задание чужой группы неотличимо от несуществующего: 404 в обоих случаях.
     """
-    _user, group = _resolve_group_for_user(session, telegram_user_id)
+    user, group = _resolve_group_for_user(session, telegram_user_id)
 
     item = crud.get_homework_by_id(session, group.id, homework_id)
     if item is None:
         raise HTTPException(status_code=404, detail="Homework item not found")
-    return _to_homework_out(item)
+    deadlines = crud.resolve_homework_deadlines(
+        session, group.id, [item], user_id=user.id
+    )
+    return _to_homework_out(item, deadlines=deadlines)
 
 
 @router.post("/{homework_id}/toggle-completion")
@@ -310,15 +343,17 @@ def toggle_completion_endpoint(
     telegram_user_id: int,
     session: Session = Depends(get_db),
 ) -> dict[str, bool]:
-    item = session.get(HomeworkItem, homework_id)
+    """Переключить отметку выполнения своей группы.
+
+    Задание ищется вместе с группой пользователя: чужое задание неотличимо от
+    несуществующего (404). Без этой проверки любой зарегистрированный
+    пользователь мог бы отмечать/снимать чужие задания, зная id.
+    """
+    user, group = _resolve_group_for_user(session, telegram_user_id)
+
+    item = crud.get_homework_by_id(session, group.id, homework_id)
     if item is None:
         raise HTTPException(status_code=404, detail="Homework item not found")
-
-    user = session.scalar(
-        select(User).where(User.telegram_user_id == telegram_user_id)
-    )
-    if user is None:
-        raise HTTPException(status_code=404, detail="User not found")
 
     completed = crud.toggle_completion(session, item.id, user.id)
     session.commit()

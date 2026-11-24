@@ -186,8 +186,24 @@ async def test_save_homework_sends_confirmed_fields(fake_http: _Recorder) -> Non
         "description": "№5",
         "deadline": "2026-10-05",
         "duplicate_of_id": 7,
+        "deadline_from_schedule": False,
         "attachments": [],
     }
+
+
+@pytest.mark.anyio
+async def test_save_homework_sends_deadline_from_schedule_flag(
+    fake_http: _Recorder,
+) -> None:
+    """Флаг срока по расписанию передаётся на бэкенд явно."""
+    fake_http.queue(_json_response(200, {"id": 42}))
+
+    await api_client.save_homework(
+        555, "матан №5", "Математика", "№5", "2026-10-05",
+        deadline_from_schedule=True,
+    )
+
+    assert fake_http.calls[0]["kwargs"]["json"]["deadline_from_schedule"] is True
 
 
 @pytest.mark.anyio

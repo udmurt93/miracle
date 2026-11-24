@@ -1,4 +1,4 @@
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta
 
 import pytest
 from fastapi.testclient import TestClient
@@ -7,7 +7,7 @@ from sqlalchemy import func, select
 from backend.app import crud
 from backend.app.llm.parser import LLMParsingError, LLMUnavailableError
 from backend.app.llm.schemas import ParsedHomework
-from backend.app.models import Attachment, HomeworkItem, Subject
+from backend.app.models import Attachment, HomeworkItem, Subject, User
 from backend.app.routers import homework as homework_router
 from backend.app.schemas import HomeworkDraftRequest
 
@@ -374,6 +374,42 @@ def test_draft_fills_deadline_from_even_slot_in_biweekly(
     assert draft["deadline_from_schedule"] is True
 
 
+def test_draft_uses_personal_schedule_of_requesting_user(
+    owner_client, parser_calls, monkeypatch, session_factory
+) -> None:
+    """Личное расписание перекрывает общее и попадает в черновик.
+
+    Регрессия 14.2a: draft звал get_next_lesson_date без user_id, поэтому
+    личные слоты игнорировались и срок считался по общему расписанию.
+    """
+    personal_day = date.today() + timedelta(days=2)
+    group_day = date.today() + timedelta(days=4)
+    _add_schedule_slot(owner_client, weekday=group_day.weekday())
+
+    with session_factory() as session:
+        user = session.scalar(
+            select(User).where(User.telegram_user_id == OWNER_TG_ID)
+        )
+        assert user is not None and user.group_id is not None
+        subject = crud.find_subject_by_name(session, user.group_id, "Математика")
+        assert subject is not None
+        crud.upsert_schedule_entry(
+            session,
+            user.group_id,
+            personal_day.weekday(),
+            subject.id,
+            user_id=user.id,
+        )
+        session.commit()
+
+    _parser_returns_deadline(monkeypatch, None)
+
+    draft = _draft(owner_client)
+
+    assert draft["deadline"] == personal_day.isoformat()
+    assert draft["deadline_from_schedule"] is True
+
+
 # --- подтверждение: запись без LLM ---
 
 
@@ -406,6 +442,59 @@ def test_confirm_does_not_call_parser_at_all(owner_client, monkeypatch) -> None:
 
     assert created["id"] is not None
     assert created["subject"] == "Математика"
+
+
+def test_confirm_stores_deadline_from_schedule_and_list_resolves_it(
+    owner_client, parser_calls, session_factory
+) -> None:
+    """Флаг из черновика сохраняется, а срок пересчитывается в ответах API."""
+    expected = date.today() + timedelta(days=2)
+    _add_schedule_slot(owner_client, weekday=expected.weekday())
+
+    created = _confirm(owner_client, deadline=None, deadline_from_schedule=True)
+
+    assert created["deadline"] == expected.isoformat()
+    with session_factory() as session:
+        item = session.get(HomeworkItem, created["id"])
+        assert item is not None
+        assert item.deadline is None
+        assert item.deadline_from_schedule is True
+
+    listed = owner_client.get("/homework", params={"telegram_user_id": OWNER_TG_ID})
+    assert listed.status_code == 200, listed.text
+    assert listed.json()[0]["deadline"] == expected.isoformat()
+
+    single = owner_client.get(
+        f"/homework/{created['id']}", params={"telegram_user_id": OWNER_TG_ID}
+    )
+    assert single.status_code == 200, single.text
+    assert single.json()["deadline"] == expected.isoformat()
+
+
+def test_schedule_based_homework_is_archived_by_resolved_deadline(
+    owner_client, parser_calls, session_factory
+) -> None:
+    """Schedule-based задание уходит в архив по вычисленному сроку, а не висит вечно."""
+    _add_schedule_slot(owner_client, weekday=0)
+    created = _confirm(owner_client, deadline=None, deadline_from_schedule=True)
+
+    # Задание создано больше месяца назад: ближайшее занятие тоже в прошлом.
+    with session_factory() as session:
+        item = session.get(HomeworkItem, created["id"])
+        assert item is not None
+        item.created_at = datetime.now() - timedelta(days=30)
+        session.commit()
+
+    default = owner_client.get("/homework", params={"telegram_user_id": OWNER_TG_ID})
+    assert default.status_code == 200, default.text
+    assert default.json() == []
+
+    archived = owner_client.get(
+        "/homework",
+        params={"telegram_user_id": OWNER_TG_ID, "include_archived": "true"},
+    )
+    assert archived.status_code == 200, archived.text
+    assert [item["id"] for item in archived.json()] == [created["id"]]
 
 
 def test_confirm_with_duplicate_of_id_returns_existing_row(
@@ -577,6 +666,31 @@ def test_toggle_completion_endpoint(owner_client, parser_calls) -> None:
         "/homework", params={"telegram_user_id": OWNER_TG_ID}
     )
     assert listed_again.json()[0]["completed_by"] == []
+
+
+def test_toggle_completion_of_foreign_group_is_404(client) -> None:
+    """Чужое задание неотличимо от несуществующего: отметка не создаётся."""
+    client.post("/groups", json={"telegram_user_id": 900})
+    client.post("/groups", json={"telegram_user_id": 901})
+    foreign = _confirm(
+        client,
+        telegram_user_id=901,
+        subject="Математика",
+        description="Чужое задание",
+        deadline=None,
+    )
+
+    response = client.post(
+        f"/homework/{foreign['id']}/toggle-completion",
+        params={"telegram_user_id": 900},
+    )
+
+    assert response.status_code == 404, response.text
+    # Задание по-прежнему не отмечено ни у чужой группы, ни у своей.
+    foreign_list = client.get("/homework", params={"telegram_user_id": 901})
+    assert foreign_list.json()[0]["completed_by"] == []
+    own_list = client.get("/homework", params={"telegram_user_id": 900})
+    assert own_list.json() == []
 
 
 def test_toggle_unknown_homework_returns_404(owner_client) -> None:

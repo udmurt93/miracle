@@ -561,13 +561,18 @@ def _join_table_rows(rows: Iterable[Iterable[str]]) -> str:
 
 
 def _decode_csv(file_bytes: bytes) -> str:
-    """utf-8-sig, затем cp1251 — так выглядят реальные Excel-CSV на Windows."""
+    """utf-8-sig, затем cp1251 — так выглядят реальные Excel-CSV на Windows.
+
+    Если не подошла ни одна кодировка, декодируем utf-8 с заменой битых байтов:
+    показать расписание с «�» в одном слове лучше, чем отклонить весь файл
+    (и получить необработанный ValueError при подключении импорта).
+    """
     for encoding in ("utf-8-sig", "cp1251"):
         try:
             return file_bytes.decode(encoding)
         except UnicodeDecodeError:
             continue
-    raise ValueError("CSV cannot be decoded as utf-8 or cp1251")
+    return file_bytes.decode("utf-8", errors="replace")
 
 
 def _detect_csv_delimiter(text: str) -> str:

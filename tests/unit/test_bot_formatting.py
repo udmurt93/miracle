@@ -597,6 +597,19 @@ def test_schedule_limit_truncates_and_shows_counter() -> None:
     assert len(keyboard.inline_keyboard) == 4
 
 
+def test_schedule_text_respects_telegram_limit() -> None:
+    """Длинные названия не должны давать «Message is too long» (4096)."""
+    entries = [_slot(index, index % 7, "М" * 200) for index in range(40)]
+
+    text, keyboard = format_schedule(entries, is_owner=True)
+
+    assert len(text) <= TEXT_LIMIT
+    assert "Показаны первые" in text
+    # Часть слотов скрыта, и кнопки удаления есть только у показанных.
+    delete_buttons = keyboard.inline_keyboard[:-2]
+    assert 0 < len(delete_buttons) < len(entries)
+
+
 def test_schedule_unknown_weekday_rendered_as_is() -> None:
     """Битые данные не роняют форматтер: день показываем как пришёл."""
     text, _ = format_schedule([_slot(1, 9, "Математика")], is_owner=False)

@@ -118,6 +118,7 @@ def draft_and_save(monkeypatch):
         deadline,
         duplicate_of_id=None,
         attachments=None,
+        deadline_from_schedule=False,
     ):
         save_calls.append(
             (
@@ -128,6 +129,7 @@ def draft_and_save(monkeypatch):
                 deadline,
                 duplicate_of_id,
                 list(attachments or []),
+                deadline_from_schedule,
             )
         )
         return SAVED
@@ -231,7 +233,16 @@ async def test_confirm_saves_draft_fields_and_clears_state(
     )
 
     assert save_calls == [
-        (2005, "матан №5", "Математика", "№5, стр. 12", "2026-10-05", None, [])
+        (
+            2005,
+            "матан №5",
+            "Математика",
+            "№5, стр. 12",
+            "2026-10-05",
+            None,
+            [],
+            False,
+        )
     ]
     assert await _state(dp, bot, 2005) is None
     assert (
@@ -240,6 +251,26 @@ async def test_confirm_saves_draft_fields_and_clears_state(
     )
     # Кнопки подтверждения убираются: нажать «Всё верно» второй раз не на что.
     assert session_fake.edits[-1]["reply_markup"].inline_keyboard == []
+
+
+@pytest.mark.anyio
+async def test_confirm_sends_deadline_from_schedule_flag(
+    dp, bot, session_fake, draft_and_save, monkeypatch
+) -> None:
+    """Флаг «срок по расписанию» едет обратно в confirm, а не теряется."""
+    _draft_calls, save_calls = draft_and_save
+
+    async def fake_draft(*args, **kwargs) -> dict:
+        return {**DRAFT, "deadline_from_schedule": True}
+
+    _patch(monkeypatch, draft_homework=fake_draft)
+
+    await feed_message(dp, bot, "матан №5", 2006)
+    await feed_callback(
+        dp, bot, "hw:confirm", 2006, message_id=_draft_message_id(session_fake)
+    )
+
+    assert save_calls[0][7] is True
 
 
 @pytest.mark.anyio

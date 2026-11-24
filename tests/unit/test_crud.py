@@ -1531,6 +1531,38 @@ def test_bulk_save_schedule_append_and_replace_are_scoped(session: Session) -> N
     assert len(crud.list_schedule(session, group.id)) == 1
 
 
+def test_bulk_save_schedule_collapses_duplicates_inside_one_batch(
+    session: Session,
+) -> None:
+    """Два одинаковых слота в одной пачке — один слот, а не IntegrityError."""
+    group, student, _other = _group_with_two_students(session)
+    math = crud.get_or_create_subject(session, group, "Математика")
+    assert math is not None
+
+    saved = crud.bulk_save_schedule(
+        session,
+        group.id,
+        [
+            (1, math.id, crud.WEEK_TYPE_EVERY),
+            (1, math.id, crud.WEEK_TYPE_EVERY),
+        ],
+        user_id=student.id,
+        replace=True,
+    )
+
+    assert [(entry.weekday, entry.week_type) for entry in saved] == [
+        (1, crud.WEEK_TYPE_EVERY)
+    ]
+    assert (
+        session.scalar(
+            select(func.count())
+            .select_from(ScheduleEntry)
+            .where(ScheduleEntry.user_id == student.id)
+        )
+        == 1
+    )
+
+
 def test_bulk_save_schedule_validates_week_types_before_writing(
     session: Session,
 ) -> None:

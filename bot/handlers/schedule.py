@@ -301,6 +301,10 @@ async def handle_add_start(callback: CallbackQuery, state: FSMContext) -> None:
     # Режим запоминаем на входе: от него зависит, спросить ли тип недели после
     # выбора дня. Перечитывать статус на следующем шаге незачем.
     await state.update_data(schedule_mode=_group_schedule_mode(group))
+    # Состояние ставим сразу после кнопки «Добавить»: иначе текст, присланный
+    # до выбора дня, попал бы в homework-хендлер (он ловит StateFilter(None))
+    # и запустил разбор домашнего задания вместо расписания.
+    await state.set_state(ScheduleStates.waiting_for_weekday)
 
     await callback.message.edit_text(
         WEEKDAY_PROMPT_TEXT,
@@ -330,8 +334,10 @@ async def handle_weekday_chosen(callback: CallbackQuery, state: FSMContext) -> N
 
     if schedule_mode == SCHEDULE_MODE_BIWEEKLY:
         # Тип недели — отдельный шаг: без него «физра по чётным» неотличима от
-        # обычной пары. Состояние пока не ставим: следующее действие — кнопка.
+        # обычной пары. Состояние ставим, чтобы свободный текст на этом шаге
+        # не ушёл в разбор ДЗ.
         await state.update_data(week_type=None)
+        await state.set_state(ScheduleStates.waiting_for_week_type)
         await callback.message.edit_text(
             WEEK_TYPE_PROMPT_TEMPLATE.format(day=WEEKDAY_NAMES[weekday]),
             reply_markup=schedule_week_type_keyboard(),
@@ -381,6 +387,40 @@ async def handle_week_type_chosen(
     await callback.answer()
 
 
+@router.message(
+    F.chat.type == ChatType.PRIVATE,
+    StateFilter(ScheduleStates.waiting_for_weekday),
+    F.text,
+    _is_not_command,
+)
+async def handle_weekday_step_text(message: Message) -> None:
+    """Текст на шаге выбора дня: напомнить про кнопки, а не разбирать ДЗ."""
+    await message.answer(
+        WEEKDAY_PROMPT_TEXT, reply_markup=schedule_weekday_keyboard()
+    )
+
+
+@router.message(
+    F.chat.type == ChatType.PRIVATE,
+    StateFilter(ScheduleStates.waiting_for_week_type),
+    F.text,
+    _is_not_command,
+)
+async def handle_week_type_step_text(message: Message, state: FSMContext) -> None:
+    """Текст на шаге выбора типа недели: напомнить про кнопки."""
+    data = await state.get_data()
+    weekday = data.get("weekday")
+    if not isinstance(weekday, int) or not 0 <= weekday < len(WEEKDAY_NAMES):
+        await state.clear()
+        await message.answer(MISSING_WEEKDAY_TEXT)
+        return
+
+    await message.answer(
+        WEEK_TYPE_PROMPT_TEMPLATE.format(day=WEEKDAY_NAMES[weekday]),
+        reply_markup=schedule_week_type_keyboard(),
+    )
+
+
 @router.callback_query(F.data == "sched_add:cancel")
 async def handle_add_cancel(callback: CallbackQuery, state: FSMContext) -> None:
     """Отменить добавление предмета (или выбор режима) и убрать клавиатуру."""
@@ -395,7 +435,7 @@ async def handle_add_cancel(callback: CallbackQuery, state: FSMContext) -> None:
 
 
 @router.callback_query(F.data == "sched_mode:biweekly")
-async def handle_mode_biweekly(callback: CallbackQuery) -> None:
+async def handle_mode_biweekly(callback: CallbackQuery, state: FSMContext) -> None:
     """Включить «две недели»: сначала спрашиваем, какая неделя идёт сейчас."""
     try:
         group = await api_client.get_my_group(callback.from_user.id)
@@ -415,6 +455,8 @@ async def handle_mode_biweekly(callback: CallbackQuery) -> None:
         await callback.answer(OWNER_ONLY_TEXT, show_alert=True)
         return
 
+    # Пока ждём выбора чётности, свободный текст не должен уходить в разбор ДЗ.
+    await state.set_state(ScheduleStates.waiting_for_parity)
     await callback.message.edit_text(
         PARITY_PROMPT_TEXT,
         reply_markup=schedule_parity_keyboard(),
@@ -422,8 +464,21 @@ async def handle_mode_biweekly(callback: CallbackQuery) -> None:
     await callback.answer()
 
 
+@router.message(
+    F.chat.type == ChatType.PRIVATE,
+    StateFilter(ScheduleStates.waiting_for_parity),
+    F.text,
+    _is_not_command,
+)
+async def handle_parity_step_text(message: Message) -> None:
+    """Текст на шаге выбора чётности: напомнить про кнопки."""
+    await message.answer(
+        PARITY_PROMPT_TEXT, reply_markup=schedule_parity_keyboard()
+    )
+
+
 @router.callback_query(F.data.startswith("sched_parity:"))
-async def handle_parity_chosen(callback: CallbackQuery) -> None:
+async def handle_parity_chosen(callback: CallbackQuery, state: FSMContext) -> None:
     """Включить «две недели» с выбранной чётностью текущей недели."""
     parity = callback.data.split(":", 1)[1]
     if parity not in (PARITY_ODD, PARITY_EVEN):
@@ -438,6 +493,7 @@ async def handle_parity_chosen(callback: CallbackQuery) -> None:
         )
     except ApiError as error:
         _log_api_error(error, "set_schedule_mode")
+        await state.clear()
         if error.status_code == 403:
             await callback.answer(OWNER_ONLY_TEXT, show_alert=True)
         else:
@@ -445,9 +501,11 @@ async def handle_parity_chosen(callback: CallbackQuery) -> None:
         return
     except (httpx.ConnectError, httpx.TimeoutException) as error:
         logger.warning("Backend unavailable on set_schedule_mode: %s", error)
+        await state.clear()
         await callback.answer(SERVICE_UNAVAILABLE_TEXT, show_alert=True)
         return
 
+    await state.clear()
     try:
         entries = await api_client.list_schedule(callback.from_user.id)
     except ApiError as error:
@@ -475,7 +533,7 @@ async def handle_parity_chosen(callback: CallbackQuery) -> None:
 
 
 @router.callback_query(F.data == "sched_mode:weekly")
-async def handle_mode_weekly(callback: CallbackQuery) -> None:
+async def handle_mode_weekly(callback: CallbackQuery, state: FSMContext) -> None:
     """Вернуть режим одной недели.
 
     Слоты `odd`/`even` при этом не удаляются (решение 13.1), поэтому в
@@ -498,6 +556,8 @@ async def handle_mode_weekly(callback: CallbackQuery) -> None:
         await callback.answer(SERVICE_UNAVAILABLE_TEXT, show_alert=True)
         return
 
+    # Незавершённый выбор чётности больше не актуален: режим уже переключён.
+    await state.clear()
     try:
         entries = await api_client.list_schedule(callback.from_user.id)
     except ApiError as error:

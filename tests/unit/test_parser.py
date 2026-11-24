@@ -946,6 +946,15 @@ def test_extract_csv_cp1251() -> None:
     assert table == "День | Предмет\nВторник | История"
 
 
+def test_extract_csv_unknown_encoding_does_not_crash() -> None:
+    """Неизвестная кодировка не должна ронять импорт: битые байты заменяются."""
+    # 0x98 не определён ни в utf-8, ни в cp1251 — раньше здесь был ValueError.
+    table = extract_text_from_table(b"\x98 abc", "schedule.csv")
+
+    assert "abc" in table
+    assert "�" in table
+
+
 def test_extract_xlsx_reads_shared_strings_inline_and_numbers() -> None:
     rows_xml = (
         '<row r="1">'

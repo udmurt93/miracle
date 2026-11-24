@@ -195,6 +195,22 @@ def test_owner_cannot_delete_entry_of_another_group(client) -> None:
     ]
 
 
+def test_get_schedule_is_scoped_to_requesting_users_group(client) -> None:
+    """GET /schedule не перетекает между группами."""
+    _create_group(client, 1001)
+    _create_group(client, 3001)
+    own_id = _add_entry(client, 1001, weekday=0, subject="Математика").json()["id"]
+    _add_entry(client, 3001, weekday=1, subject="Физика")
+
+    own = _list_entries(client, 1001)
+    foreign = _list_entries(client, 3001)
+
+    assert own.status_code == 200, own.text
+    assert [entry["id"] for entry in own.json()] == [own_id]
+    assert [entry["subject"] for entry in own.json()] == ["Математика"]
+    assert [entry["subject"] for entry in foreign.json()] == ["Физика"]
+
+
 def test_user_without_group_gets_404_on_all_schedule_endpoints(client) -> None:
     client.post("/users/register", json={"telegram_user_id": 4001})
 

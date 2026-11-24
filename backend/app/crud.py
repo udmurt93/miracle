@@ -907,33 +907,69 @@ def list_homework(
     group_id: int,
     include_archived: bool = False,
     today: date | None = None,
+    user_id: int | None = None,
 ) -> list[HomeworkItem]:
-    """Задания группы: по имени предмета, затем по дедлайну (NULLS LAST), затем по created_at.
+    """Задания группы: по имени предмета, затем по действующему сроку, затем по created_at.
 
     По умолчанию архив скрыт: остаются задания без срока и те, чей дедлайн
     прошёл не более ARCHIVED_GRACE_DAYS дней назад. include_archived=True
     возвращает всё без фильтра по дате. Дата отсчёта инъектируется (`today`),
     чтобы тесты не зависели от календаря.
+
+    `user_id` — чей взгляд на сроки: у задания со сроком по расписанию
+    (`deadline_from_schedule`) колонка `deadline` пуста, и настоящий срок
+    считается от даты создания по активному расписанию участника. Без
+    `user_id` фильтр работает только по явному сроку (старое поведение),
+    с ним — по действующему сроку, и schedule-based задания тоже уходят в
+    архив, как только срок прошёл больше чем ARCHIVED_GRACE_DAYS дней назад.
     """
     stmt = (
         select(HomeworkItem)
-        .options(selectinload(HomeworkItem.attachments))
+        .options(
+            joinedload(HomeworkItem.subject),
+            selectinload(HomeworkItem.attachments),
+        )
         .outerjoin(Subject, HomeworkItem.subject_id == Subject.id)
         .where(HomeworkItem.group_id == group_id)
     )
-    if not include_archived:
-        base_day = today if today is not None else date.today()
-        cutoff = base_day - timedelta(days=ARCHIVED_GRACE_DAYS)
-        # `deadline IS NULL` обязателен: задание без срока не бывает просроченным.
-        stmt = stmt.where(
-            or_(HomeworkItem.deadline.is_(None), HomeworkItem.deadline >= cutoff)
+
+    base_day = today if today is not None else date.today()
+    cutoff = base_day - timedelta(days=ARCHIVED_GRACE_DAYS)
+
+    if user_id is None:
+        if not include_archived:
+            # `deadline IS NULL` обязателен: задание без срока не бывает просроченным.
+            stmt = stmt.where(
+                or_(HomeworkItem.deadline.is_(None), HomeworkItem.deadline >= cutoff)
+            )
+        stmt = stmt.order_by(
+            Subject.name.asc().nulls_last(),
+            HomeworkItem.deadline.asc().nulls_last(),
+            HomeworkItem.created_at.asc(),
         )
-    stmt = stmt.order_by(
-        Subject.name.asc().nulls_last(),
-        HomeworkItem.deadline.asc().nulls_last(),
-        HomeworkItem.created_at.asc(),
+        return list(session.scalars(stmt).all())
+
+    items = list(session.scalars(stmt).all())
+    deadlines = resolve_homework_deadlines(session, group_id, items, user_id=user_id)
+
+    if not include_archived:
+        items = [
+            item
+            for item in items
+            if deadlines.get(item.id) is None or deadlines[item.id] >= cutoff
+        ]
+
+    # Сортировка в Python: действующий срок знает только карта, а в SQL лежит
+    # NULL для schedule-based заданий (иначе они всегда висели бы в конце).
+    items.sort(
+        key=lambda item: (
+            item.subject is None,
+            item.subject.name if item.subject is not None else "",
+            deadlines.get(item.id) or date.max,
+            item.created_at or datetime.min,
+        )
     )
-    return list(session.scalars(stmt).all())
+    return items
 
 
 def _normalize_search_text(text: str) -> str:
