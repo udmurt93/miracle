@@ -279,6 +279,48 @@ async def test_save_homework_propagates_403(fake_http: _Recorder) -> None:
 
 
 @pytest.mark.anyio
+async def test_download_attachment_returns_bytes_and_mime(
+    fake_http: _Recorder,
+) -> None:
+    fake_http.queue(
+        httpx.Response(
+            200,
+            content=b"%PDF-1.4",
+            headers={"content-type": "application/pdf; charset=binary"},
+        )
+    )
+
+    result = await api_client.download_attachment(telegram_user_id=555, attachment_id=9)
+
+    assert result == (b"%PDF-1.4", "application/pdf")
+    call = fake_http.calls[0]
+    assert call["method"] == "GET"
+    assert call["url"] == "/attachments/9"
+    assert call["kwargs"]["params"] == {"telegram_user_id": 555}
+
+
+@pytest.mark.anyio
+async def test_download_attachment_returns_none_on_404(
+    fake_http: _Recorder,
+) -> None:
+    fake_http.queue(_json_response(404, {"detail": "Attachment not found"}))
+
+    result = await api_client.download_attachment(555, 9)
+
+    assert result is None
+
+
+@pytest.mark.anyio
+async def test_download_attachment_propagates_500(fake_http: _Recorder) -> None:
+    fake_http.queue(_json_response(500, {"detail": "boom"}))
+
+    with pytest.raises(ApiError) as error:
+        await api_client.download_attachment(555, 9)
+
+    assert error.value.status_code == 500
+
+
+@pytest.mark.anyio
 async def test_get_homework_returns_item_with_attachments(
     fake_http: _Recorder,
 ) -> None:

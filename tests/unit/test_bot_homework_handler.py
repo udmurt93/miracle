@@ -9,6 +9,8 @@
 
 from __future__ import annotations
 
+import base64
+
 import httpx
 import pytest
 from aiogram.fsm.storage.base import StorageKey
@@ -1075,6 +1077,161 @@ async def test_files_button_backend_error_shows_generic_alert(
 
     assert "Сервис временно недоступен" in session_fake.answered[-1]["text"]
     assert session_fake.answered[-1]["show_alert"] is True
+
+
+# --- вложения из Mini App (Шаг 16) ---
+
+
+@pytest.mark.anyio
+async def test_confirm_sends_file_base64_when_download_succeeds(
+    dp, bot, session_fake, draft_and_save, monkeypatch
+) -> None:
+    """Байты, скачанные из Telegram, уходят на бэкенд вместе с file_id."""
+    _draft_calls, save_calls = draft_and_save
+    user_id = 2070
+    payload = b"\x89PNG\r\n\x1a\nfake"
+
+    async def fake_download(_bot, file_id: str) -> bytes:
+        assert file_id == "photo-file-id"
+        return payload
+
+    monkeypatch.setattr(
+        "bot.handlers.homework._download_attachment_bytes", fake_download
+    )
+
+    await feed_message(
+        dp, bot, None, user_id, photo=photo_sizes(), caption="матан №5"
+    )
+    preview_id = _draft_message_id(session_fake)
+
+    await feed_callback(
+        dp, bot, "hw:confirm", user_id, update_id=3, message_id=preview_id
+    )
+
+    attachment = save_calls[0][6][0]
+    assert attachment["telegram_file_id"] == "photo-file-id"
+    assert attachment["file_type"] == "photo"
+    assert base64.b64decode(attachment["file_base64"]) == payload
+    assert attachment["mime_type"] == "image/jpeg"
+
+
+@pytest.mark.anyio
+async def test_confirm_falls_back_to_file_id_when_download_fails(
+    dp, bot, session_fake, draft_and_save, monkeypatch
+) -> None:
+    """Сбой скачивания не роняет сохранение: остаётся только file_id."""
+    _draft_calls, save_calls = draft_and_save
+    user_id = 2071
+
+    async def fake_download(_bot, _file_id: str) -> bytes:
+        raise RuntimeError("network is down")
+
+    monkeypatch.setattr(
+        "bot.handlers.homework._download_attachment_bytes", fake_download
+    )
+
+    await feed_message(
+        dp, bot, None, user_id, photo=photo_sizes(), caption="матан №5"
+    )
+    preview_id = _draft_message_id(session_fake)
+
+    await feed_callback(
+        dp, bot, "hw:confirm", user_id, update_id=3, message_id=preview_id
+    )
+
+    assert save_calls[0][6] == [PHOTO_ATTACHMENT]
+    # Задание всё равно сохранено.
+    assert "Записал" in session_fake.edits[-1]["text"]
+
+
+@pytest.mark.anyio
+async def test_confirm_does_not_download_unsupported_document_type(
+    dp, bot, session_fake, draft_and_save, monkeypatch
+) -> None:
+    """Формат вне белого списка не скачиваем: остаётся file_id, задание цело."""
+    _draft_calls, save_calls = draft_and_save
+    user_id = 2072
+    downloads: list[str] = []
+
+    async def fake_download(_bot, file_id: str) -> bytes:
+        downloads.append(file_id)
+        return b"data"
+
+    monkeypatch.setattr(
+        "bot.handlers.homework._download_attachment_bytes", fake_download
+    )
+
+    archive = document_object(file_name="archive.rar")
+    archive["mime_type"] = "application/x-rar-compressed"
+
+    await feed_message(
+        dp, bot, None, user_id, document=archive, caption="матан №5"
+    )
+    preview_id = _draft_message_id(session_fake)
+
+    await feed_callback(
+        dp, bot, "hw:confirm", user_id, update_id=3, message_id=preview_id
+    )
+
+    assert downloads == []
+    assert save_calls[0][6] == [
+        {"telegram_file_id": "document-file-id", "file_type": "document"}
+    ]
+
+
+@pytest.mark.anyio
+async def test_files_button_downloads_server_stored_attachments(
+    dp, bot, session_fake, monkeypatch
+) -> None:
+    """Вложение без file_id скачивается с бэкенда и уходит BufferedInputFile."""
+    calls: list[tuple[int, int]] = []
+
+    async def fake_get(_user_id: int, homework_id: int):
+        return {
+            "id": homework_id,
+            "attachments": [
+                {
+                    "id": 11,
+                    "telegram_file_id": None,
+                    "file_type": "photo",
+                    "mime_type": "image/png",
+                    "download_url": "/attachments/11",
+                },
+                {
+                    "id": 12,
+                    "telegram_file_id": None,
+                    "file_type": "document",
+                    "mime_type": "application/pdf",
+                    "download_url": "/attachments/12",
+                },
+            ],
+        }
+
+    async def fake_download(user_id: int, attachment_id: int):
+        calls.append((user_id, attachment_id))
+        if attachment_id == 11:
+            return b"png-bytes", "image/png"
+        return b"%PDF-1.4", "application/pdf"
+
+    _patch(
+        monkeypatch,
+        get_homework=fake_get,
+        download_attachment=fake_download,
+    )
+
+    await feed_callback(dp, bot, "files:7", 2072)
+
+    assert calls == [(2072, 11), (2072, 12)]
+    media = [
+        entry
+        for entry in session_fake.sent
+        if entry["method"] in ("SendPhoto", "SendDocument")
+    ]
+    assert [entry["method"] for entry in media] == ["SendPhoto", "SendDocument"]
+    assert media[0]["file_id"].data == b"png-bytes"
+    assert media[0]["file_id"].filename == "attachment-11.png"
+    assert media[1]["file_id"].data == b"%PDF-1.4"
+    assert media[1]["file_id"].filename == "attachment-12.pdf"
 
 
 # --- список ---

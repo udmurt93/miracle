@@ -293,6 +293,32 @@ async def save_homework(
     return response.json()
 
 
+async def download_attachment(
+    telegram_user_id: int, attachment_id: int
+) -> tuple[bytes, str | None] | None:
+    """GET /attachments/{id} — байты файла и его MIME.
+
+    None — вложения нет или оно недоступно этому пользователю (404: чужая
+    группа, старое вложение без файла, файл удалён с диска). Остальные
+    не-2xx ответы поднимаются как `ApiError`: это настоящий сбой, а не
+    «файла нет».
+    """
+    response = await _request(
+        "GET",
+        f"/attachments/{attachment_id}",
+        params={"telegram_user_id": telegram_user_id},
+        allowed_statuses=(404,),
+    )
+    if response.status_code == 404:
+        return None
+
+    mime_type = response.headers.get("content-type")
+    if mime_type:
+        # Убираем параметры вроде `; charset=utf-8`.
+        mime_type = mime_type.split(";", 1)[0].strip() or None
+    return response.content, mime_type
+
+
 async def get_homework(telegram_user_id: int, homework_id: int) -> dict | None:
     """GET /homework/{id} — одно задание со вложениями; None, если его нет.
 

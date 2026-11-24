@@ -35,7 +35,10 @@ FSM (`SearchStates.waiting_for_query`), чтобы запрос можно бы�
 
 from __future__ import annotations
 
+import base64
+import io
 import logging
+import mimetypes
 
 import httpx
 from aiogram import F, Router
@@ -43,7 +46,12 @@ from aiogram.enums import ChatAction, ChatType
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, CommandObject, StateFilter
 from aiogram.fsm.context import FSMContext
-from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message
+from aiogram.types import (
+    BufferedInputFile,
+    CallbackQuery,
+    InlineKeyboardMarkup,
+    Message,
+)
 
 from bot import api_client
 from bot.api_client import ApiError
@@ -91,6 +99,44 @@ MAX_ATTACHMENTS = 5
 # 20 МБ — предел Bot API на скачивание файла ботом; файлы больше лимита
 # Telegram всё равно не отдаст, поэтому отклоняем их сразу, а не после 422.
 MAX_ATTACHMENT_SIZE = 20 * 1024 * 1024
+# Потолок серверного хранилища (настройка бэкенда MAX_ATTACHMENT_BYTES).
+# Файл больше него не отправляем базой64: бэкенд всё равно ответит 413, а
+# сохранение задания при этом не должно падать — остаётся telegram_file_id.
+MAX_STORED_ATTACHMENT_SIZE = 10 * 1024 * 1024
+
+# Форматы, которые принимает серверное хранилище (совпадает с белым списком
+# backend/app/storage.py). Неподдерживаемый формат бот даже не скачивает:
+# иначе бэкенд отклонил бы ВСЁ задание с 400, хотя раньше такой документ
+# спокойно жил в Telegram по file_id.
+STORABLE_EXTENSIONS = frozenset(
+    {
+        ".jpg",
+        ".jpeg",
+        ".png",
+        ".webp",
+        ".pdf",
+        ".docx",
+        ".xlsx",
+        ".pptx",
+        ".csv",
+        ".txt",
+        ".zip",
+    }
+)
+STORABLE_MIME_TYPES = frozenset(
+    {
+        "image/jpeg",
+        "image/png",
+        "image/webp",
+        "application/pdf",
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "text/csv",
+        "text/plain",
+        "application/zip",
+    }
+)
 
 ATTACHMENT_TOO_LARGE_TEXT = "Файл слишком большой (максимум 20 МБ)."
 ATTACHMENTS_LIMIT_TEXT = "К одному заданию можно прикрепить не более 5 файлов."
@@ -225,9 +271,14 @@ def _extract_attachment(message: Message) -> tuple[dict | None, str | None]:
     if message.photo:
         candidate = message.photo[-1]
         file_type = "photo"
+        # Telegram всегда сжимает обычные фото в JPEG.
+        mime_type = "image/jpeg"
+        file_name = None
     elif message.document:
         candidate = message.document
         file_type = "document"
+        mime_type = getattr(candidate, "mime_type", None)
+        file_name = getattr(candidate, "file_name", None)
     else:
         # Ни фото, ни документа (стикер, голосовое и т.п.).
         return None, None
@@ -236,7 +287,14 @@ def _extract_attachment(message: Message) -> tuple[dict | None, str | None]:
     if file_size is not None and file_size > MAX_ATTACHMENT_SIZE:
         return None, ATTACHMENT_TOO_LARGE_TEXT
 
-    return {"telegram_file_id": candidate.file_id, "file_type": file_type}, None
+    return {
+        "telegram_file_id": candidate.file_id,
+        "file_type": file_type,
+        # mime и имя нужны, если бот скачает байты для серверного хранилища:
+        # по ним бэкенд проверит белый список форматов.
+        "mime_type": mime_type,
+        "file_name": file_name,
+    }, None
 
 
 async def _start_draft(
@@ -340,6 +398,102 @@ async def _refresh_draft_preview(
     return draft_message_id
 
 
+async def _download_attachment_bytes(bot, file_id: str) -> bytes:
+    """Скачать файл из Telegram в память.
+
+    Отдельная функция — единственная точка скачивания вложений ДЗ здесь:
+    тесты подменяют её, поэтому ни один тест не ходит в сеть Telegram.
+    """
+    buffer = io.BytesIO()
+    await bot.download(file_id, destination=buffer)
+    return buffer.getvalue()
+
+
+def _attachment_filename(attachment: dict, mime_type: str | None) -> str:
+    """Безопасное имя файла для BufferedInputFile."""
+    extension = mimetypes.guess_extension(mime_type or "") or ""
+    # mimetypes на некоторых системах отдаёт .jpe вместо привычного .jpg.
+    if extension == ".jpe":
+        extension = ".jpg"
+    if not extension and attachment.get("file_type") == "photo":
+        extension = ".jpg"
+    return f"attachment-{attachment.get('id', 'file')}{extension}"
+
+
+def _is_storable_attachment(attachment: dict) -> bool:
+    """Может ли бэкенд принять этот файл в серверное хранилище.
+
+    Фото Telegram — всегда JPEG. У документа смотрим расширение и mime:
+    достаточно одного совпадения с белым списком.
+    """
+    if attachment.get("file_type") == "photo":
+        return True
+
+    file_name = (attachment.get("file_name") or "").lower()
+    extension = ""
+    if "." in file_name:
+        extension = "." + file_name.rsplit(".", 1)[1]
+    mime_type = (attachment.get("mime_type") or "").split(";", 1)[0].strip().lower()
+    return (
+        extension in STORABLE_EXTENSIONS
+        or mime_type in STORABLE_MIME_TYPES
+    )
+
+
+async def _prepare_attachments_for_save(bot, attachments: list[dict]) -> list[dict]:
+    """Дополнить вложения черновика содержимым для серверного хранилища.
+
+    Telegram `file_id` остаётся в payload в любом случае. Если байты удалось
+    скачать и файл не больше лимита хранилища — добавляем `file_base64` с
+    `mime_type`/`filename`, чтобы файл из бота был виден и в Mini App.
+
+    Любая ошибка скачивания (сеть, лимит Bot API, отсутствие файла) — это
+    graceful fallback: отправляем только `file_id`, сохранение задания не
+    должно падать из-за вложения.
+    """
+    prepared: list[dict] = []
+    for attachment in attachments:
+        payload = {
+            "telegram_file_id": attachment.get("telegram_file_id"),
+            "file_type": attachment.get("file_type"),
+        }
+        file_id = attachment.get("telegram_file_id")
+        if not file_id:
+            prepared.append(payload)
+            continue
+        if not _is_storable_attachment(attachment):
+            prepared.append(payload)
+            continue
+
+        try:
+            data = await _download_attachment_bytes(bot, file_id)
+        except Exception:  # noqa: BLE001 — любое падение скачивания не критично
+            logger.warning(
+                "Failed to download attachment %s, saving file_id only",
+                file_id,
+                exc_info=True,
+            )
+            prepared.append(payload)
+            continue
+
+        if not data or len(data) > MAX_STORED_ATTACHMENT_SIZE:
+            logger.warning(
+                "Attachment %s is empty or too large for server storage, "
+                "saving file_id only",
+                file_id,
+            )
+            prepared.append(payload)
+            continue
+
+        payload["file_base64"] = base64.b64encode(data).decode("ascii")
+        if attachment.get("mime_type"):
+            payload["mime_type"] = attachment["mime_type"]
+        if attachment.get("file_name"):
+            payload["filename"] = attachment["file_name"]
+        prepared.append(payload)
+    return prepared
+
+
 async def _confirm_draft(
     callback: CallbackQuery,
     state: FSMContext,
@@ -352,6 +506,11 @@ async def _confirm_draft(
     При ошибке состояние НЕ сбрасывается: предпросмотр и кнопки остаются на
     месте, поэтому «Всё верно» можно нажать ещё раз.
     """
+    # Скачиваем файлы до запроса: если это не удалось, задание всё равно
+    # сохранится с telegram_file_id (см. _prepare_attachments_for_save).
+    prepared_attachments = await _prepare_attachments_for_save(
+        callback.message.bot, attachments
+    )
     try:
         result = await api_client.save_homework(
             callback.from_user.id,
@@ -364,7 +523,7 @@ async def _confirm_draft(
             # существующую запись. Остальные сценарии сохраняют прежний
             # идемпотентный контракт.
             None if draft.get("is_duplicate") else draft.get("duplicate_of_id"),
-            attachments=attachments,
+            attachments=prepared_attachments,
             # Срок мог быть подобран по расписанию: подтверждаем флаг вместе с
             # датой, иначе бэкенд зафризит его на сегодняшней дате.
             deadline_from_schedule=bool(draft.get("deadline_from_schedule")),
@@ -737,11 +896,12 @@ async def handle_homework_callback(callback: CallbackQuery, state: FSMContext) -
 
 @router.callback_query(F.data.startswith("files:"))
 async def handle_files(callback: CallbackQuery) -> None:
-    """Показать вложения задания: отправляем файлы в чат по `file_id`.
+    """Показать вложения задания.
 
-    Бэкенд хранит только Telegram `file_id`, поэтому «скачать» файл означает
-    попросить Telegram прислать его повторно — `answer_photo`/`answer_document`
-    по id дают ровно тот файл, который приложил автор задания.
+    Вложение из Telegram отправляем по `file_id` — Telegram сам пришлёт
+    ровно тот файл, который приложил автор. Файл, загруженный из Mini App,
+    `file_id` не имеет: его байты скачиваем с бэкенда и отправляем
+    `BufferedInputFile`.
     """
     homework_id = int(callback.data.split(":", 1)[1])
     try:
@@ -766,12 +926,38 @@ async def handle_files(callback: CallbackQuery) -> None:
 
     for attachment in attachments:
         file_id = attachment.get("telegram_file_id")
-        if not file_id:
+        if file_id:
+            if attachment.get("file_type") == "photo":
+                await callback.message.answer_photo(file_id)
+            else:
+                await callback.message.answer_document(file_id)
             continue
-        if attachment.get("file_type") == "photo":
-            await callback.message.answer_photo(file_id)
+
+        # Файл живёт только на сервере (загружен через Mini App).
+        try:
+            downloaded = await api_client.download_attachment(
+                callback.from_user.id, attachment["id"]
+            )
+        except ApiError as error:
+            _log_api_error(error, "download_attachment")
+            continue
+        except (httpx.ConnectError, httpx.TimeoutException) as error:
+            logger.warning("Backend unavailable on download_attachment: %s", error)
+            continue
+
+        if downloaded is None:
+            continue
+        data, mime_type = downloaded
+        file = BufferedInputFile(
+            data, filename=_attachment_filename(attachment, mime_type)
+        )
+        if attachment.get("file_type") == "photo" or (
+            mime_type or ""
+        ).startswith("image/"):
+            await callback.message.answer_photo(file)
         else:
-            await callback.message.answer_document(file_id)
+            await callback.message.answer_document(file)
+
     await callback.answer()
 
 
