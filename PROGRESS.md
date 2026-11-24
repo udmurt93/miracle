@@ -14,10 +14,10 @@ psycopg 3, aiogram 3, google-genai, pytest.
 
 ## Статус на 2026-11-24
 
-- Шаги 1–15 закоммичены; **Шаг 15 закрыт** (auth Mini App, 3 способа
-  приглашения, явный выбор при дубликате ДЗ).
-- `pytest tests -q` → **570 passed**.
-- Alembic head: `b41d7c9a05e3` (Шаг 15 без миграции; `alembic check` чистый).
+- Шаги 1–16 закоммичены; **Шаг 16 закрыт** (серверное хранилище вложений).
+- `pytest tests -q` → **618 passed**.
+- Alembic head: `c72e9a1f4d33` (Шаг 16; живой прогон upgrade → downgrade -1 →
+  upgrade → `alembic check` чистый).
 - Бот на контракте 14.2б/14.3а/14.3б: просмотр по дням, личное расписание,
   копия/сброс, массовый импорт из текста/CSV/XLSX/фото.
 - Живая проверка 14.3б на Postgres пройдена: `draft` → 400 (чужой формат,
@@ -54,13 +54,14 @@ psycopg 3, aiogram 3, google-genai, pytest.
 | `backend/app/models.py` | 7 таблиц: Group, User, Subject, HomeworkItem, Attachment, Completion, ScheduleEntry |
 | `backend/app/schemas.py` | Pydantic-схемы HTTP API |
 | `backend/app/crud.py` | вся работа с БД; `flush()` без `commit()` |
+| `backend/app/storage.py` | локальное хранилище вложений: белый список, save/resolve/delete |
 | `backend/app/auth.py` | initData → JWT, Bearer-dependency, согласование id |
 | `backend/app/invites.py` | сборка deep-link `?start=join_<code>` |
-| `backend/app/routers/` | `auth.py`, `groups.py`, `homework.py`, `schedule.py` |
+| `backend/app/routers/` | `auth.py`, `groups.py`, `homework.py`, `attachments.py`, `schedule.py` |
 | `backend/app/llm/client.py` | единственная точка вызова провайдера |
 | `backend/app/llm/parser.py` | парсинг ДЗ, дедуп, распознавание расписания, CSV/XLSX |
 | `backend/app/llm/schemas.py` | внутренние схемы LLM (отдельно от API) |
-| `backend/alembic/versions/` | 4 миграции: initial → invite/policy → week modes → personal schedules |
+| `backend/alembic/versions/` | 5 миграций: initial → invite/policy → week modes → personal schedules → attach storage |
 | `bot/api_client.py` | единственный HTTP-клиент бота к API |
 | `bot/formatting.py` | чистые форматтеры HTML и клавиатур |
 | `bot/handlers/` | `start`, `groups`, `homework`, `members`, `schedule`, `errors` |
@@ -74,7 +75,8 @@ psycopg 3, aiogram 3, google-genai, pytest.
 |---|---|
 | Группы | `POST /groups`, `POST /groups/join`, `POST /groups/leave`, `GET /groups/me`, `GET /groups/me/qr`, `GET /groups/members`, `POST /groups/members/permission`, `POST /groups/policy`, `POST /users/register` |
 | Авторизация | `POST /auth/telegram` |
-| ДЗ | `POST /homework/draft`, `POST /homework`, `GET /homework?include_archived=`, `GET /homework/search?q=`, `GET /homework/{id}`, `POST /homework/{id}/toggle-completion` |
+| ДЗ | `POST /homework/draft`, `POST /homework`, `GET /homework?include_archived=`, `GET /homework/search?q=`, `GET /homework/{id}`, `POST /homework/{id}/toggle-completion`, `POST /homework/{id}/attachments` |
+| Вложения | `GET /attachments/{id}` (Bearer или `telegram_user_id`) |
 | Расписание | `GET /schedule?scope=`, `POST /schedule`, `POST /schedule/delete`, `POST /schedule/mode`, `POST /schedule/personal/copy`, `POST /schedule/personal/clear`, `POST /schedule/draft`, `POST /schedule/bulk` |
 | Служебное | `GET /health` |
 
@@ -106,6 +108,8 @@ psycopg 3, aiogram 3, google-genai, pytest.
 | 14.3б | бот: массовый импорт расписания из текста/CSV/XLSX/фото, предпросмотр, «Дополнить / Заменить целиком» |
 | 15.1 | бэкенд: initData → JWT Bearer, Bearer во всех роутерах, `invite_link`, `GET /groups/me/qr` |
 | 15.2 | бот: `/group` с QR-фото, `/start join_<code>`, явный выбор при дубликате ДЗ |
+| 16.1 | бэкенд: `storage.py` (белый список, save/resolve/delete), `POST /homework/{id}/attachments`, `GET /attachments/{id}`, миграция `c72e9a1f4d33` |
+| 16.2 | бот: base64 при `hw:confirm`, `download_attachment`, показ файлов Mini App через `BufferedInputFile` |
 
 ## Инварианты и ключевые решения
 
@@ -141,7 +145,7 @@ psycopg 3, aiogram 3, google-genai, pytest.
   актуален. Поиск игнорирует архив. Сортировка: предмет → срок → `created_at`.
 - Поиск — Python-эвристики (trim/lower, общая основа 4 символа, триграммы),
   а не SQL: SQLite в тестах не знает кириллицу.
-- Вложения — только Telegram `file_id`, не файлы; принимаются при confirm,
+- Вложения — Telegram `file_id` и/или файл на сервере. Принимаются при confirm,
   лимит 5 проверяет схема; порядок по `id` задаёт сериализатор.
 - `GET /homework/{id}` фильтрует по группе в SQL; чужое = 404.
 - Коды: 404 — нет юзера/группы/объекта, 403 — нет прав, 409 — уже в группе,
@@ -230,6 +234,32 @@ psycopg 3, aiogram 3, google-genai, pytest.
 - Глобальный `errors`-роутер логирует стек и отвечает пользователю;
   `ping_backend()` на старте — предупреждение, не блокировка.
 
+### Вложения на сервере (Шаг 16)
+- `Attachment.telegram_file_id` nullable: вложение может жить только на диске.
+  `storage_path`/`mime_type`/`file_size` заполняются при сохранении файла.
+- Файлы: `ATTACHMENTS_DIR` (дефолт `storage/attachments`, в git не попадает),
+  путь `<group_id>/<uuid><ext>`; `MAX_ATTACHMENT_BYTES` = 10 МБ.
+- Белый список: jpg/jpeg/png/webp/pdf/docx/xlsx/pptx/csv/txt/zip; HTML/SVG/JS/
+  исполняемые и неизвестные форматы — 400. Расхождение расширения и MIME тоже
+  отказ.
+- Приём файла — JSON+base64 (`file_base64`), а не multipart: контракт одинаков
+  для бота и Mini App. Вложение задаётся либо `telegram_file_id`, либо
+  `file_base64` (оба — гибрид); схема требует хотя бы один.
+- Путь строится из uuid, а не из имени клиента: traversal на запись невозможен.
+  На чтение `resolve_attachment_path` дополнительно требует, чтобы путь после
+  `resolve()` оставался внутри базовой папки.
+- `GET /attachments/{id}` — 404 для чужой группы (IDOR), для записи без
+  `storage_path` и для пропавшего с диска файла; 401 без авторизации.
+  Заголовки: `X-Content-Type-Options: nosniff`, `Content-Disposition: inline`
+  только для jpeg/png/webp, иначе `attachment` с именем из id+расширения.
+- Файлы пишутся до коммита: при откате транзакции `_delete_stored_files`
+  убирает только что записанное, чтобы не копить сирот.
+- Бот при `hw:confirm` скачивает файл и шлёт base64, только если формат в белом
+  списке и размер ≤ 10 МБ; иначе — graceful fallback на `telegram_file_id`
+  (неподдерживаемый формат не может уронить сохранение всего задания).
+- Вложения без `file_id` бот показывает через `download_attachment` +
+  `BufferedInputFile`.
+
 ## Технический долг (открыто)
 
 | Что | Когда |
@@ -244,10 +274,13 @@ psycopg 3, aiogram 3, google-genai, pytest.
 | `owner_only` не отзывает права у уже допущенных | отдельный шаг |
 | `is_duplicate` есть только в ответе черновика | если нужен в списке |
 | Вложения черновика только в FSM (`MemoryStorage`) — теряются при рестарте | при переходе на Redis |
+| Файлы при удалении задания не чистятся (удаления ДЗ пока нет) | при появлении удаления |
+| `storage/` без квоты и ротации; бэкап только вместе с диском | при росте объёма |
 | Нельзя убрать файл из черновика/изменить вложения сохранённого ДЗ | если попросят |
 | Медиа в FSM-состояниях (`clarification`, `search`, `schedule`, `code`) молчит | полировка UX |
 | Альбомы (media group) не склеиваются в одно задание | при жалобах |
 | `telegram_file_id` принимается на веру; legacy-путь без Bearer остаётся для бота | при закрытии API полностью |
+| MIME берётся из расширения/клиента, содержимое файла не сканируется (нет magic-bytes/антивируса) | при открытом Mini App |
 | Лимит 5 вложений — константа в коде | если нужна настройка |
 | `.xls` не читается; XLSX: без объединённых ячеек, даты числами | когда начнут присылать |
 | Личное расписание перекрывает общее целиком | если нужен «общее + правки» |
@@ -268,4 +301,5 @@ psycopg 3, aiogram 3, google-genai, pytest.
 2. **Post-MVP:** праздники/переносы, полное закрытие API (legacy-путь бота),
    Redis для FSM, постраничность, VK/мини-приложение.
 
-Шаг 15 (auth Mini App, приглашения и выбор дубля) закрыт полностью.
+Шаг 16 (серверное хранилище вложений) закрыт полностью: файлы из Mini App и из
+бота видны в обе стороны, миграция прогнана на живом Postgres.
