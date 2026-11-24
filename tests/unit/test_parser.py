@@ -8,9 +8,11 @@ import pytest
 import tenacity
 from google.genai import errors as genai_errors
 
+from backend.app.config import Settings, get_settings
 from backend.app.llm import parser
 from backend.app.llm.parser import (
     DEFAULT_CLARIFICATION_QUESTION,
+    DEFAULT_MODEL,
     LLMParsingError,
     LLMUnavailableError,
     check_duplicate,
@@ -35,6 +37,13 @@ def _no_retry_wait(monkeypatch) -> None:
     monkeypatch.setattr(
         parser._generate_with_retry.retry, "wait", tenacity.wait_none()
     )
+
+
+@pytest.fixture(autouse=True)
+def _clean_settings_cache():
+    """Не дать настройкам с подменённым env протечь в следующие тесты."""
+    yield
+    get_settings.cache_clear()
 
 
 def _server_error_503() -> genai_errors.ServerError:
@@ -155,6 +164,73 @@ def test_request_uses_structured_output_and_context() -> None:
     assert config.response_schema is ParsedHomework
     assert "Математика" in config.system_instruction
     assert TODAY.isoformat() in config.system_instruction
+
+
+def _homework_json() -> str:
+    return json.dumps(
+        {
+            "subject": "Математика",
+            "description": "№124–126",
+            "deadline": None,
+            "needs_clarification": False,
+            "clarification_question": None,
+        }
+    )
+
+
+def test_uses_default_gemini_model_from_settings(monkeypatch) -> None:
+    """Без GEMINI_MODEL и без явного model уходит дефолт gemini-3.5-flash-lite."""
+    monkeypatch.delenv("GEMINI_MODEL", raising=False)
+    get_settings.cache_clear()
+    client = _FakeClient(_homework_json())
+
+    parse_homework_text(
+        "математика 124-126",
+        known_subjects=["Математика"],
+        today=TODAY,
+        client=client,
+    )
+
+    assert client.models.calls[0]["model"] == "gemini-3.5-flash-lite"
+    assert DEFAULT_MODEL == "gemini-3.5-flash-lite"
+
+
+def test_gemini_model_env_override_reaches_client(monkeypatch) -> None:
+    """`GEMINI_MODEL` из окружения реально уходит в вызов клиента."""
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-env-override")
+    get_settings.cache_clear()
+    client = _FakeClient(_homework_json())
+
+    parse_homework_text(
+        "математика 124-126",
+        known_subjects=["Математика"],
+        today=TODAY,
+        client=client,
+    )
+
+    assert client.models.calls[0]["model"] == "gemini-env-override"
+
+
+def test_explicit_model_argument_wins_over_settings(monkeypatch) -> None:
+    """Явный `model` важнее настройки: дефолт не перебивает аргумент."""
+    monkeypatch.setenv("GEMINI_MODEL", "gemini-env-override")
+    get_settings.cache_clear()
+    client = _FakeClient(_homework_json())
+
+    parse_homework_text(
+        "математика 124-126",
+        known_subjects=["Математика"],
+        today=TODAY,
+        client=client,
+        model="gemini-explicit",
+    )
+
+    assert client.models.calls[0]["model"] == "gemini-explicit"
+
+
+def test_default_model_constant_matches_settings_default() -> None:
+    """Константа и дефолт Settings не расходятся (иначе .env.example врёт)."""
+    assert Settings.model_fields["gemini_model"].default == DEFAULT_MODEL
 
 
 def test_parse_with_clarifications_puts_them_in_prompt() -> None:

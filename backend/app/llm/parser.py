@@ -19,6 +19,7 @@ from tenacity import (
     wait_exponential,
 )
 
+from backend.app.config import get_settings
 from backend.app.llm.client import get_llm_client
 from backend.app.llm.schemas import (
     DuplicateCheckResult,
@@ -27,7 +28,10 @@ from backend.app.llm.schemas import (
     ParsedScheduleSlot,
 )
 
-DEFAULT_MODEL = "gemini-3.1-flash-lite"
+# Дефолтное имя модели. Оставлено константой для обратной совместимости
+# импортов; фактическое значение берётся из настроек (GEMINI_MODEL), а сама
+# константа — только последний резерв, если настройка пустая.
+DEFAULT_MODEL = "gemini-3.5-flash-lite"
 
 # Временные ответы Gemini, которые имеет смысл повторять:
 # 503 UNAVAILABLE и 429 RESOURCE_EXHAUSTED.
@@ -207,6 +211,19 @@ def _build_system_prompt(
     return prompt
 
 
+def _resolve_model(model: str | None) -> str:
+    """Решить, какая модель уходит в Gemini (Шаг 14.2в).
+
+    Приоритет: явный аргумент → `Settings.gemini_model` (env `GEMINI_MODEL` или
+    `.env`) → константа `DEFAULT_MODEL`. Настройка читается в момент вызова, а
+    не при импорте, поэтому смена модели — правка `.env` без перезапуска кода
+    на уровне исходников.
+    """
+    if model:
+        return model
+    return get_settings().gemini_model or DEFAULT_MODEL
+
+
 @_retry_transient
 def _generate_with_retry(
     client: genai.Client,
@@ -214,6 +231,7 @@ def _generate_with_retry(
     contents,
     system_instruction: str,
     response_schema,
+    model: str | None = None,
 ):
     """Вызвать Gemini с повтором на временных ошибках и сетевых обрывах.
 
@@ -224,10 +242,11 @@ def _generate_with_retry(
 
     `contents` — строка или список частей (мультимодальный ввод), поэтому
     функция одна на текст, таблицы и изображения.
+    `model` — явное переопределение; None → имя из настроек.
     """
     try:
         return client.models.generate_content(
-            model=DEFAULT_MODEL,
+            model=_resolve_model(model),
             contents=contents,
             config=types.GenerateContentConfig(
                 system_instruction=system_instruction,
@@ -265,6 +284,7 @@ def _call_llm_and_parse(
     contents,
     system_instruction: str,
     response_schema,
+    model: str | None = None,
 ):
     """Один вызов Gemini + разбор ответа с общей обработкой ошибок.
 
@@ -277,6 +297,7 @@ def _call_llm_and_parse(
             contents=contents,
             system_instruction=system_instruction,
             response_schema=response_schema,
+            model=model,
         )
     except (genai_errors.APIError, httpx.TransportError) as exc:
         # Сюда попадают только ошибки, исчерпавшие все попытки: постоянные
@@ -292,11 +313,13 @@ def parse_homework_text(
     today: date,
     clarifications: list[str] | None = None,
     client: genai.Client | None = None,
+    model: str | None = None,
 ) -> ParsedHomework:
     """Разобрать сообщение в структурированное ДЗ.
 
     clarifications — уточнения пользователя к этому же сообщению (повторный
     разбор). Пустой список или None → обычный разбор без блока уточнений.
+    model — явное имя модели; None → `Settings.gemini_model` (Шаг 14.2в).
     """
     if client is None:
         client = get_llm_client()
@@ -308,6 +331,7 @@ def parse_homework_text(
             known_subjects, today, raw_text, clarifications
         ),
         response_schema=ParsedHomework,
+        model=model,
     )
 
     return _enforce_clarification_contract(parsed)
@@ -335,6 +359,7 @@ def check_duplicate(
     raw_text: str,
     candidates: list[dict],
     client: genai.Client | None = None,
+    model: str | None = None,
 ) -> int | None:
     """Вернуть id существующего задания, если новое сообщение — его дубликат.
 
@@ -352,6 +377,7 @@ def check_duplicate(
         contents=raw_text,
         system_instruction=_build_duplicate_prompt(raw_text, candidates),
         response_schema=DuplicateCheckResult,
+        model=model,
     )
 
     # Защита от галлюцинации: id, которого нет среди кандидатов, не принимаем.
@@ -471,6 +497,7 @@ def parse_schedule_text(
     known_subjects: list[str] | None = None,
     schedule_mode: str = SCHEDULE_MODE_WEEKLY,
     client: genai.Client | None = None,
+    model: str | None = None,
 ) -> ParsedSchedule:
     """Разобрать расписание из свободного текста или текста таблицы.
 
@@ -490,6 +517,7 @@ def parse_schedule_text(
             known_subjects or [], schedule_mode
         ),
         response_schema=ParsedSchedule,
+        model=model,
     )
     return _normalize_parsed_schedule(parsed, schedule_mode)
 
@@ -500,6 +528,7 @@ def parse_schedule_image(
     known_subjects: list[str] | None = None,
     schedule_mode: str = SCHEDULE_MODE_WEEKLY,
     client: genai.Client | None = None,
+    model: str | None = None,
 ) -> ParsedSchedule:
     """Распознать расписание на фото/скриншоте.
 
@@ -526,6 +555,7 @@ def parse_schedule_image(
             known_subjects or [], schedule_mode
         ),
         response_schema=ParsedSchedule,
+        model=model,
     )
     return _normalize_parsed_schedule(parsed, schedule_mode)
 

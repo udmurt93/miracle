@@ -14,10 +14,10 @@ psycopg 3, aiogram 3, google-genai, pytest.
 
 ## Статус на 2026-11-24
 
-- Шаги 1–14.2б закоммичены. Следующий — **14.3 (бот: импорт расписания,
+- Шаги 1–14.2в закоммичены. Следующий — **14.3 (бот: импорт расписания,
   личное расписание, сроки в ДЗ)**.
-- `pytest tests -q` → **474 passed**.
-- Alembic head: `b41d7c9a05e3` (14.2б без миграции).
+- `pytest tests -q` → **478 passed**.
+- Alembic head: `b41d7c9a05e3` (14.2б и 14.2в без миграции).
 - Бот на контракте 12.2/13.3; API 14.2б готов, 14.3 впереди.
 
 ## Что умеет продукт
@@ -85,6 +85,7 @@ psycopg 3, aiogram 3, google-genai, pytest.
 | 14.1 | распознавание расписания из текста/CSV/XLSX/фото; retry `TransportError`; 503/502 |
 | 14.2а | личные слоты (`user_id`), частичные индексы, `deadline_from_schedule`, батч-сроки |
 | 14.2б | HTTP: `scope`, копия/сброс личного, `draft`/`bulk` импорт, сроки и флаги в ответах |
+| 14.2в | модель Gemini — в настройках (`GEMINI_MODEL`), дефолт `gemini-3.5-flash-lite`; `model` можно передать явно |
 
 ## Инварианты и ключевые решения
 
@@ -99,6 +100,11 @@ psycopg 3, aiogram 3, google-genai, pytest.
 - Провайдер вызывается только из `llm/client.py`; роутеры и бот зовут
   `parse_homework_text` / `check_duplicate` / `parse_schedule_*`.
 - Structured output + валидация pydantic; внутренние схемы отдельно от API.
+- Имя модели — не константа в коде, а `Settings.gemini_model` (env
+  `GEMINI_MODEL`, дефолт `gemini-3.5-flash-lite`, совпадает с `.env.example`):
+  смена модели — правка `.env`, без диффа. Приоритет: явный аргумент `model`
+  → настройка → `DEFAULT_MODEL` (константа оставлена для старых импортов).
+  Прежний дефолт `gemini-3.1-flash-lite` стабильно отдавал 503 — ушёл в 14.2в.
 - `LLMParsingError` — ответ не разобрался; `LLMUnavailableError` — временный
   сбой. Ретрай: 3 попытки, 503/429/`httpx.TransportError`; API отдаёт 502/503.
 - Предмет обобщается («матан» → «Математика»); `known_subjects` влияет только
@@ -196,7 +202,7 @@ psycopg 3, aiogram 3, google-genai, pytest.
 | `/start` молча стирает незавершённый черновик | полировка UX |
 | `SAWarning` FK-цикл, `StarletteDeprecationWarning` | косметика |
 | Нет теста полного pipeline с реальным LLM | при появлении ключа/лимитов |
-| Модель `gemini-3.1-flash-lite` иногда отдаёт 503 | если станет регулярным |
+| Живой smoke 14.2в не выполнен: Gemini отвечает `400 User location is not supported` | нужен VPN/прокси |
 | Импорт и личное расписание пока не доступны в боте (HTTP готов) | 14.3 |
 
 ## Что дальше
