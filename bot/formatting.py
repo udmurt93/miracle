@@ -146,6 +146,18 @@ SCHEDULE_ENABLE_WEEKLY_BUTTON_TEXT = "🔁 Режим: 1 неделя"
 SCHEDULE_ENABLE_BIWEEKLY_CALLBACK = "sched_mode:biweekly"
 SCHEDULE_ENABLE_WEEKLY_CALLBACK = "sched_mode:weekly"
 
+# Импорт расписания (Шаг 14.3б): предпросмотр распознанных слотов и кнопка
+# возврата к расписанию после сохранения.
+SCHEDULE_IMPORT_HEADER_GROUP = "📋 <b>Распознанное расписание</b> (для группы)"
+SCHEDULE_IMPORT_HEADER_PERSONAL = "📋 <b>Распознанное расписание</b> (для себя)"
+SCHEDULE_IMPORT_NEW_SUBJECTS_TEMPLATE = (
+    "✨ Новые предметы (будут созданы): {subjects}"
+)
+SCHEDULE_IMPORT_NEW_SLOT_MARK = " ✨"
+SCHEDULE_IMPORT_TRUNCATED_TEMPLATE = "Показаны первые {shown} из {total}"
+SCHEDULE_OPEN_BUTTON_TEXT = "📅 Открыть расписание"
+SCHEDULE_OPEN_CALLBACK = SCHEDULE_BACK_TO_VIEW_CALLBACK
+
 
 def _truncate(text: str, limit: int) -> str:
     """Обрезать строку до `limit` символов, добавив многоточие."""
@@ -781,6 +793,83 @@ def format_schedule_day_edit(
         ]
     )
     return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def _render_import_text(
+    header: str,
+    slots: list[dict],
+    shown: int,
+    new_subjects: list[str],
+) -> str:
+    """Текст предпросмотра импорта для первых `shown` слотов."""
+    lines: list[str] = [header]
+    for weekday, day_slots in _group_by_weekday(slots[:shown]):
+        lines.append("")
+        lines.append(f"<b>{_weekday_name(weekday)}</b>")
+        for slot in day_slots:
+            # Названия пришли от LLM/пользователя — экранируем.
+            subject = _escape(str(slot.get("subject") or ""))
+            mark = (
+                SCHEDULE_IMPORT_NEW_SLOT_MARK
+                if slot.get("is_new_subject")
+                else ""
+            )
+            lines.append(f"• {subject}{_week_type_suffix(slot)}{mark}")
+
+    if shown < len(slots):
+        lines.append("")
+        lines.append(
+            SCHEDULE_IMPORT_TRUNCATED_TEMPLATE.format(
+                shown=shown, total=len(slots)
+            )
+        )
+
+    if new_subjects:
+        lines.append("")
+        lines.append(
+            SCHEDULE_IMPORT_NEW_SUBJECTS_TEMPLATE.format(
+                subjects=", ".join(_escape(str(name)) for name in new_subjects)
+            )
+        )
+
+    return "\n".join(lines)
+
+
+def format_schedule_draft(
+    draft: dict,
+    *,
+    scope: str,
+    has_existing: bool,
+) -> tuple[str, InlineKeyboardMarkup]:
+    """Предпросмотр распознанного расписания перед записью.
+
+    Слоты группируются по дням (0..6), пометки чётности и «✨» для новых
+    предметов совпадают с недельным просмотром: пользователь видит ровно то,
+    что попадёт в расписание. `has_existing` управляет набором кнопок:
+    в непустой области предлагаем «Дополнить» или «Заменить целиком», в
+    пустой — одну кнопку сохранения.
+
+    Слишком длинный список урезается по лимиту Telegram 4096: показываем
+    первые N слотов и честный счётчик, а не падаем на отправке.
+    """
+    from bot.keyboards import schedule_import_confirm_keyboard
+
+    slots = list(draft.get("slots") or [])
+    new_subjects = list(draft.get("new_subjects") or [])
+    header = (
+        SCHEDULE_IMPORT_HEADER_PERSONAL
+        if scope == "personal"
+        else SCHEDULE_IMPORT_HEADER_GROUP
+    )
+
+    shown = len(slots)
+    while True:
+        text = _render_import_text(header, slots, shown, new_subjects)
+        if len(text) <= TEXT_LIMIT or shown <= 0:
+            break
+        shown -= 1
+
+    return text, schedule_import_confirm_keyboard(has_existing=has_existing)
 
 
 def _render_schedule_text(

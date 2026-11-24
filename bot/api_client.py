@@ -463,6 +463,74 @@ async def copy_personal_schedule(telegram_user_id: int) -> list[dict]:
     return response.json()
 
 
+async def draft_schedule(
+    telegram_user_id: int,
+    scope: str = "group",
+    *,
+    raw_text: str | None = None,
+    file_base64: str | None = None,
+    filename: str | None = None,
+    mime_type: str | None = None,
+) -> dict:
+    """POST /schedule/draft — распознать расписание из текста или файла.
+
+    В БД ничего не пишется: бэкенд только разбирает источник и возвращает
+    `{slots, new_subjects, schedule_mode}`, чтобы бот показал предпросмотр.
+    Источник ровно один — либо `raw_text`, либо `file_base64` (+ `filename`,
+    `mime_type`); не-None поля уходят в запросе, остальные не отправляются.
+
+    Таймаут увеличен: мультимодальный разбор фото занимает до 30 секунд, и
+    дефолтных 30 s клиента не хватает на границе.
+
+    400 (не разобрался источник), 403 (не владелец), 404 (нет группы),
+    413 (файл больше 10 МБ), 502/503 (LLM) — `ApiError` для хендлера.
+    """
+    payload: dict = {"telegram_user_id": telegram_user_id, "scope": scope}
+    if raw_text is not None:
+        payload["raw_text"] = raw_text
+    if file_base64 is not None:
+        payload["file_base64"] = file_base64
+    if filename is not None:
+        payload["filename"] = filename
+    if mime_type is not None:
+        payload["mime_type"] = mime_type
+
+    response = await _request(
+        "POST",
+        "/schedule/draft",
+        json=payload,
+        timeout=60.0,
+    )
+    return response.json()
+
+
+async def bulk_save_schedule(
+    telegram_user_id: int,
+    slots: list[dict],
+    *,
+    scope: str = "group",
+    replace: bool = False,
+) -> list[dict]:
+    """POST /schedule/bulk — сохранить пачку распознанных слотов.
+
+    `replace=True` заменяет содержимое ТОЛЬКО выбранной области: личный импорт
+    не стирает общее расписание и наоборот. `slots` — список
+    `{weekday, subject, week_type}`. 400 (пустой список/предмет, odd/even в
+    режиме одной недели), 403 (не владелец общего), 404 (нет группы) — `ApiError`.
+    """
+    response = await _request(
+        "POST",
+        "/schedule/bulk",
+        json={
+            "telegram_user_id": telegram_user_id,
+            "scope": scope,
+            "replace": replace,
+            "slots": slots,
+        },
+    )
+    return response.json()
+
+
 async def clear_personal_schedule(telegram_user_id: int) -> dict:
     """POST /schedule/personal/clear — сбросить личное расписание.
 

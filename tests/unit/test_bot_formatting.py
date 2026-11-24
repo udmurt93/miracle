@@ -25,6 +25,7 @@ from bot.formatting import (
     format_members,
     format_schedule_day,
     format_schedule_day_edit,
+    format_schedule_draft,
     format_schedule_empty,
     format_schedule_week,
     format_search_results,
@@ -919,6 +920,111 @@ def test_format_schedule_day_edit_truncates_long_subject_in_button_only() -> Non
     assert keyboard.inline_keyboard[0][0].text == (
         "🗑 " + "М" * SCHEDULE_SUBJECT_BUTTON_LIMIT + "…"
     )
+
+
+# --- предпросмотр импорта (Шаг 14.3б) ---
+
+
+def _draft_slot(
+    weekday: int, subject: str, week_type: str = "every", is_new: bool = False
+) -> dict:
+    return {
+        "weekday": weekday,
+        "subject": subject,
+        "week_type": week_type,
+        "is_new_subject": is_new,
+    }
+
+
+def test_format_schedule_draft_groups_by_weekday() -> None:
+    draft = {
+        "slots": [
+            _draft_slot(2, "Физика"),
+            _draft_slot(0, "Математика"),
+            _draft_slot(0, "Химия"),
+        ],
+        "new_subjects": [],
+        "schedule_mode": "weekly",
+    }
+
+    text, _ = format_schedule_draft(draft, scope="group", has_existing=True)
+
+    assert "📋 <b>Распознанное расписание</b> (для группы)" in text
+    assert "<b>Понедельник</b>" in text
+    assert "<b>Среда</b>" in text
+    assert text.index("<b>Понедельник</b>") < text.index("• Математика")
+    assert text.index("• Математика") < text.index("• Химия")
+    assert text.index("<b>Понедельник</b>") < text.index("<b>Среда</b>")
+
+
+def test_format_schedule_draft_personal_header() -> None:
+    text, _ = format_schedule_draft({"slots": []}, scope="personal", has_existing=False)
+
+    assert "(для себя)" in text
+
+
+def test_format_schedule_draft_marks_week_types_and_new_subjects() -> None:
+    draft = {
+        "slots": [
+            _draft_slot(0, "Физкультура", week_type="odd"),
+            _draft_slot(0, "Английский", week_type="even"),
+            _draft_slot(0, "История", is_new=True),
+        ],
+        "new_subjects": ["История"],
+    }
+
+    text, _ = format_schedule_draft(draft, scope="group", has_existing=True)
+
+    assert "• Физкультура (нечёт)" in text
+    assert "• Английский (чёт)" in text
+    assert "• История ✨" in text
+    assert "✨ Новые предметы (будут созданы): История" in text
+
+
+def test_format_schedule_draft_escapes_html() -> None:
+    draft = {"slots": [_draft_slot(0, "<b>Математика</b> & C++")]}
+
+    text, _ = format_schedule_draft(draft, scope="group", has_existing=False)
+
+    assert "&lt;b&gt;Математика&lt;/b&gt; &amp; C++" in text
+
+
+def test_format_schedule_draft_empty_area_offers_single_save() -> None:
+    _, keyboard = format_schedule_draft(
+        {"slots": [_draft_slot(0, "Математика")]}, scope="group", has_existing=False
+    )
+
+    assert _buttons(keyboard) == ["sched_imp:save:append", "sched_imp:cancel"]
+    assert keyboard.inline_keyboard[0][0].text == "✅ Сохранить расписание"
+
+
+def test_format_schedule_draft_existing_area_offers_append_and_replace() -> None:
+    _, keyboard = format_schedule_draft(
+        {"slots": [_draft_slot(0, "Математика")]}, scope="group", has_existing=True
+    )
+
+    assert _buttons(keyboard) == [
+        "sched_imp:save:append",
+        "sched_imp:save:replace",
+        "sched_imp:cancel",
+    ]
+    assert [button.text for button in keyboard.inline_keyboard[0]] == [
+        "➕ Дополнить",
+        "♻️ Заменить целиком",
+    ]
+
+
+def test_format_schedule_draft_truncates_to_telegram_limit() -> None:
+    """Много слотов не должны ломать отправку: текст урезается со счётчиком."""
+    slots = [_draft_slot(0, f"Предмет {index:03d}") for index in range(400)]
+
+    text, _ = format_schedule_draft(
+        {"slots": slots}, scope="group", has_existing=False
+    )
+
+    assert len(text) <= TEXT_LIMIT
+    assert "Показаны первые" in text
+    assert "из 400" in text
 
 
 

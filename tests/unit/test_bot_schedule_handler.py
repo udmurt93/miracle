@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import base64
 from datetime import date, timedelta
 
 import httpx
@@ -17,8 +18,14 @@ from aiogram.fsm.storage.base import StorageKey
 from bot import api_client
 from bot.api_client import ApiError
 from bot.formatting import WEEKDAY_NAMES
+from bot.handlers import schedule as schedule_handlers
 from bot.states import ScheduleStates
-from tests.unit.conftest import feed_callback, feed_message
+from tests.unit.conftest import (
+    document_object,
+    feed_callback,
+    feed_message,
+    photo_sizes,
+)
 
 TODAY = date.today()
 TOMORROW = TODAY + timedelta(days=1)
@@ -278,6 +285,7 @@ async def test_participant_settings_open_personal_menu_directly(
     assert "sched_cfg:group" not in callbacks
     assert callbacks == [
         "sched_edit:personal",
+        "sched_imp:start:personal",
         "sched_clear",
         "sched_view:today",
     ]
@@ -296,6 +304,7 @@ async def test_group_settings_show_mode_switch(
 
     assert _buttons(session_fake.edits[-1]["reply_markup"]) == [
         "sched_edit:group",
+        "sched_imp:start:group",
         "sched_mode:biweekly",
         "sched_view:today",
     ]
@@ -361,10 +370,11 @@ async def test_copy_personal_schedule_redraws_menu(
     assert session_fake.answered[-1]["text"] == "Личное расписание создано"
     assert _buttons(session_fake.edits[-1]["reply_markup"]) == [
         "sched_edit:personal",
+        "sched_imp:start:personal",
         "sched_clear",
         "sched_view:today",
     ]
-    assert session_fake.edits[-1]["reply_markup"].inline_keyboard[1][0].text == (
+    assert session_fake.edits[-1]["reply_markup"].inline_keyboard[2][0].text == (
         "↩️ Вернуться к расписанию группы"
     )
 
@@ -412,6 +422,7 @@ async def test_clear_personal_schedule_redraws_menu(
     assert _buttons(session_fake.edits[-1]["reply_markup"]) == [
         "sched_copy",
         "sched_edit:personal",
+        "sched_imp:start:personal",
         "sched_view:today",
     ]
 
@@ -827,6 +838,7 @@ async def test_owner_switches_to_biweekly_with_parity(
     assert session_fake.answered[-1]["text"] == "Режим обновлён"
     assert _buttons(session_fake.edits[-1]["reply_markup"]) == [
         "sched_edit:group",
+        "sched_imp:start:group",
         "sched_mode:biweekly",
         "sched_mode:weekly",
         "sched_view:today",
@@ -893,3 +905,599 @@ async def test_non_owner_parity_switch_is_rejected_by_backend(
     assert session_fake.answered[-1]["text"] == "Только для владельца"
     assert session_fake.answered[-1]["show_alert"] is True
     assert session_fake.edits == []
+
+
+# --- импорт расписания (Шаг 14.3б) ---
+
+
+DRAFT_RESPONSE = {
+    "slots": [
+        {
+            "weekday": 0,
+            "subject": "Математика",
+            "week_type": "every",
+            "is_new_subject": True,
+        },
+        {
+            "weekday": 2,
+            "subject": "Физика",
+            "week_type": "every",
+            "is_new_subject": False,
+        },
+    ],
+    "new_subjects": ["Математика"],
+    "schedule_mode": "weekly",
+}
+
+NORMALIZED_SLOTS = [
+    {"weekday": 0, "subject": "Математика", "week_type": "every"},
+    {"weekday": 2, "subject": "Физика", "week_type": "every"},
+]
+
+
+def _patch_download(monkeypatch: pytest.MonkeyPatch, data: bytes = b"file-bytes") -> list:
+    """Подменить скачивание из Telegram и вернуть журнал вызовов."""
+    calls: list = []
+
+    async def fake_download(bot, file_id: str) -> bytes:
+        calls.append(file_id)
+        return data
+
+    monkeypatch.setattr(schedule_handlers, "_download_file_bytes", fake_download)
+    return calls
+
+
+def _document(
+    file_name: str,
+    *,
+    file_size: int | None = None,
+    mime_type: str | None = "text/csv",
+) -> dict:
+    payload: dict = {
+        "file_id": "document-file-id",
+        "file_unique_id": "u-document",
+        "file_name": file_name,
+    }
+    if file_size is not None:
+        payload["file_size"] = file_size
+    if mime_type is not None:
+        payload["mime_type"] = mime_type
+    return payload
+
+
+async def _reach_preview(
+    dp,
+    bot,
+    session_fake,
+    monkeypatch,
+    *,
+    user_id: int = 1001,
+    status: dict | None = None,
+    scope: str = "group",
+) -> int:
+    """Дойти до предпросмотра импорта: старт + текст. Возвращает id сообщения."""
+    async def fake_status(telegram_user_id: int) -> dict:
+        return status or GROUP_STATUS
+
+    async def fake_draft(telegram_user_id: int, import_scope: str, **kwargs) -> dict:
+        return DRAFT_RESPONSE
+
+    _patch(
+        monkeypatch,
+        get_my_group=fake_status,
+        draft_schedule=fake_draft,
+    )
+    await feed_callback(dp, bot, f"sched_imp:start:{scope}", user_id)
+    await feed_message(dp, bot, "Пн: математика, физика", user_id, update_id=5)
+    return session_fake.sent[-1]["message_id"]
+
+
+@pytest.mark.anyio
+async def test_import_start_for_group_owner_waits_for_input(
+    dp, bot, session_fake, monkeypatch
+) -> None:
+    async def fake_status(telegram_user_id: int) -> dict:
+        return GROUP_STATUS
+
+    _patch(monkeypatch, get_my_group=fake_status)
+
+    await feed_callback(dp, bot, "sched_imp:start:group", 1001)
+
+    last = session_fake.edits[-1]
+    assert "Отправьте расписание одним сообщением" in last["text"]
+    assert _buttons(last["reply_markup"]) == ["sched_imp:cancel"]
+    assert await _state(dp, bot, 1001) == ScheduleStates.waiting_for_import.state
+    assert (await _data(dp, bot, 1001))["import_scope"] == "group"
+
+
+@pytest.mark.anyio
+async def test_import_start_for_group_is_owner_only(
+    dp, bot, session_fake, monkeypatch
+) -> None:
+    async def fake_status(telegram_user_id: int) -> dict:
+        return {**GROUP_STATUS, "is_owner": False, "has_personal_schedule": True}
+
+    _patch(monkeypatch, get_my_group=fake_status)
+
+    await feed_callback(dp, bot, "sched_imp:start:group", 1002)
+
+    assert session_fake.answered[-1]["text"] == "Только для владельца"
+    assert session_fake.answered[-1]["show_alert"] is True
+    assert session_fake.edits == []
+    assert await _state(dp, bot, 1002) is None
+
+
+@pytest.mark.anyio
+async def test_import_start_for_personal_available_to_participant(
+    dp, bot, session_fake, monkeypatch
+) -> None:
+    async def fake_status(telegram_user_id: int) -> dict:
+        return {**GROUP_STATUS, "is_owner": False}
+
+    _patch(monkeypatch, get_my_group=fake_status)
+
+    await feed_callback(dp, bot, "sched_imp:start:personal", 1002)
+
+    assert await _state(dp, bot, 1002) == ScheduleStates.waiting_for_import.state
+    assert (await _data(dp, bot, 1002))["import_scope"] == "personal"
+    assert "Отправьте расписание одним сообщением" in session_fake.edits[-1]["text"]
+
+
+@pytest.mark.anyio
+async def test_import_text_sends_draft_and_shows_preview(
+    dp, bot, session_fake, monkeypatch
+) -> None:
+    """Текст в waiting_for_import уходит в draft_schedule, а не в разбор ДЗ."""
+    draft_calls: list[tuple] = []
+    homework_calls: list[tuple] = []
+
+    async def fake_status(telegram_user_id: int) -> dict:
+        return GROUP_STATUS
+
+    async def fake_draft(telegram_user_id: int, scope: str, **kwargs) -> dict:
+        draft_calls.append((telegram_user_id, scope, kwargs))
+        return DRAFT_RESPONSE
+
+    async def fake_homework_draft(*args, **kwargs) -> dict:
+        homework_calls.append((args, kwargs))
+        return {}
+
+    _patch(
+        monkeypatch,
+        get_my_group=fake_status,
+        draft_schedule=fake_draft,
+        draft_homework=fake_homework_draft,
+    )
+
+    await feed_callback(dp, bot, "sched_imp:start:group", 1001)
+    await feed_message(dp, bot, "  Пн: математика, физика  ", 1001, update_id=5)
+
+    assert draft_calls == [(1001, "group", {"raw_text": "Пн: математика, физика"})]
+    assert homework_calls == []
+    assert session_fake.actions[-1]["action"] == "typing"
+
+    last = session_fake.sent[-1]
+    assert "Распознанное расписание" in last["text"]
+    assert "• Математика" in last["text"]
+    assert _buttons(last["reply_markup"]) == [
+        "sched_imp:save:append",
+        "sched_imp:save:replace",
+        "sched_imp:cancel",
+    ]
+    assert await _state(dp, bot, 1001) == ScheduleStates.confirming_import.state
+    data = await _data(dp, bot, 1001)
+    assert data["import_scope"] == "group"
+    assert data["import_slots"] == NORMALIZED_SLOTS
+    assert data["import_draft_message_id"] == last["message_id"]
+
+
+@pytest.mark.anyio
+async def test_import_photo_sends_base64_jpeg(
+    dp, bot, session_fake, monkeypatch
+) -> None:
+    calls: list[dict] = []
+
+    async def fake_status(telegram_user_id: int) -> dict:
+        return GROUP_STATUS
+
+    async def fake_draft(telegram_user_id: int, scope: str, **kwargs) -> dict:
+        calls.append({"user_id": telegram_user_id, "scope": scope, **kwargs})
+        return DRAFT_RESPONSE
+
+    _patch(monkeypatch, get_my_group=fake_status, draft_schedule=fake_draft)
+    downloads = _patch_download(monkeypatch, b"photo-bytes")
+
+    await feed_callback(dp, bot, "sched_imp:start:group", 1001)
+    await feed_message(
+        dp,
+        bot,
+        None,
+        1001,
+        update_id=6,
+        photo=photo_sizes(file_id="photo-file-id", file_size=1024),
+    )
+
+    assert downloads == ["photo-file-id"]
+    assert calls == [
+        {
+            "user_id": 1001,
+            "scope": "group",
+            "file_base64": base64.b64encode(b"photo-bytes").decode("ascii"),
+            "filename": "schedule.jpg",
+            "mime_type": "image/jpeg",
+        }
+    ]
+    assert await _state(dp, bot, 1001) == ScheduleStates.confirming_import.state
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    ("file_name", "mime_type"),
+    [
+        ("raspisanie.csv", "text/csv"),
+        (
+            "raspisanie.xlsx",
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        ),
+    ],
+)
+async def test_import_document_sends_filename_and_mime(
+    dp, bot, session_fake, monkeypatch, file_name: str, mime_type: str
+) -> None:
+    calls: list[dict] = []
+
+    async def fake_status(telegram_user_id: int) -> dict:
+        return GROUP_STATUS
+
+    async def fake_draft(telegram_user_id: int, scope: str, **kwargs) -> dict:
+        calls.append(kwargs)
+        return DRAFT_RESPONSE
+
+    _patch(monkeypatch, get_my_group=fake_status, draft_schedule=fake_draft)
+    _patch_download(monkeypatch, b"table-bytes")
+
+    await feed_callback(dp, bot, "sched_imp:start:group", 1001)
+    await feed_message(
+        dp,
+        bot,
+        None,
+        1001,
+        update_id=6,
+        document=_document(file_name, file_size=2048, mime_type=mime_type),
+    )
+
+    assert calls == [
+        {
+            "file_base64": base64.b64encode(b"table-bytes").decode("ascii"),
+            "filename": file_name,
+            "mime_type": mime_type,
+        }
+    ]
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("file_name", ["plan.pdf", "notes.docx"])
+async def test_import_rejects_unsupported_document_format(
+    dp, bot, session_fake, monkeypatch, file_name: str
+) -> None:
+    calls: list[dict] = []
+
+    async def fake_status(telegram_user_id: int) -> dict:
+        return GROUP_STATUS
+
+    async def fake_draft(*args, **kwargs) -> dict:
+        calls.append(kwargs)
+        return DRAFT_RESPONSE
+
+    _patch(monkeypatch, get_my_group=fake_status, draft_schedule=fake_draft)
+    downloads = _patch_download(monkeypatch)
+
+    await feed_callback(dp, bot, "sched_imp:start:group", 1001)
+    await feed_message(
+        dp, bot, None, 1001, update_id=6, document=document_object(file_name=file_name)
+    )
+
+    assert calls == []
+    assert downloads == []
+    assert session_fake.sent[-1]["text"] == (
+        "Поддерживаются только фото (JPG, PNG, WEBP) и таблицы (CSV, XLSX)."
+    )
+    # Состояние не сбрасываем: можно прислать другой файл.
+    assert await _state(dp, bot, 1001) == ScheduleStates.waiting_for_import.state
+
+
+@pytest.mark.anyio
+async def test_import_rejects_file_larger_than_limit(
+    dp, bot, session_fake, monkeypatch
+) -> None:
+    calls: list[dict] = []
+
+    async def fake_status(telegram_user_id: int) -> dict:
+        return GROUP_STATUS
+
+    async def fake_draft(*args, **kwargs) -> dict:
+        calls.append(kwargs)
+        return DRAFT_RESPONSE
+
+    _patch(monkeypatch, get_my_group=fake_status, draft_schedule=fake_draft)
+    downloads = _patch_download(monkeypatch)
+
+    await feed_callback(dp, bot, "sched_imp:start:group", 1001)
+    await feed_message(
+        dp,
+        bot,
+        None,
+        1001,
+        update_id=6,
+        photo=photo_sizes(file_size=schedule_handlers.MAX_SCHEDULE_FILE_BYTES + 1),
+    )
+
+    assert calls == []
+    assert downloads == []
+    assert session_fake.sent[-1]["text"] == "Файл слишком большой (максимум 10 МБ)."
+    assert await _state(dp, bot, 1001) == ScheduleStates.waiting_for_import.state
+
+
+@pytest.mark.anyio
+async def test_import_other_media_asks_for_photo_or_text(
+    dp, bot, session_fake, monkeypatch
+) -> None:
+    async def fake_status(telegram_user_id: int) -> dict:
+        return GROUP_STATUS
+
+    _patch(monkeypatch, get_my_group=fake_status)
+
+    await feed_callback(dp, bot, "sched_imp:start:group", 1001)
+    await feed_message(
+        dp,
+        bot,
+        None,
+        1001,
+        update_id=6,
+        sticker={
+            "file_id": "sticker-id",
+            "file_unique_id": "u-sticker",
+            "type": "regular",
+            "width": 512,
+            "height": 512,
+            "is_animated": False,
+            "is_video": False,
+        },
+    )
+
+    assert session_fake.sent[-1]["text"] == (
+        "Отправьте фото, таблицу (CSV/XLSX) или текст расписания."
+    )
+    assert await _state(dp, bot, 1001) == ScheduleStates.waiting_for_import.state
+
+
+@pytest.mark.anyio
+async def test_import_without_slots_keeps_waiting(
+    dp, bot, session_fake, monkeypatch
+) -> None:
+    async def fake_status(telegram_user_id: int) -> dict:
+        return GROUP_STATUS
+
+    async def fake_draft(*args, **kwargs) -> dict:
+        return {"slots": [], "new_subjects": [], "schedule_mode": "weekly"}
+
+    _patch(monkeypatch, get_my_group=fake_status, draft_schedule=fake_draft)
+
+    await feed_callback(dp, bot, "sched_imp:start:group", 1001)
+    await feed_message(dp, bot, "ничего не понял", 1001, update_id=5)
+
+    assert "Не удалось найти пары" in session_fake.sent[-1]["text"]
+    assert _buttons(session_fake.sent[-1]["reply_markup"]) == ["sched_imp:cancel"]
+    assert await _state(dp, bot, 1001) == ScheduleStates.waiting_for_import.state
+
+
+@pytest.mark.anyio
+async def test_import_parse_error_keeps_waiting(
+    dp, bot, session_fake, monkeypatch
+) -> None:
+    """400 от разбора — можно прислать другой файл, состояние не сбрасываем."""
+    async def fake_status(telegram_user_id: int) -> dict:
+        return GROUP_STATUS
+
+    async def fake_draft(*args, **kwargs) -> dict:
+        raise ApiError(400, "Unsupported file format")
+
+    _patch(monkeypatch, get_my_group=fake_status, draft_schedule=fake_draft)
+
+    await feed_callback(dp, bot, "sched_imp:start:group", 1001)
+    await feed_message(dp, bot, "Пн: матан", 1001, update_id=5)
+
+    assert session_fake.sent[-1]["text"] == (
+        "Не удалось разобрать файл или текст. Проверьте формат и попробуйте ещё раз."
+    )
+    assert await _state(dp, bot, 1001) == ScheduleStates.waiting_for_import.state
+
+
+@pytest.mark.anyio
+async def test_import_service_unavailable_clears_state(
+    dp, bot, session_fake, monkeypatch
+) -> None:
+    """503 — повторять бессмысленно, состояние сбрасываем."""
+    async def fake_status(telegram_user_id: int) -> dict:
+        return GROUP_STATUS
+
+    async def fake_draft(*args, **kwargs) -> dict:
+        raise ApiError(503, "LLM unavailable")
+
+    _patch(monkeypatch, get_my_group=fake_status, draft_schedule=fake_draft)
+
+    await feed_callback(dp, bot, "sched_imp:start:group", 1001)
+    await feed_message(dp, bot, "Пн: матан", 1001, update_id=5)
+
+    assert session_fake.sent[-1]["text"] == (
+        "Сервис распознавания временно недоступен, попробуйте позже."
+    )
+    assert await _state(dp, bot, 1001) is None
+
+
+@pytest.mark.anyio
+async def test_import_save_append_uses_bulk_without_replace(
+    dp, bot, session_fake, monkeypatch
+) -> None:
+    bulk_calls: list[tuple] = []
+
+    async def fake_bulk(
+        telegram_user_id: int,
+        slots: list[dict],
+        *,
+        scope: str = "group",
+        replace: bool = False,
+    ) -> list[dict]:
+        bulk_calls.append((telegram_user_id, slots, scope, replace))
+        return []
+
+    async def fake_status(telegram_user_id: int) -> dict:
+        return GROUP_STATUS
+
+    async def fake_draft(*args, **kwargs) -> dict:
+        return DRAFT_RESPONSE
+
+    _patch(
+        monkeypatch,
+        get_my_group=fake_status,
+        draft_schedule=fake_draft,
+        bulk_save_schedule=fake_bulk,
+    )
+
+    preview_id = await _reach_preview(dp, bot, session_fake, monkeypatch)
+    await feed_callback(
+        dp, bot, "sched_imp:save:append", 1001, message_id=preview_id, update_id=9
+    )
+
+    assert bulk_calls == [(1001, NORMALIZED_SLOTS, "group", False)]
+    assert await _state(dp, bot, 1001) is None
+    assert session_fake.answered[-1]["text"] == "Сохранено"
+    edited = session_fake.edits[-1]
+    assert edited["text"] == "✅ Расписание сохранено (2 пар)."
+    assert _buttons(edited["reply_markup"]) == ["sched_view:today"]
+
+
+@pytest.mark.anyio
+async def test_import_save_replace_passes_replace_flag(
+    dp, bot, session_fake, monkeypatch
+) -> None:
+    bulk_calls: list[tuple] = []
+
+    async def fake_bulk(
+        telegram_user_id: int,
+        slots: list[dict],
+        *,
+        scope: str = "group",
+        replace: bool = False,
+    ) -> list[dict]:
+        bulk_calls.append((telegram_user_id, slots, scope, replace))
+        return []
+
+    async def fake_status(telegram_user_id: int) -> dict:
+        return PERSONAL_STATUS
+
+    async def fake_draft(*args, **kwargs) -> dict:
+        return DRAFT_RESPONSE
+
+    _patch(
+        monkeypatch,
+        get_my_group=fake_status,
+        draft_schedule=fake_draft,
+        bulk_save_schedule=fake_bulk,
+    )
+
+    preview_id = await _reach_preview(
+        dp, bot, session_fake, monkeypatch, user_id=1002, scope="personal"
+    )
+    await feed_callback(
+        dp, bot, "sched_imp:save:replace", 1002, message_id=preview_id, update_id=9
+    )
+
+    assert bulk_calls == [(1002, NORMALIZED_SLOTS, "personal", True)]
+
+
+@pytest.mark.anyio
+async def test_import_stale_preview_button_does_not_save(
+    dp, bot, session_fake, monkeypatch
+) -> None:
+    bulk_calls: list[tuple] = []
+
+    async def fake_bulk(*args, **kwargs) -> list[dict]:
+        bulk_calls.append((args, kwargs))
+        return []
+
+    async def fake_status(telegram_user_id: int) -> dict:
+        return GROUP_STATUS
+
+    async def fake_draft(*args, **kwargs) -> dict:
+        return DRAFT_RESPONSE
+
+    _patch(
+        monkeypatch,
+        get_my_group=fake_status,
+        draft_schedule=fake_draft,
+        bulk_save_schedule=fake_bulk,
+    )
+
+    await _reach_preview(dp, bot, session_fake, monkeypatch)
+    await feed_callback(
+        dp,
+        bot,
+        "sched_imp:save:append",
+        1001,
+        message_id=999,  # кнопка другого (старого) предпросмотра
+        update_id=9,
+    )
+
+    assert bulk_calls == []
+    assert session_fake.answered[-1]["show_alert"] is True
+    assert "устарело" in session_fake.answered[-1]["text"]
+    assert await _state(dp, bot, 1001) == ScheduleStates.confirming_import.state
+
+
+@pytest.mark.anyio
+async def test_import_save_error_keeps_state_for_retry(
+    dp, bot, session_fake, monkeypatch
+) -> None:
+    async def fake_bulk(*args, **kwargs) -> list[dict]:
+        raise ApiError(400, "Slots list is empty")
+
+    async def fake_status(telegram_user_id: int) -> dict:
+        return GROUP_STATUS
+
+    async def fake_draft(*args, **kwargs) -> dict:
+        return DRAFT_RESPONSE
+
+    _patch(
+        monkeypatch,
+        get_my_group=fake_status,
+        draft_schedule=fake_draft,
+        bulk_save_schedule=fake_bulk,
+    )
+
+    preview_id = await _reach_preview(dp, bot, session_fake, monkeypatch)
+    await feed_callback(
+        dp, bot, "sched_imp:save:append", 1001, message_id=preview_id, update_id=9
+    )
+
+    assert session_fake.answered[-1]["show_alert"] is True
+    # Кнопку можно нажать повторно — состояние и предпросмотр на месте.
+    assert await _state(dp, bot, 1001) == ScheduleStates.confirming_import.state
+
+
+@pytest.mark.anyio
+async def test_import_cancel_clears_state_and_keyboard(
+    dp, bot, session_fake, monkeypatch
+) -> None:
+    async def fake_status(telegram_user_id: int) -> dict:
+        return GROUP_STATUS
+
+    _patch(monkeypatch, get_my_group=fake_status)
+
+    await feed_callback(dp, bot, "sched_imp:start:group", 1001)
+    await feed_callback(dp, bot, "sched_imp:cancel", 1001, update_id=7)
+
+    assert await _state(dp, bot, 1001) is None
+    edited = session_fake.edits[-1]
+    assert edited["text"] == "Загрузка расписания отменена."
+    assert edited["reply_markup"].inline_keyboard == []

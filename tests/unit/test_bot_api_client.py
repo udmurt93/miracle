@@ -728,3 +728,102 @@ async def test_clear_personal_schedule_propagates_404(fake_http: _Recorder) -> N
 
     assert exc_info.value.status_code == 404
 
+
+@pytest.mark.anyio
+async def test_draft_schedule_sends_text_and_uses_long_timeout(
+    fake_http: _Recorder,
+) -> None:
+    draft = {
+        "slots": [{"weekday": 0, "subject": "Математика", "week_type": "every"}],
+        "new_subjects": [],
+        "schedule_mode": "weekly",
+    }
+    fake_http.queue(_json_response(200, draft))
+
+    result = await api_client.draft_schedule(555, "personal", raw_text="Пн: матан")
+
+    assert result == draft
+    call = fake_http.calls[0]
+    assert call["method"] == "POST"
+    assert call["url"] == "/schedule/draft"
+    assert call["kwargs"]["json"] == {
+        "telegram_user_id": 555,
+        "scope": "personal",
+        "raw_text": "Пн: матан",
+    }
+    # Разбор фото занимает до 30 секунд: дефолтного таймаута клиента мало.
+    assert call["kwargs"]["timeout"] == 60.0
+
+
+@pytest.mark.anyio
+async def test_draft_schedule_sends_base64_file_payload(fake_http: _Recorder) -> None:
+    fake_http.queue(_json_response(200, {"slots": []}))
+
+    await api_client.draft_schedule(
+        555,
+        file_base64="ZmFrZQ==",
+        filename="schedule.jpg",
+        mime_type="image/jpeg",
+    )
+
+    assert fake_http.calls[0]["kwargs"]["json"] == {
+        "telegram_user_id": 555,
+        "scope": "group",
+        "file_base64": "ZmFrZQ==",
+        "filename": "schedule.jpg",
+        "mime_type": "image/jpeg",
+    }
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("status_code", [400, 413, 503])
+async def test_draft_schedule_propagates_errors(
+    fake_http: _Recorder, status_code: int
+) -> None:
+    fake_http.queue(_json_response(status_code, {"detail": "failed"}))
+
+    with pytest.raises(ApiError) as exc_info:
+        await api_client.draft_schedule(555, raw_text="Пн: матан")
+
+    assert exc_info.value.status_code == status_code
+
+
+@pytest.mark.anyio
+async def test_bulk_save_schedule_sends_slots_scope_and_replace(
+    fake_http: _Recorder,
+) -> None:
+    entries = [
+        {"id": 1, "weekday": 0, "subject": "Математика", "week_type": "every"}
+    ]
+    fake_http.queue(_json_response(200, entries))
+    slots = [{"weekday": 0, "subject": "Математика", "week_type": "every"}]
+
+    result = await api_client.bulk_save_schedule(
+        555, slots, scope="personal", replace=True
+    )
+
+    assert result == entries
+    call = fake_http.calls[0]
+    assert call["method"] == "POST"
+    assert call["url"] == "/schedule/bulk"
+    assert call["kwargs"]["json"] == {
+        "telegram_user_id": 555,
+        "scope": "personal",
+        "replace": True,
+        "slots": slots,
+    }
+
+
+@pytest.mark.anyio
+async def test_bulk_save_schedule_propagates_403(fake_http: _Recorder) -> None:
+    fake_http.queue(
+        _json_response(403, {"detail": "Only the group owner can change the schedule"})
+    )
+
+    with pytest.raises(ApiError) as exc_info:
+        await api_client.bulk_save_schedule(
+            555, [{"weekday": 0, "subject": "Математика", "week_type": "every"}]
+        )
+
+    assert exc_info.value.status_code == 403
+

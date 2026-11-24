@@ -11,6 +11,8 @@ from bot.formatting import (
     SCHEDULE_NAV_TODAY,
     SCHEDULE_NAV_TOMORROW,
     SCHEDULE_NAV_WEEK,
+    SCHEDULE_OPEN_BUTTON_TEXT,
+    SCHEDULE_OPEN_CALLBACK,
     SCHEDULE_SETUP_BUTTON_TEXT,
     SCHEDULE_SETUP_CALLBACK,
     SCHEDULE_BACK_TO_VIEW_CALLBACK,
@@ -197,6 +199,14 @@ def schedule_manage_keyboard(
                 )
             ]
         )
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="📷 Загрузить фото / файл / текст",
+                    callback_data="sched_imp:start:personal",
+                )
+            ]
+        )
         if has_personal:
             rows.append(
                 [
@@ -216,6 +226,14 @@ def schedule_manage_keyboard(
                 InlineKeyboardButton(
                     text="✏️ Добавить / править пары",
                     callback_data="sched_edit:group",
+                )
+            ]
+        )
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="📷 Загрузить фото / файл / текст",
+                    callback_data="sched_imp:start:group",
                 )
             ]
         )
@@ -288,6 +306,74 @@ def schedule_cancel_keyboard() -> InlineKeyboardMarkup:
                 InlineKeyboardButton(
                     text="❌ Отмена",
                     callback_data="sched_add:cancel",
+                )
+            ]
+        ]
+    )
+
+
+def schedule_import_cancel_keyboard() -> InlineKeyboardMarkup:
+    """Единственная кнопка «Отмена» — пока ждём фото/файл/текст импорта."""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="❌ Отмена",
+                    callback_data="sched_imp:cancel",
+                )
+            ]
+        ]
+    )
+
+
+def schedule_import_confirm_keyboard(has_existing: bool) -> InlineKeyboardMarkup:
+    """Подтверждение импорта: дополнить или заменить расписание.
+
+    В непустой области замена стирает её целиком — поэтому это отдельная
+    кнопка, а не дефолт. В пустой области добавлять нечего: там сохранение
+    одно, и вопрос «дополнить/заменить» пользователю не задаём.
+    """
+    if has_existing:
+        rows = [
+            [
+                InlineKeyboardButton(
+                    text="➕ Дополнить",
+                    callback_data="sched_imp:save:append",
+                ),
+                InlineKeyboardButton(
+                    text="♻️ Заменить целиком",
+                    callback_data="sched_imp:save:replace",
+                ),
+            ]
+        ]
+    else:
+        rows = [
+            [
+                InlineKeyboardButton(
+                    text="✅ Сохранить расписание",
+                    callback_data="sched_imp:save:append",
+                )
+            ]
+        ]
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text="❌ Отмена",
+                callback_data="sched_imp:cancel",
+            )
+        ]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def schedule_open_keyboard() -> InlineKeyboardMarkup:
+    """Кнопка «Открыть расписание» после успешного импорта."""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=SCHEDULE_OPEN_BUTTON_TEXT,
+                    callback_data=SCHEDULE_OPEN_CALLBACK,
                 )
             ]
         ]

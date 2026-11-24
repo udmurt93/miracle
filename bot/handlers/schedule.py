@@ -16,16 +16,23 @@
 бэкенд решает сам, а бот лишь передаёт `scope`. Режим расписания и чётность
 недели — свойства группы: читаем их из `GET /groups/me`, чтобы правило якоря
 чётности не дублировалось в боте.
+
+Импорт (Шаг 14.3б) — отдельная ветка: фото/CSV/XLSX/текст уходят в
+`POST /schedule/draft` (read-only), предпросмотр показывает распознанные пары,
+а запись происходит только по кнопке через `POST /schedule/bulk` — с выбором
+«Дополнить» или «Заменить целиком».
 """
 
 from __future__ import annotations
 
+import base64
+import io
 import logging
 from datetime import date, timedelta
 
 import httpx
 from aiogram import F, Router
-from aiogram.enums import ChatType
+from aiogram.enums import ChatAction, ChatType
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command, StateFilter
 from aiogram.fsm.context import FSMContext
@@ -48,6 +55,7 @@ from bot.formatting import (
     format_schedule,
     format_schedule_day,
     format_schedule_day_edit,
+    format_schedule_draft,
     format_schedule_empty,
 )
 from bot.keyboards import (
@@ -55,7 +63,9 @@ from bot.keyboards import (
     onboarding_keyboard,
     schedule_cancel_keyboard,
     schedule_edit_weekdays_keyboard,
+    schedule_import_cancel_keyboard,
     schedule_manage_keyboard,
+    schedule_open_keyboard,
     schedule_parity_keyboard,
     schedule_scope_choice_keyboard,
     schedule_week_type_keyboard,
@@ -115,6 +125,64 @@ GROUP_SCHEDULE_EMPTY_TEXT = "Общее расписание пустое"
 WEEKDAY_PROMPT_TEXT = "Выберите день недели:"
 
 SCOPES = ("group", "personal")
+
+# --- импорт расписания (Шаг 14.3б) ---
+
+# Лимит размера файла совпадает с бэкендом (10 МБ): проверяем в боте, чтобы
+# не гонять мегабайты по сети ради 413.
+MAX_SCHEDULE_FILE_BYTES = 10 * 1024 * 1024
+SUPPORTED_SCHEDULE_EXTENSIONS = {
+    ".csv",
+    ".xlsx",
+    ".jpg",
+    ".jpeg",
+    ".png",
+    ".webp",
+}
+# Mime по расширению: нужен, когда Telegram не прислал свой.
+SCHEDULE_DOCUMENT_MIME_TYPES = {
+    ".csv": "text/csv",
+    ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".png": "image/png",
+    ".webp": "image/webp",
+}
+SCHEDULE_IMPORT_PROMPT_TEXT = (
+    "Отправьте расписание одним сообщением:\n"
+    "• фото или скриншот (JPG/PNG)\n"
+    "• таблицу (CSV или XLSX, до 10 МБ)\n"
+    "• или список текстом (например: «Пн: математика, физика»)"
+)
+SCHEDULE_IMPORT_PARSE_ERROR_TEXT = (
+    "Не удалось разобрать файл или текст. Проверьте формат и попробуйте ещё раз."
+)
+SCHEDULE_FILE_TOO_LARGE_TEXT = "Файл слишком большой (максимум 10 МБ)."
+SCHEDULE_UNSUPPORTED_FORMAT_TEXT = (
+    "Поддерживаются только фото (JPG, PNG, WEBP) и таблицы (CSV, XLSX)."
+)
+SCHEDULE_IMPORT_OTHER_MEDIA_TEXT = (
+    "Отправьте фото, таблицу (CSV/XLSX) или текст расписания."
+)
+SCHEDULE_IMPORT_DOWNLOAD_ERROR_TEXT = (
+    "Не удалось получить файл. Попробуйте отправить его ещё раз."
+)
+SCHEDULE_IMPORT_EMPTY_TEXT = (
+    "Не удалось найти пары. Попробуйте отправить другое фото/файл "
+    "или написать текстом."
+)
+SCHEDULE_IMPORT_OWNER_ONLY_TEXT = (
+    "Эта операция доступна только владельцу группы."
+)
+SCHEDULE_IMPORT_UNAVAILABLE_TEXT = (
+    "Сервис распознавания временно недоступен, попробуйте позже."
+)
+SCHEDULE_IMPORT_STALE_TEXT = (
+    "Это подтверждение устарело, загрузите расписание заново"
+)
+SCHEDULE_SAVED_TEMPLATE = "✅ Расписание сохранено ({count} пар)."
+SCHEDULE_SAVED_TOAST = "Сохранено"
+SCHEDULE_IMPORT_CANCELLED_TEXT = "Загрузка расписания отменена."
 
 # Какую дату показывает каждая вкладка просмотра.
 VIEW_OFFSETS = {
@@ -1006,3 +1074,343 @@ async def handle_mode_weekly(callback: CallbackQuery, state: FSMContext) -> None
     # Незавершённый выбор чётности больше не актуален: режим уже переключён.
     await state.clear()
     await _render_group_manage(callback, WEEKLY_MODE_TEXT)
+
+
+# --- импорт расписания (Шаг 14.3б) ---
+
+
+async def _download_file_bytes(bot, file_id: str) -> bytes:
+    """Скачать файл из Telegram в память.
+
+    Отдельная функция — единственная точка скачивания в этом сценарии: тесты
+    подменяют её, поэтому ни один тест не ходит в сеть Telegram.
+    """
+    buffer = io.BytesIO()
+    await bot.download(file_id, destination=buffer)
+    return buffer.getvalue()
+
+
+def _filename_extension(filename: str | None) -> str:
+    """Расширение файла в нижнем регистре ('.pdf', '.xlsx') или пусто."""
+    name = (filename or "").strip().lower()
+    if "." not in name:
+        return ""
+    return "." + name.rsplit(".", 1)[1]
+
+
+async def _current_import_scope(message: Message, state: FSMContext) -> str | None:
+    """Область импорта из FSM; без неё просим открыть настройку заново."""
+    data = await state.get_data()
+    scope = data.get("import_scope")
+    if scope not in SCOPES:
+        await state.clear()
+        await message.answer(MISSING_SCOPE_TEXT)
+        return None
+    return scope
+
+
+async def _parse_import_source(
+    message: Message,
+    state: FSMContext,
+    scope: str,
+    source: dict,
+) -> None:
+    """Отправить источник в черновик импорта и показать предпросмотр.
+
+    Состояние сбрасывается только когда продолжать бессмысленно: нет прав,
+    недоступен сервис распознавания. Ошибки формата (400) и размера (413)
+    оставляют `waiting_for_import` — пользователь просто пришлёт другой файл.
+
+    Предпросмотр отправляется ДО записи `confirming_import`: его id отличает
+    кнопки актуального предпросмотра от кнопок предыдущего (как в Шаге 9.4).
+    """
+    await message.bot.send_chat_action(message.chat.id, ChatAction.TYPING)
+    try:
+        draft = await api_client.draft_schedule(
+            message.from_user.id, scope, **source
+        )
+    except ApiError as error:
+        if error.status_code == 400:
+            await message.answer(
+                SCHEDULE_IMPORT_PARSE_ERROR_TEXT,
+                reply_markup=schedule_import_cancel_keyboard(),
+            )
+            return
+        if error.status_code == 413:
+            await message.answer(
+                SCHEDULE_FILE_TOO_LARGE_TEXT,
+                reply_markup=schedule_import_cancel_keyboard(),
+            )
+            return
+        if error.status_code == 403:
+            await state.clear()
+            await message.answer(SCHEDULE_IMPORT_OWNER_ONLY_TEXT)
+            return
+        if error.status_code == 404:
+            await state.clear()
+            await message.answer(NOT_IN_GROUP_TEXT, reply_markup=onboarding_keyboard())
+            return
+        _log_api_error(error, "draft_schedule")
+        await state.clear()
+        await message.answer(SCHEDULE_IMPORT_UNAVAILABLE_TEXT)
+        return
+    except (httpx.ConnectError, httpx.TimeoutException) as error:
+        logger.warning("Backend unavailable on draft_schedule: %s", error)
+        await state.clear()
+        await message.answer(SCHEDULE_IMPORT_UNAVAILABLE_TEXT)
+        return
+
+    slots = [
+        {
+            "weekday": slot.get("weekday"),
+            "subject": slot.get("subject"),
+            "week_type": slot.get("week_type") or WEEK_TYPE_EVERY,
+        }
+        for slot in draft.get("slots") or []
+    ]
+    if not slots:
+        # Ничего не распознано — остаёмся в ожидании другого ввода.
+        await message.answer(
+            SCHEDULE_IMPORT_EMPTY_TEXT,
+            reply_markup=schedule_import_cancel_keyboard(),
+        )
+        return
+
+    # Актуальный набор кнопок зависит от того, есть ли уже пары в области:
+    # «Дополнить/Заменить» или одно «Сохранить».
+    try:
+        group = await _load_group(message.from_user.id)
+    except ApiError as error:
+        _log_api_error(error, "get_my_group")
+        await message.answer(SERVICE_UNAVAILABLE_TEXT)
+        return
+    except (httpx.ConnectError, httpx.TimeoutException) as error:
+        logger.warning("Backend unavailable on get_my_group: %s", error)
+        await message.answer(SERVICE_UNAVAILABLE_TEXT)
+        return
+
+    if group is None:
+        await state.clear()
+        await message.answer(NOT_IN_GROUP_TEXT, reply_markup=onboarding_keyboard())
+        return
+
+    has_existing = (
+        _has_personal_schedule(group)
+        if scope == "personal"
+        else _has_group_schedule(group)
+    )
+    text, keyboard = format_schedule_draft(
+        draft, scope=scope, has_existing=has_existing
+    )
+    sent = await message.answer(text, parse_mode="HTML", reply_markup=keyboard)
+    await state.set_state(ScheduleStates.confirming_import)
+    await state.update_data(
+        import_scope=scope,
+        import_slots=slots,
+        import_draft_message_id=sent.message_id,
+    )
+
+
+@router.callback_query(F.data.startswith("sched_imp:start:"))
+async def handle_import_start(callback: CallbackQuery, state: FSMContext) -> None:
+    """Начать импорт расписания в выбранную область."""
+    parts = callback.data.split(":")
+    if len(parts) != 3 or parts[2] not in SCOPES:
+        await callback.answer(GENERIC_ERROR_TEXT, show_alert=True)
+        return
+    scope = parts[2]
+
+    await state.clear()
+    try:
+        group = await _load_group(callback.from_user.id)
+    except ApiError as error:
+        _log_api_error(error, "get_my_group")
+        await callback.answer(_error_text(error), show_alert=True)
+        return
+    except (httpx.ConnectError, httpx.TimeoutException) as error:
+        logger.warning("Backend unavailable on get_my_group: %s", error)
+        await callback.answer(SERVICE_UNAVAILABLE_TEXT, show_alert=True)
+        return
+
+    if group is None:
+        await callback.answer(NOT_IN_GROUP_TEXT, show_alert=True)
+        return
+    if scope == "group" and not group.get("is_owner"):
+        await callback.answer(OWNER_ONLY_TEXT, show_alert=True)
+        return
+
+    await state.set_state(ScheduleStates.waiting_for_import)
+    await state.update_data(import_scope=scope)
+    await _edit_message(
+        callback, SCHEDULE_IMPORT_PROMPT_TEXT, schedule_import_cancel_keyboard()
+    )
+    await callback.answer()
+
+
+@router.message(
+    F.chat.type == ChatType.PRIVATE,
+    StateFilter(ScheduleStates.waiting_for_import),
+    F.text,
+    _is_not_command,
+)
+async def handle_import_text(message: Message, state: FSMContext) -> None:
+    """Импорт из текста: список пар в свободной форме."""
+    text = (message.text or "").strip()
+    if not text:
+        await message.answer(
+            SCHEDULE_IMPORT_PROMPT_TEXT,
+            reply_markup=schedule_import_cancel_keyboard(),
+        )
+        return
+
+    scope = await _current_import_scope(message, state)
+    if scope is None:
+        return
+
+    await _parse_import_source(message, state, scope, {"raw_text": text})
+
+
+@router.message(
+    F.chat.type == ChatType.PRIVATE,
+    StateFilter(ScheduleStates.waiting_for_import),
+    F.photo | F.document,
+)
+async def handle_import_file(message: Message, state: FSMContext) -> None:
+    """Импорт из фото или документа (CSV/XLSX/картинка)."""
+    scope = await _current_import_scope(message, state)
+    if scope is None:
+        return
+
+    if message.photo:
+        candidate = message.photo[-1]
+        filename = "schedule.jpg"
+        mime_type = "image/jpeg"
+    else:
+        document = message.document
+        candidate = document
+        filename = (document.file_name or "").strip()
+        extension = _filename_extension(filename)
+        if extension not in SUPPORTED_SCHEDULE_EXTENSIONS:
+            # .pdf/.docx и прочее: состояние не сбрасываем, ждём другой файл.
+            await message.answer(
+                SCHEDULE_UNSUPPORTED_FORMAT_TEXT,
+                reply_markup=schedule_import_cancel_keyboard(),
+            )
+            return
+        mime_type = (
+            (document.mime_type or "").strip().lower()
+            or SCHEDULE_DOCUMENT_MIME_TYPES[extension]
+        )
+        if not filename:
+            filename = f"schedule{extension}"
+
+    file_size = getattr(candidate, "file_size", None)
+    if file_size is not None and file_size > MAX_SCHEDULE_FILE_BYTES:
+        await message.answer(
+            SCHEDULE_FILE_TOO_LARGE_TEXT,
+            reply_markup=schedule_import_cancel_keyboard(),
+        )
+        return
+
+    try:
+        data = await _download_file_bytes(message.bot, candidate.file_id)
+    except Exception:  # noqa: BLE001 — падение скачивания не должно ронять polling
+        logger.exception("Failed to download schedule file %s", candidate.file_id)
+        await message.answer(
+            SCHEDULE_IMPORT_DOWNLOAD_ERROR_TEXT,
+            reply_markup=schedule_import_cancel_keyboard(),
+        )
+        return
+
+    await _parse_import_source(
+        message,
+        state,
+        scope,
+        {
+            "file_base64": base64.b64encode(data).decode("ascii"),
+            "filename": filename,
+            "mime_type": mime_type,
+        },
+    )
+
+
+@router.message(
+    F.chat.type == ChatType.PRIVATE,
+    StateFilter(ScheduleStates.waiting_for_import),
+    ~F.text,
+)
+async def handle_import_other_media(message: Message) -> None:
+    """Стикер, голосовое и прочее: просим фото, таблицу или текст."""
+    await message.answer(
+        SCHEDULE_IMPORT_OTHER_MEDIA_TEXT,
+        reply_markup=schedule_import_cancel_keyboard(),
+    )
+
+
+@router.callback_query(F.data.startswith("sched_imp:save:"))
+async def handle_import_save(callback: CallbackQuery, state: FSMContext) -> None:
+    """Сохранить предпросмотр: дополнить расписание или заменить целиком."""
+    parts = callback.data.split(":")
+    if len(parts) != 3 or parts[2] not in ("append", "replace"):
+        await callback.answer(GENERIC_ERROR_TEXT, show_alert=True)
+        return
+    mode = parts[2]
+
+    data = await state.get_data()
+    current_state = await state.get_state()
+    slots = data.get("import_slots") or []
+    if (
+        current_state != ScheduleStates.confirming_import.state
+        or not slots
+        or callback.message is None
+        or callback.message.message_id != data.get("import_draft_message_id")
+    ):
+        # Кнопки старого предпросмотра: состояние уже другое или это не то
+        # сообщение. Сохранять по ним нельзя — иначе подтвердится чужой набор.
+        await callback.answer(SCHEDULE_IMPORT_STALE_TEXT, show_alert=True)
+        return
+
+    scope = data.get("import_scope")
+    if scope not in SCOPES:
+        await state.clear()
+        await callback.answer(MISSING_SCOPE_TEXT, show_alert=True)
+        return
+
+    try:
+        await api_client.bulk_save_schedule(
+            callback.from_user.id,
+            slots,
+            scope=scope,
+            replace=(mode == "replace"),
+        )
+    except ApiError as error:
+        if error.status_code == 403:
+            await state.clear()
+            await callback.answer(OWNER_ONLY_TEXT, show_alert=True)
+            return
+        _log_api_error(error, "bulk_save_schedule")
+        # Состояние не сбрасываем: кнопку можно нажать повторно.
+        await callback.answer(_error_text(error), show_alert=True)
+        return
+    except (httpx.ConnectError, httpx.TimeoutException) as error:
+        logger.warning("Backend unavailable on bulk_save_schedule: %s", error)
+        await callback.answer(SERVICE_UNAVAILABLE_TEXT, show_alert=True)
+        return
+
+    await state.clear()
+    await callback.answer(SCHEDULE_SAVED_TOAST)
+    await _edit_message(
+        callback,
+        SCHEDULE_SAVED_TEMPLATE.format(count=len(slots)),
+        schedule_open_keyboard(),
+    )
+
+
+@router.callback_query(F.data == "sched_imp:cancel")
+async def handle_import_cancel(callback: CallbackQuery, state: FSMContext) -> None:
+    """Отменить импорт и убрать клавиатуру."""
+    await state.clear()
+    await callback.message.edit_text(
+        SCHEDULE_IMPORT_CANCELLED_TEXT, reply_markup=empty_keyboard()
+    )
+    await callback.answer()
