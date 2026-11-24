@@ -8,11 +8,13 @@ from sqlalchemy import (
     Date,
     DateTime,
     ForeignKey,
+    Index,
     Integer,
     String,
     Text,
     UniqueConstraint,
     func,
+    text,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
@@ -118,15 +120,36 @@ class Subject(Base):
 
 class ScheduleEntry(Base):
     __tablename__ = "schedule_entries"
+    # Уникальность слота разная для общего и личного расписания, поэтому
+    # вместо одного UniqueConstraint — два ЧАСТИЧНЫХ индекса. Обычный UNIQUE
+    # здесь не годится: в PostgreSQL (и в SQLite) два NULL считаются разными
+    # значениями, то есть по UNIQUE(group_id, user_id, ...) общие слоты
+    # (user_id IS NULL) можно было бы вставлять дублями. Частичный индекс
+    # покрывает ровно ту область, где user_id определён.
     __table_args__ = (
-        UniqueConstraint(
+        Index(
+            "uq_schedule_entries_group_slot",
             "group_id", "weekday", "subject_id", "week_type",
-            name="uq_schedule_entries_group_id_weekday_subject_id_week_type",
+            unique=True,
+            postgresql_where=text("user_id IS NULL"),
+            sqlite_where=text("user_id IS NULL"),
+        ),
+        Index(
+            "uq_schedule_entries_personal_slot",
+            "group_id", "user_id", "weekday", "subject_id", "week_type",
+            unique=True,
+            postgresql_where=text("user_id IS NOT NULL"),
+            sqlite_where=text("user_id IS NOT NULL"),
         ),
     )
 
     id: Mapped[int] = mapped_column(primary_key=True)
     group_id: Mapped[int] = mapped_column(ForeignKey("groups.id"), nullable=False)
+    # NULL — слот ОБЩЕГО расписания группы; user_id — слот ЛИЧНОГО
+    # расписания участника внутри той же группы.
+    user_id: Mapped[int | None] = mapped_column(
+        ForeignKey("users.id"), nullable=True
+    )
     # 0 = понедельник, 6 = воскресенье.
     weekday: Mapped[int] = mapped_column(Integer, nullable=False)
     subject_id: Mapped[int] = mapped_column(
@@ -155,6 +178,11 @@ class HomeworkItem(Base):
     raw_text: Mapped[str] = mapped_column(Text, nullable=False)
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
     deadline: Mapped[date | None] = mapped_column(Date, nullable=True)
+    # True — срок не задан явно и считается по расписанию: для каждого
+    # студента по ЕГО активному расписанию от даты создания задания.
+    deadline_from_schedule: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default="false"
+    )
     created_by: Mapped[int] = mapped_column(ForeignKey("users.id"), nullable=False)
     created_at: Mapped[datetime] = mapped_column(
         DateTime, server_default=func.now(), nullable=False

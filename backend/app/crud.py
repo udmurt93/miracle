@@ -4,7 +4,7 @@ import re
 import secrets
 from datetime import date, datetime, timedelta, timezone
 
-from sqlalchemy import case, or_, select, update
+from sqlalchemy import case, delete, func, or_, select, update
 from sqlalchemy.orm import Session, joinedload, selectinload
 
 from backend.app.llm.schemas import ParsedHomework
@@ -336,18 +336,59 @@ def set_group_schedule_mode(
     return group
 
 
+def _schedule_scope(user_id: int | None):
+    """Условие «слот принадлежит этой области расписания».
+
+    user_id=None — ОБЩЕЕ расписание группы (user_id IS NULL), иначе — ЛИЧНОЕ
+    расписание этого участника. `IS NULL` здесь обязателен: `== None` в SQL
+    превратился бы в `user_id = NULL`, что не истинно ни для одной строки.
+    """
+    if user_id is None:
+        return ScheduleEntry.user_id.is_(None)
+    return ScheduleEntry.user_id == user_id
+
+
+def has_group_schedule(session: Session, group_id: int) -> bool:
+    """Есть ли у группы хотя бы один слот общего расписания."""
+    found = session.scalar(
+        select(func.count())
+        .select_from(ScheduleEntry)
+        .where(
+            ScheduleEntry.group_id == group_id,
+            ScheduleEntry.user_id.is_(None),
+        )
+    )
+    return bool(found)
+
+
+def has_personal_schedule(session: Session, group_id: int, user_id: int) -> bool:
+    """Есть ли у участника хотя бы один слот личного расписания в группе."""
+    found = session.scalar(
+        select(func.count())
+        .select_from(ScheduleEntry)
+        .where(
+            ScheduleEntry.group_id == group_id,
+            ScheduleEntry.user_id == user_id,
+        )
+    )
+    return bool(found)
+
+
 def upsert_schedule_entry(
     session: Session,
     group_id: int,
     weekday: int,
     subject_id: int,
     week_type: str = WEEK_TYPE_EVERY,
+    user_id: int | None = None,
 ) -> ScheduleEntry:
     """Добавить предмет в расписание дня (идемпотентно).
 
-    Идемпотентность — в пределах типа недели: один и тот же предмет в один
-    день недели может стоять и в "odd", и в "even" (в вузе пара бывает
-    раз в две недели), но второй такой же слот того же типа не создаётся.
+    Идемпотентность — в пределах типа недели и ОБЛАСТИ расписания: один и тот
+    же предмет в один день недели может стоять и в "odd", и в "even" (в вузе
+    пара бывает раз в две недели), но второй такой же слот того же типа не
+    создаётся. user_id=None — общее расписание группы, user_id — личное
+    расписание участника: одинаковый слот может существовать в обеих областях.
     """
     if week_type not in ALLOWED_WEEK_TYPES:
         raise ValueError(
@@ -361,11 +402,13 @@ def upsert_schedule_entry(
             ScheduleEntry.weekday == weekday,
             ScheduleEntry.subject_id == subject_id,
             ScheduleEntry.week_type == week_type,
+            _schedule_scope(user_id),
         )
     )
     if entry is None:
         entry = ScheduleEntry(
             group_id=group_id,
+            user_id=user_id,
             weekday=weekday,
             subject_id=subject_id,
             week_type=week_type,
@@ -375,16 +418,23 @@ def upsert_schedule_entry(
     return entry
 
 
-def delete_schedule_entry(session: Session, group_id: int, entry_id: int) -> bool:
-    """Удалить слот расписания своей группы.
+def delete_schedule_entry(
+    session: Session,
+    group_id: int,
+    entry_id: int,
+    user_id: int | None = None,
+) -> bool:
+    """Удалить слот расписания своей группы в своей области.
 
-    Слот ищется вместе с group_id: чужой слот не удаляется даже при известном
-    id. False, если слота нет или он принадлежит другой группе.
+    Слот ищется вместе с group_id И областью user_id: чужой слот не удаляется
+    даже при известном id, а личный запрос не может снести общий слот (и
+    наоборот). False, если слота нет, он в другой группе или в другой области.
     """
     entry = session.scalar(
         select(ScheduleEntry).where(
             ScheduleEntry.id == entry_id,
             ScheduleEntry.group_id == group_id,
+            _schedule_scope(user_id),
         )
     )
     if entry is None:
@@ -395,18 +445,40 @@ def delete_schedule_entry(session: Session, group_id: int, entry_id: int) -> boo
     return True
 
 
-def list_schedule(session: Session, group_id: int) -> list[ScheduleEntry]:
-    """Расписание группы: по дню недели, типу недели, затем по id слота.
+def list_schedule(
+    session: Session,
+    group_id: int,
+    user_id: int | None = None,
+    effective: bool = False,
+) -> list[ScheduleEntry]:
+    """Расписание: по дню недели, типу недели, затем по id слота.
+
+    user_id=None — общее расписание группы, user_id — личное расписание
+    участника (только оно, без подмешивания общего).
+
+    effective=True включает трёхуровневый фолбэк «что реально действует у
+    этого участника»: есть личное расписание → оно; иначе общее расписание
+    группы; нет ни того ни другого → пустой список. Без user_id флаг ничего
+    не меняет: другого расписания у группы нет.
 
     Порядок внутри дня — по id, а не по предмету: он стабилен и понятен
     (порядок добавления), тогда как id предмета зависит от момента его
     создания. Предмет подгружается сразу (joinedload), чтобы `entry.subject.name`
     был доступен без лишнего запроса на каждую строку.
     """
+    scope_user_id = (
+        _active_schedule_scope_user_id(session, group_id, user_id)
+        if effective and user_id is not None
+        else user_id
+    )
+
     stmt = (
         select(ScheduleEntry)
         .options(joinedload(ScheduleEntry.subject))
-        .where(ScheduleEntry.group_id == group_id)
+        .where(
+            ScheduleEntry.group_id == group_id,
+            _schedule_scope(scope_user_id),
+        )
         .order_by(
             ScheduleEntry.weekday.asc(),
             ScheduleEntry.week_type.asc(),
@@ -416,11 +488,187 @@ def list_schedule(session: Session, group_id: int) -> list[ScheduleEntry]:
     return list(session.scalars(stmt).all())
 
 
+def _active_schedule_scope_user_id(
+    session: Session, group_id: int, user_id: int | None
+) -> int | None:
+    """В чьей области лежит АКТИВНОЕ расписание участника.
+
+    Личное расписание перекрывает общее целиком, а не по отдельным дням:
+    участник либо ведёт своё расписание, либо живёт по общему. Поэтому
+    возвращается ровно одна область — без слияния двух списков, где один
+    и тот же день мог бы прийти из двух источников.
+    """
+    if user_id is None:
+        return None
+    if has_personal_schedule(session, group_id, user_id):
+        return user_id
+    return None
+
+
+def copy_group_schedule_to_personal(
+    session: Session, group_id: int, user_id: int
+) -> list[ScheduleEntry]:
+    """Скопировать общее расписание группы в личное расписание участника.
+
+    Текущие личные слоты заменяются копией общего расписания (повторный вызов
+    даёт то же состояние). Общие слоты не меняются — это копия, а не перенос.
+    Пустое общее расписание даёт пустое личное.
+    """
+    clear_personal_schedule(session, group_id, user_id)
+
+    for group_entry in list_schedule(session, group_id):
+        session.add(
+            ScheduleEntry(
+                group_id=group_id,
+                user_id=user_id,
+                weekday=group_entry.weekday,
+                subject_id=group_entry.subject_id,
+                week_type=group_entry.week_type,
+            )
+        )
+    session.flush()
+    return list_schedule(session, group_id, user_id=user_id)
+
+
+def clear_personal_schedule(
+    session: Session, group_id: int, user_id: int
+) -> int:
+    """Удалить все личные слоты участника. Возвращает число удалённых строк.
+
+    Общее расписание группы не трогается: это разные области (см. частичные
+    уникальные индексы), и личный «сброс» не должен менять расписание группы.
+    """
+    result = session.execute(
+        delete(ScheduleEntry).where(
+            ScheduleEntry.group_id == group_id,
+            ScheduleEntry.user_id == user_id,
+        )
+    )
+    session.flush()
+    return int(result.rowcount or 0)
+
+
+def bulk_save_schedule(
+    session: Session,
+    group_id: int,
+    slots: list[tuple[int, int, str]],
+    *,
+    user_id: int | None = None,
+    replace: bool = False,
+) -> list[ScheduleEntry]:
+    """Сохранить пачку слотов (weekday, subject_id, week_type) одной области.
+
+    user_id=None — общее расписание группы, user_id — личное расписание
+    участника. Все week_type проверяются ДО любой записи: иначе один неверный
+    тип в середине списка оставил бы в БД половину импорта.
+
+    replace=True заменяет содержимое ТОЛЬКО этой области (личный импорт не
+    стирает общее расписание и наоборот). Дубли внутри пачки схлопываются:
+    запись идёт через upsert_schedule_entry. Возвращается актуальное состояние
+    области, а не только что добавленные строки.
+    """
+    for _weekday, _subject_id, week_type in slots:
+        if week_type not in ALLOWED_WEEK_TYPES:
+            raise ValueError(
+                f"Unknown week type {week_type!r}; "
+                f"expected one of {sorted(ALLOWED_WEEK_TYPES)}"
+            )
+
+    if replace:
+        session.execute(
+            delete(ScheduleEntry).where(
+                ScheduleEntry.group_id == group_id,
+                _schedule_scope(user_id),
+            )
+        )
+        session.flush()
+
+    for weekday, subject_id, week_type in slots:
+        upsert_schedule_entry(
+            session,
+            group_id,
+            weekday,
+            subject_id,
+            week_type=week_type,
+            user_id=user_id,
+        )
+
+    return list_schedule(session, group_id, user_id=user_id)
+
+
+def _active_schedule_slots(
+    session: Session, group_id: int, user_id: int | None
+) -> list[tuple[int, str, int]]:
+    """Слоты АКТИВНОГО расписания участника: (weekday, week_type, subject_id)."""
+    scope_user_id = _active_schedule_scope_user_id(session, group_id, user_id)
+    stmt = select(
+        ScheduleEntry.weekday, ScheduleEntry.week_type, ScheduleEntry.subject_id
+    ).where(
+        ScheduleEntry.group_id == group_id,
+        _schedule_scope(scope_user_id),
+    )
+    return [tuple(row) for row in session.execute(stmt).all()]
+
+
+def _week_types_by_weekday(
+    slots: list[tuple[int, str, int]], subject_id: int | None = None
+) -> dict[int, set[str]]:
+    """День недели → типы недель, в которые в этот день есть занятие."""
+    week_types_by_weekday: dict[int, set[str]] = {}
+    for weekday, week_type, slot_subject_id in slots:
+        if subject_id is not None and slot_subject_id != subject_id:
+            continue
+        week_types_by_weekday.setdefault(weekday, set()).add(week_type)
+    return week_types_by_weekday
+
+
+def _next_lesson_date_from_slots(
+    week_types_by_weekday: dict[int, set[str]],
+    anchor: date | None,
+    base: date,
+) -> date | None:
+    """Ближайшая дата строго после base по готовой карте день→типы недель.
+
+    anchor is None — еженедельный режим (или у группы нет якоря чётности):
+    горизонт 7 дней, подходят только слоты "every".
+    """
+    if not week_types_by_weekday:
+        return None
+
+    horizon = (
+        BIWEEKLY_LOOKAHEAD_DAYS if anchor is not None else WEEKLY_LOOKAHEAD_DAYS
+    )
+
+    for offset in range(1, horizon + 1):
+        candidate = base + timedelta(days=offset)
+        week_types = week_types_by_weekday.get(candidate.weekday(), set())
+        if WEEK_TYPE_EVERY in week_types:
+            return candidate
+        if anchor is not None and get_week_parity(candidate, anchor) in week_types:
+            return candidate
+    return None
+
+
+def _group_parity_anchor(group: Group | None) -> date | None:
+    """Якорь чётности, если группа действительно живёт по двум неделям.
+
+    Чётность ВСЕГДА наследуется от группы: личное расписание задаёт только дни
+    и типы недель, но не режим. Без якоря (такое возможно лишь прямым апдейтом
+    в БД) считаем как weekly — дедлайн лучше не дать, чем упасть на None.
+    """
+    if group is None:
+        return None
+    if group.schedule_mode != SCHEDULE_MODE_BIWEEKLY:
+        return None
+    return group.parity_anchor
+
+
 def get_next_lesson_date(
     session: Session,
     group_id: int,
     subject_id: int,
     after_date: date | None = None,
+    user_id: int | None = None,
 ) -> date | None:
     """Дата ближайшего занятия по предмету СТРОГО после after_date.
 
@@ -440,43 +688,80 @@ def get_next_lesson_date(
     занятие предмета выпадает на тот же день недели, что и after_date, вернётся
     дата через неделю (в biweekly — через две, если слот только на другой
     чётности), то есть «срок сдать к занятию», а не «сдать сегодня».
+
+    user_id — личное расписание участника: если оно у него есть в группе, слоты
+    берутся только оттуда (личное перекрывает общее целиком), иначе — общие
+    слоты группы. Режим и чётность всегда наследуются от группы.
     """
     base = after_date if after_date is not None else date.today()
 
-    slots = session.execute(
-        select(ScheduleEntry.weekday, ScheduleEntry.week_type).where(
-            ScheduleEntry.group_id == group_id,
-            ScheduleEntry.subject_id == subject_id,
-        )
-    ).all()
-    if not slots:
+    slots = _active_schedule_slots(session, group_id, user_id)
+    week_types_by_weekday = _week_types_by_weekday(slots, subject_id=subject_id)
+    if not week_types_by_weekday:
         return None
 
-    group = session.get(Group, group_id)
-    anchor = group.parity_anchor if group is not None else None
-    biweekly = (
-        group is not None
-        and group.schedule_mode == SCHEDULE_MODE_BIWEEKLY
-        and anchor is not None
-    )
+    anchor = _group_parity_anchor(session.get(Group, group_id))
+    return _next_lesson_date_from_slots(week_types_by_weekday, anchor, base)
 
-    # День недели → типы недель, в которые в этот день есть занятие.
-    week_types_by_weekday: dict[int, set[str]] = {}
-    for weekday, week_type in slots:
-        week_types_by_weekday.setdefault(weekday, set()).add(week_type)
 
-    horizon = (
-        BIWEEKLY_LOOKAHEAD_DAYS if biweekly else WEEKLY_LOOKAHEAD_DAYS
-    )
+def resolve_homework_deadlines(
+    session: Session,
+    group_id: int,
+    items: list[HomeworkItem],
+    user_id: int | None = None,
+) -> dict[int, date | None]:
+    """Сроки сдачи списка заданий ГЛАЗАМИ одного участника.
 
-    for offset in range(1, horizon + 1):
-        candidate = base + timedelta(days=offset)
-        week_types = week_types_by_weekday.get(candidate.weekday(), set())
-        if WEEK_TYPE_EVERY in week_types:
-            return candidate
-        if biweekly and get_week_parity(candidate, anchor) in week_types:
-            return candidate
-    return None
+    Задание с явным сроком (deadline_from_schedule=False) отдаёт свой deadline
+    как есть — он одинаков для всех. Задание с deadline_from_schedule=True
+    («срок не называли, считается по расписанию») получает дату ближайшего
+    занятия строго после ДАТЫ СОЗДАНИЯ задания, а не после сегодня: иначе
+    вчерашняя работа каждый день «уезжала» бы вперёд и никогда не становилась
+    просроченной.
+
+    Предмета у задания нет → None: считать срок не по чему.
+
+    Всё считается пакетом: один запрос за группой и один запрос за слотами
+    активного расписания на весь список (иначе на каждый item вышло бы по два
+    запроса — N+1).
+    """
+    if not items:
+        return {}
+
+    needs_schedule = [
+        item
+        for item in items
+        if item.deadline_from_schedule and item.subject_id is not None
+    ]
+
+    week_types_by_subject: dict[int, dict[int, set[str]]] = {}
+    anchor = None
+    if needs_schedule:
+        anchor = _group_parity_anchor(session.get(Group, group_id))
+        slots = _active_schedule_slots(session, group_id, user_id)
+        for item in needs_schedule:
+            subject_id = item.subject_id
+            if subject_id in week_types_by_subject:
+                continue
+            week_types_by_subject[subject_id] = _week_types_by_weekday(
+                slots, subject_id=subject_id
+            )
+
+    deadlines: dict[int, date | None] = {}
+    for item in items:
+        if not item.deadline_from_schedule:
+            deadlines[item.id] = item.deadline
+            continue
+        if item.subject_id is None:
+            deadlines[item.id] = None
+            continue
+        # created_at у сохранённого задания выставлен server_default; guard —
+        # для объекта, который ещё не сбрасывался в БД.
+        created = item.created_at.date() if item.created_at else date.today()
+        deadlines[item.id] = _next_lesson_date_from_slots(
+            week_types_by_subject[item.subject_id], anchor, created
+        )
+    return deadlines
 
 
 def _normalize_subject_name(name: str) -> str:
@@ -554,6 +839,7 @@ def create_homework(
     parsed: ParsedHomework,
     raw_text: str,
     attachments: list[dict] | None = None,
+    deadline_from_schedule: bool = False,
 ) -> HomeworkItem:
     """Сохранить HomeworkItem из результата парсинга.
 
@@ -561,6 +847,10 @@ def create_homework(
     в том порядке, в каком их прислали. Записи Attachment создаются после самого
     задания (нужен homework_item_id), поэтому flush сначала задания, затем
     вложений: без него id задания ещё нет, а без второго flush у вложений нет id.
+
+    deadline_from_schedule=True — срок не называли, он считается по расписанию
+    (см. resolve_homework_deadlines). Значение по умолчанию False сохраняет
+    поведение прежних вызовов: явный срок либо его отсутствие.
     """
     subject = get_or_create_subject(session, group, parsed.subject)
     item = HomeworkItem(
@@ -569,6 +859,7 @@ def create_homework(
         raw_text=raw_text,
         description=parsed.description,
         deadline=parsed.deadline,
+        deadline_from_schedule=deadline_from_schedule,
         created_by=user.id,
     )
     session.add(item)

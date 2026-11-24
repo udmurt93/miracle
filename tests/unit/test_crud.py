@@ -2,6 +2,7 @@ from datetime import date, datetime, timedelta
 
 import pytest
 from sqlalchemy import func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from backend.app import crud
@@ -1200,3 +1201,493 @@ def test_get_recent_homework_for_subject_respects_limit_and_recency(
     )
 
     assert [item.description for item in recent] == ["n2", "n1"]
+
+
+# --- личные расписания и плавающие дедлайны (Шаг 14.2а) ---
+
+
+def _group_with_two_students(session: Session) -> tuple[Group, User, User]:
+    group, owner = crud.create_group(
+        session, owner_telegram_user_id=42, owner_full_name="Аня"
+    )
+    assert crud.join_group_by_code(session, group.invite_code, 99, "Борис") is not None
+    member = session.scalar(select(User).where(User.telegram_user_id == 99))
+    assert member is not None
+    return group, owner, member
+
+
+def _subject_on_weekdays(
+    session: Session,
+    group: Group,
+    name: str,
+    weekdays: list[int],
+    *,
+    user_id: int | None = None,
+    week_type: str = crud.WEEK_TYPE_EVERY,
+) -> Subject:
+    subject = crud.get_or_create_subject(session, group, name)
+    assert subject is not None
+    for weekday in weekdays:
+        crud.upsert_schedule_entry(
+            session,
+            group.id,
+            weekday,
+            subject.id,
+            week_type=week_type,
+            user_id=user_id,
+        )
+    return subject
+
+
+def _homework_with_schedule_deadline(
+    session: Session,
+    group: Group,
+    user: User,
+    subject: Subject,
+    created_on: date,
+):
+    item = crud.create_homework(
+        session,
+        group,
+        user,
+        _parsed(subject=subject.name),
+        "текст",
+        deadline_from_schedule=True,
+    )
+    item.created_at = datetime(
+        created_on.year, created_on.month, created_on.day, 10, 0
+    )
+    session.flush()
+    return item
+
+
+def test_schedule_slots_are_isolated_between_group_and_students(
+    session: Session,
+) -> None:
+    group, student_a, student_b = _group_with_two_students(session)
+    math = crud.get_or_create_subject(session, group, "Математика")
+    assert math is not None
+
+    group_slot = crud.upsert_schedule_entry(session, group.id, 1, math.id)
+    a_slot = crud.upsert_schedule_entry(
+        session, group.id, 1, math.id, user_id=student_a.id
+    )
+    b_slot = crud.upsert_schedule_entry(
+        session, group.id, 1, math.id, user_id=student_b.id
+    )
+
+    # Один и тот же (weekday, subject, week_type) живёт отдельно в трёх областях.
+    assert len({group_slot.id, a_slot.id, b_slot.id}) == 3
+    assert group_slot.user_id is None
+    assert a_slot.user_id == student_a.id
+    assert b_slot.user_id == student_b.id
+    assert session.scalar(select(func.count()).select_from(ScheduleEntry)) == 3
+
+    # Идемпотентность — в пределах СВОЕЙ области.
+    assert (
+        crud.upsert_schedule_entry(session, group.id, 1, math.id).id
+        == group_slot.id
+    )
+    assert (
+        crud.upsert_schedule_entry(
+            session, group.id, 1, math.id, user_id=student_a.id
+        ).id
+        == a_slot.id
+    )
+    assert session.scalar(select(func.count()).select_from(ScheduleEntry)) == 3
+
+    assert crud.has_group_schedule(session, group.id) is True
+    assert crud.has_personal_schedule(session, group.id, student_a.id) is True
+    assert crud.has_personal_schedule(session, group.id, 123_456) is False
+
+
+def test_partial_unique_index_blocks_duplicate_group_slot(session: Session) -> None:
+    group, _student_a, _student_b = _group_with_two_students(session)
+    math = crud.get_or_create_subject(session, group, "Математика")
+    assert math is not None
+    crud.upsert_schedule_entry(session, group.id, 1, math.id)
+
+    # Прямая вставка в обход upsert. Обычный UNIQUE(group_id, user_id, ...)
+    # этого не поймал бы: два NULL в PostgreSQL считаются разными значениями.
+    session.add(
+        ScheduleEntry(
+            group_id=group.id,
+            user_id=None,
+            weekday=1,
+            subject_id=math.id,
+            week_type=crud.WEEK_TYPE_EVERY,
+        )
+    )
+    with pytest.raises(IntegrityError):
+        session.flush()
+    session.rollback()
+
+
+def test_partial_unique_index_blocks_duplicate_personal_slot(
+    session: Session,
+) -> None:
+    group, student_a, _student_b = _group_with_two_students(session)
+    math = crud.get_or_create_subject(session, group, "Математика")
+    assert math is not None
+    crud.upsert_schedule_entry(session, group.id, 1, math.id, user_id=student_a.id)
+
+    session.add(
+        ScheduleEntry(
+            group_id=group.id,
+            user_id=student_a.id,
+            weekday=1,
+            subject_id=math.id,
+            week_type=crud.WEEK_TYPE_EVERY,
+        )
+    )
+    with pytest.raises(IntegrityError):
+        session.flush()
+    session.rollback()
+
+
+def test_list_schedule_effective_falls_back_personal_then_group_then_empty(
+    session: Session,
+) -> None:
+    group, student_a, student_b = _group_with_two_students(session)
+    math = crud.get_or_create_subject(session, group, "Математика")
+    assert math is not None
+
+    # Ни общего, ни личного расписания.
+    assert (
+        crud.list_schedule(
+            session, group.id, user_id=student_a.id, effective=True
+        )
+        == []
+    )
+
+    group_slot = crud.upsert_schedule_entry(session, group.id, 1, math.id)
+    assert [
+        entry.id
+        for entry in crud.list_schedule(
+            session, group.id, user_id=student_a.id, effective=True
+        )
+    ] == [group_slot.id]
+
+    personal_slot = crud.upsert_schedule_entry(
+        session, group.id, 4, math.id, user_id=student_a.id
+    )
+    # Личное перекрывает общее ЦЕЛИКОМ: общий слот не подмешивается.
+    assert [
+        entry.id
+        for entry in crud.list_schedule(
+            session, group.id, user_id=student_a.id, effective=True
+        )
+    ] == [personal_slot.id]
+    # У второго студента личного нет — он по-прежнему на общем.
+    assert [
+        entry.id
+        for entry in crud.list_schedule(
+            session, group.id, user_id=student_b.id, effective=True
+        )
+    ] == [group_slot.id]
+
+    # effective=False — строго своя область, без фолбэка.
+    assert crud.list_schedule(session, group.id, user_id=student_b.id) == []
+    assert [entry.id for entry in crud.list_schedule(session, group.id)] == [
+        group_slot.id
+    ]
+
+
+def test_delete_schedule_entry_respects_schedule_scope(session: Session) -> None:
+    group, student_a, student_b = _group_with_two_students(session)
+    math = crud.get_or_create_subject(session, group, "Математика")
+    assert math is not None
+    group_slot = crud.upsert_schedule_entry(session, group.id, 1, math.id)
+    a_slot = crud.upsert_schedule_entry(
+        session, group.id, 4, math.id, user_id=student_a.id
+    )
+
+    # Личный запрос не удаляет общий слот, а групповой — личный.
+    assert (
+        crud.delete_schedule_entry(
+            session, group.id, group_slot.id, user_id=student_a.id
+        )
+        is False
+    )
+    assert crud.delete_schedule_entry(session, group.id, a_slot.id) is False
+    # Чужой личный слот тоже не удаляется.
+    assert (
+        crud.delete_schedule_entry(
+            session, group.id, a_slot.id, user_id=student_b.id
+        )
+        is False
+    )
+
+    assert session.scalar(select(func.count()).select_from(ScheduleEntry)) == 2
+
+    assert crud.delete_schedule_entry(session, group.id, group_slot.id) is True
+    assert (
+        crud.delete_schedule_entry(
+            session, group.id, a_slot.id, user_id=student_a.id
+        )
+        is True
+    )
+    assert session.scalar(select(func.count()).select_from(ScheduleEntry)) == 0
+
+
+def test_copy_group_schedule_to_personal_and_clear(session: Session) -> None:
+    group, student_a, _student_b = _group_with_two_students(session)
+    math = crud.get_or_create_subject(session, group, "Математика")
+    physics = crud.get_or_create_subject(session, group, "Физика")
+    assert math is not None and physics is not None
+
+    # Пустое общее расписание даёт пустое личное.
+    assert crud.copy_group_schedule_to_personal(session, group.id, student_a.id) == []
+
+    crud.upsert_schedule_entry(session, group.id, 0, math.id)
+    crud.upsert_schedule_entry(
+        session, group.id, 2, physics.id, week_type=crud.WEEK_TYPE_ODD
+    )
+
+    copied = crud.copy_group_schedule_to_personal(session, group.id, student_a.id)
+
+    assert [
+        (entry.weekday, entry.subject_id, entry.week_type) for entry in copied
+    ] == [
+        (0, math.id, crud.WEEK_TYPE_EVERY),
+        (2, physics.id, crud.WEEK_TYPE_ODD),
+    ]
+    assert all(entry.user_id == student_a.id for entry in copied)
+    # Копия, а не перенос: общее расписание на месте.
+    assert len(crud.list_schedule(session, group.id)) == 2
+    assert crud.has_group_schedule(session, group.id) is True
+
+    # Повторное копирование не размножает слоты.
+    assert (
+        len(crud.copy_group_schedule_to_personal(session, group.id, student_a.id))
+        == 2
+    )
+    assert session.scalar(select(func.count()).select_from(ScheduleEntry)) == 4
+
+    assert crud.clear_personal_schedule(session, group.id, student_a.id) == 2
+    assert crud.list_schedule(session, group.id, user_id=student_a.id) == []
+    # Общее расписание сброс личного не трогает.
+    assert len(crud.list_schedule(session, group.id)) == 2
+    assert session.scalar(select(func.count()).select_from(ScheduleEntry)) == 2
+
+
+def test_bulk_save_schedule_append_and_replace_are_scoped(session: Session) -> None:
+    group, student_a, _student_b = _group_with_two_students(session)
+    math = crud.get_or_create_subject(session, group, "Математика")
+    physics = crud.get_or_create_subject(session, group, "Физика")
+    assert math is not None and physics is not None
+
+    # append (replace=False) добавляет к существующему.
+    assert [
+        (entry.weekday, entry.subject_id)
+        for entry in crud.bulk_save_schedule(
+            session, group.id, [(0, math.id, crud.WEEK_TYPE_EVERY)]
+        )
+    ] == [(0, math.id)]
+    assert (
+        len(
+            crud.bulk_save_schedule(
+                session, group.id, [(2, physics.id, crud.WEEK_TYPE_EVERY)]
+            )
+        )
+        == 2
+    )
+
+    # Личный replace не стирает общее расписание.
+    personal = crud.bulk_save_schedule(
+        session,
+        group.id,
+        [
+            (1, math.id, crud.WEEK_TYPE_EVERY),
+            (1, physics.id, crud.WEEK_TYPE_ODD),
+        ],
+        user_id=student_a.id,
+        replace=True,
+    )
+    assert len(personal) == 2
+    assert all(entry.user_id == student_a.id for entry in personal)
+    assert len(crud.list_schedule(session, group.id)) == 2
+
+    # Групповой replace не стирает личное расписание.
+    group_slots = crud.bulk_save_schedule(
+        session, group.id, [(3, math.id, crud.WEEK_TYPE_EVERY)], replace=True
+    )
+    assert [
+        (entry.weekday, entry.subject_id) for entry in group_slots
+    ] == [(3, math.id)]
+    assert len(crud.list_schedule(session, group.id, user_id=student_a.id)) == 2
+
+    # Личный replace заменяет личное целиком.
+    personal = crud.bulk_save_schedule(
+        session,
+        group.id,
+        [(4, physics.id, crud.WEEK_TYPE_EVERY)],
+        user_id=student_a.id,
+        replace=True,
+    )
+    assert [
+        (entry.weekday, entry.subject_id) for entry in personal
+    ] == [(4, physics.id)]
+    assert len(crud.list_schedule(session, group.id)) == 1
+
+
+def test_bulk_save_schedule_validates_week_types_before_writing(
+    session: Session,
+) -> None:
+    group, _student_a, _student_b = _group_with_two_students(session)
+    math = crud.get_or_create_subject(session, group, "Математика")
+    assert math is not None
+    crud.upsert_schedule_entry(session, group.id, 0, math.id)
+
+    with pytest.raises(ValueError):
+        crud.bulk_save_schedule(
+            session,
+            group.id,
+            [(1, math.id, crud.WEEK_TYPE_EVERY), (2, math.id, "sometimes")],
+            replace=True,
+        )
+
+    # Ошибка в середине пачки не оставила БД в полуимпортированном виде.
+    assert [
+        (entry.weekday, entry.subject_id)
+        for entry in crud.list_schedule(session, group.id)
+    ] == [(0, math.id)]
+
+
+def test_resolve_homework_deadlines_uses_each_students_own_schedule(
+    session: Session,
+) -> None:
+    group, student_a, student_b = _group_with_two_students(session)
+    # Общее расписание: математика в среду. У Бориса личное: в пятницу.
+    math = _subject_on_weekdays(session, group, "Математика", [2])
+    crud.upsert_schedule_entry(
+        session, group.id, 4, math.id, user_id=student_b.id
+    )
+    item = _homework_with_schedule_deadline(
+        session, group, student_a, math, MONDAY
+    )
+
+    assert crud.get_next_lesson_date(
+        session, group.id, math.id, MONDAY
+    ) == date(2026, 10, 14)
+    assert crud.get_next_lesson_date(
+        session, group.id, math.id, MONDAY, user_id=student_a.id
+    ) == date(2026, 10, 14)
+    assert crud.get_next_lesson_date(
+        session, group.id, math.id, MONDAY, user_id=student_b.id
+    ) == date(2026, 10, 16)
+
+    assert crud.resolve_homework_deadlines(
+        session, group.id, [item], user_id=student_a.id
+    ) == {item.id: date(2026, 10, 14)}
+    assert crud.resolve_homework_deadlines(
+        session, group.id, [item], user_id=student_b.id
+    ) == {item.id: date(2026, 10, 16)}
+
+
+def test_resolve_homework_deadlines_counts_from_created_at_not_today(
+    session: Session,
+) -> None:
+    group, student_a, _student_b = _group_with_two_students(session)
+    math = _subject_on_weekdays(session, group, "Математика", [2])
+    # Задание создано в понедельник почти месяц назад: срок уже прошёл.
+    old_monday = date.today() - timedelta(days=28)
+    old_monday -= timedelta(days=old_monday.weekday())
+    item = _homework_with_schedule_deadline(
+        session, group, student_a, math, old_monday
+    )
+
+    assert crud.resolve_homework_deadlines(session, group.id, [item]) == {
+        item.id: old_monday + timedelta(days=2)
+    }
+
+
+def test_resolve_homework_deadlines_keeps_explicit_deadline_for_everyone(
+    session: Session,
+) -> None:
+    group, student_a, student_b = _group_with_two_students(session)
+    math = _subject_on_weekdays(session, group, "Математика", [2])
+    crud.upsert_schedule_entry(
+        session, group.id, 4, math.id, user_id=student_b.id
+    )
+
+    # Явный срок (четверг) задан пользователем — расписание не участвует.
+    thursday = date(2026, 10, 15)
+    item = crud.create_homework(
+        session, group, student_a, _parsed(deadline=thursday), "текст"
+    )
+    assert item.deadline_from_schedule is False
+
+    for user_id in (None, student_a.id, student_b.id):
+        assert crud.resolve_homework_deadlines(
+            session, group.id, [item], user_id=user_id
+        ) == {item.id: thursday}
+
+
+def test_resolve_homework_deadlines_personal_schedule_without_subject_gives_none(
+    session: Session,
+) -> None:
+    group, student_a, student_b = _group_with_two_students(session)
+    math = _subject_on_weekdays(session, group, "Математика", [2])
+    # У Бориса есть личное расписание, но математики в нём нет.
+    _subject_on_weekdays(session, group, "Физика", [4], user_id=student_b.id)
+    item = _homework_with_schedule_deadline(
+        session, group, student_a, math, MONDAY
+    )
+
+    assert crud.resolve_homework_deadlines(
+        session, group.id, [item], user_id=student_a.id
+    ) == {item.id: date(2026, 10, 14)}
+    # Чужой день из общего расписания не подтягивается.
+    assert crud.resolve_homework_deadlines(
+        session, group.id, [item], user_id=student_b.id
+    ) == {item.id: None}
+
+
+def test_resolve_homework_deadlines_without_subject_is_none(session: Session) -> None:
+    group, student_a, _student_b = _group_with_two_students(session)
+    item = crud.create_homework(
+        session,
+        group,
+        student_a,
+        _parsed(subject=None),
+        "без предмета",
+        deadline_from_schedule=True,
+    )
+
+    assert crud.resolve_homework_deadlines(session, group.id, [item]) == {
+        item.id: None
+    }
+    assert crud.resolve_homework_deadlines(session, group.id, []) == {}
+
+
+def test_personal_schedule_inherits_group_week_parity(session: Session) -> None:
+    group = _biweekly_group(session)
+    assert crud.join_group_by_code(session, group.invite_code, 99, "Борис") is not None
+    member = session.scalar(select(User).where(User.telegram_user_id == 99))
+    assert member is not None
+    math = crud.get_or_create_subject(session, group, "Математика")
+    assert math is not None
+
+    # У группы якорь чётности; личный слот Бориса стоит только на ЧЁТНОЙ неделе.
+    crud.upsert_schedule_entry(
+        session,
+        group.id,
+        1,
+        math.id,
+        week_type=crud.WEEK_TYPE_EVEN,
+        user_id=member.id,
+    )
+    next_even_tuesday = MONDAY + timedelta(days=8)
+
+    assert (
+        crud.get_next_lesson_date(
+            session, group.id, math.id, MONDAY, user_id=member.id
+        )
+        == next_even_tuesday
+    )
+
+    item = _homework_with_schedule_deadline(session, group, member, math, MONDAY)
+    assert crud.resolve_homework_deadlines(
+        session, group.id, [item], user_id=member.id
+    ) == {item.id: next_even_tuesday}

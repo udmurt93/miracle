@@ -38,12 +38,67 @@ def test_unique_constraints() -> None:
     assert frozenset({"invite_code"}) in _unique_column_sets("groups")
     assert frozenset({"telegram_user_id"}) in _unique_column_sets("users")
     assert frozenset({"group_id", "name"}) in _unique_column_sets("subjects")
-    assert frozenset(
-        {"group_id", "weekday", "subject_id", "week_type"}
-    ) in _unique_column_sets("schedule_entries")
+    # У schedule_entries уникальность теперь живёт в ЧАСТИЧНЫХ индексах
+    # (см. test_schedule_entry_partial_unique_indexes), а не в UniqueConstraint:
+    # обычный UNIQUE не различает NULL и потому не защитил бы общие слоты.
+    assert _unique_column_sets("schedule_entries") == set()
     assert frozenset({"homework_item_id", "user_id"}) in _unique_column_sets(
         "completions"
     )
+
+
+def test_schedule_entry_partial_unique_indexes() -> None:
+    table = Base.metadata.tables["schedule_entries"]
+    indexes = {index.name: index for index in table.indexes}
+
+    assert set(indexes) == {
+        "uq_schedule_entries_group_slot",
+        "uq_schedule_entries_personal_slot",
+    }
+
+    group_slot = indexes["uq_schedule_entries_group_slot"]
+    assert group_slot.unique is True
+    assert [column.name for column in group_slot.columns] == [
+        "group_id",
+        "weekday",
+        "subject_id",
+        "week_type",
+    ]
+    # Частичность обязательна в ОБОИХ диалектах: тесты идут на SQLite, а
+    # боевая БД — PostgreSQL, и правило уникальности должно совпадать.
+    assert str(group_slot.dialect_options["postgresql"]["where"]) == "user_id IS NULL"
+    assert str(group_slot.dialect_options["sqlite"]["where"]) == "user_id IS NULL"
+
+    personal_slot = indexes["uq_schedule_entries_personal_slot"]
+    assert personal_slot.unique is True
+    assert [column.name for column in personal_slot.columns] == [
+        "group_id",
+        "user_id",
+        "weekday",
+        "subject_id",
+        "week_type",
+    ]
+    assert (
+        str(personal_slot.dialect_options["postgresql"]["where"])
+        == "user_id IS NOT NULL"
+    )
+    assert (
+        str(personal_slot.dialect_options["sqlite"]["where"])
+        == "user_id IS NOT NULL"
+    )
+
+
+def test_schedule_entry_user_id_and_homework_deadline_flag() -> None:
+    schedule_entries = Base.metadata.tables["schedule_entries"]
+    homework_items = Base.metadata.tables["homework_items"]
+
+    # NULL — общее расписание группы, значение — личное расписание участника.
+    assert schedule_entries.c.user_id.nullable is True
+
+    # Флаг «срок считается по расписанию», а не явная дата.
+    assert homework_items.c.deadline_from_schedule.nullable is False
+    assert homework_items.c.deadline_from_schedule.default.arg is False
+    assert str(homework_items.c.deadline_from_schedule.server_default.arg) == "false"
 
 
 def test_schedule_mode_and_week_type_defaults() -> None:
@@ -77,6 +132,7 @@ def test_foreign_keys() -> None:
     assert fk_targets("schedule_entries") == {
         "group_id": "groups.id",
         "subject_id": "subjects.id",
+        "user_id": "users.id",
     }
     assert fk_targets("homework_items") == {
         "group_id": "groups.id",
