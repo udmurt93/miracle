@@ -369,3 +369,519 @@ def test_unknown_week_type_returns_422(client) -> None:
 
     assert response.status_code == 422, response.text
     assert _list_entries(client, 1001).json() == []
+
+
+# --- личные расписания, копия/сброс и импорт (Шаг 14.2б) ---
+
+import base64
+import io
+import zipfile
+
+from sqlalchemy import func, select
+
+from backend.app.llm.parser import LLMParsingError, LLMUnavailableError
+from backend.app.llm.schemas import ParsedSchedule, ParsedScheduleSlot
+from backend.app.models import ScheduleEntry, Subject
+from backend.app.routers import schedule as schedule_router
+
+MEMBER_TG_ID = 2001
+
+
+def _scoped_entry(
+    client: TestClient,
+    telegram_user_id: int,
+    weekday: int,
+    subject: str,
+    scope: str = "personal",
+    week_type: str | None = None,
+):
+    body = {
+        "telegram_user_id": telegram_user_id,
+        "weekday": weekday,
+        "subject": subject,
+        "scope": scope,
+    }
+    if week_type is not None:
+        body["week_type"] = week_type
+    return client.post("/schedule", json=body)
+
+
+def _scoped_list(client: TestClient, telegram_user_id: int, scope: str | None = None):
+    params = {"telegram_user_id": telegram_user_id}
+    if scope is not None:
+        params["scope"] = scope
+    return client.get("/schedule", params=params)
+
+
+def _bulk(
+    client: TestClient,
+    telegram_user_id: int,
+    slots: list[dict],
+    scope: str = "group",
+    replace: bool = False,
+):
+    return client.post(
+        "/schedule/bulk",
+        json={
+            "telegram_user_id": telegram_user_id,
+            "scope": scope,
+            "replace": replace,
+            "slots": slots,
+        },
+    )
+
+
+def _draft(
+    client: TestClient,
+    telegram_user_id: int,
+    *,
+    scope: str = "group",
+    **source,
+):
+    return client.post(
+        "/schedule/draft",
+        json={"telegram_user_id": telegram_user_id, "scope": scope, **source},
+    )
+
+
+def _schedule_counts(session_factory) -> tuple[int, int]:
+    with session_factory() as session:
+        entries = session.scalar(select(func.count()).select_from(ScheduleEntry))
+        subjects = session.scalar(select(func.count()).select_from(Subject))
+    return entries, subjects
+
+
+def _parsed(*slots: tuple[int, str, str]) -> ParsedSchedule:
+    return ParsedSchedule(
+        slots=[
+            ParsedScheduleSlot(weekday=weekday, subject=subject, week_type=week_type)
+            for weekday, subject, week_type in slots
+        ]
+    )
+
+
+def _make_xlsx(rows: list[list[str]]) -> bytes:
+    """Минимальный валидный XLSX с inlineStr-ячейками (без sharedStrings)."""
+    from xml.sax.saxutils import escape
+
+    row_xml = []
+    for row_index, row in enumerate(rows, start=1):
+        cells = []
+        for column_index, value in enumerate(row):
+            reference = f"{chr(ord('A') + column_index)}{row_index}"
+            cells.append(
+                f'<c r="{reference}" t="inlineStr"><is><t>{escape(value)}</t></is></c>'
+            )
+        row_xml.append(f'<row r="{row_index}">{"".join(cells)}</row>')
+
+    sheet = (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+        f'<sheetData>{"".join(row_xml)}</sheetData></worksheet>'
+    )
+    buffer = io.BytesIO()
+    with zipfile.ZipFile(buffer, "w") as archive:
+        archive.writestr("xl/worksheets/sheet1.xml", sheet)
+    return buffer.getvalue()
+
+
+def test_member_gets_403_on_group_scope_but_edits_personal(client) -> None:
+    group = _create_group(client, 1001)
+    assert _join(client, group["invite_code"], MEMBER_TG_ID, "Пётр").status_code == 200
+    group_entry_id = _add_entry(client, 1001, weekday=0, subject="Математика").json()["id"]
+
+    # Общая область — только владелец.
+    forbidden = _scoped_entry(client, MEMBER_TG_ID, 0, "Физика", scope="group")
+    assert forbidden.status_code == 403, forbidden.text
+    assert (
+        client.post(
+            "/schedule/delete",
+            json={
+                "telegram_user_id": MEMBER_TG_ID,
+                "entry_id": group_entry_id,
+                "scope": "group",
+            },
+        ).status_code
+        == 403
+    )
+    assert (
+        _bulk(
+            client,
+            MEMBER_TG_ID,
+            [{"weekday": 0, "subject": "Физика"}],
+            scope="group",
+        ).status_code
+        == 403
+    )
+
+    # Личная область — любой участник.
+    personal = _scoped_entry(client, MEMBER_TG_ID, 1, "Физика", scope="personal")
+    assert personal.status_code == 200, personal.text
+    personal_id = personal.json()["id"]
+    assert (
+        client.post(
+            "/schedule/delete",
+            json={
+                "telegram_user_id": MEMBER_TG_ID,
+                "entry_id": personal_id,
+                "scope": "personal",
+            },
+        ).status_code
+        == 200
+    )
+    assert (
+        _bulk(
+            client,
+            MEMBER_TG_ID,
+            [{"weekday": 2, "subject": "Химия"}],
+            scope="personal",
+        ).status_code
+        == 200
+    )
+
+    # Общий слот на месте: участник его не тронул.
+    assert [entry["id"] for entry in _scoped_list(client, 1001, "group").json()] == [
+        group_entry_id
+    ]
+
+
+def test_member_cannot_delete_foreign_personal_or_group_slot(client) -> None:
+    group = _create_group(client, 1001)
+    assert _join(client, group["invite_code"], MEMBER_TG_ID, "Пётр").status_code == 200
+    owner_personal = _scoped_entry(client, 1001, 0, "Математика", scope="personal")
+    assert owner_personal.status_code == 200, owner_personal.text
+
+    response = client.post(
+        "/schedule/delete",
+        json={
+            "telegram_user_id": MEMBER_TG_ID,
+            "entry_id": owner_personal.json()["id"],
+            "scope": "personal",
+        },
+    )
+
+    assert response.status_code == 404, response.text
+    assert len(_scoped_list(client, 1001, "personal").json()) == 1
+
+
+def test_get_schedule_effective_group_and_personal_scopes(client) -> None:
+    group = _create_group(client, 1001)
+    assert _join(client, group["invite_code"], MEMBER_TG_ID, "Пётр").status_code == 200
+    _add_entry(client, 1001, weekday=0, subject="Математика")
+
+    # Пока личного нет, effective = общее.
+    effective = _scoped_list(client, MEMBER_TG_ID, "effective")
+    assert effective.status_code == 200, effective.text
+    assert [entry["subject"] for entry in effective.json()] == ["Математика"]
+    # Явный personal пуст.
+    assert _scoped_list(client, MEMBER_TG_ID, "personal").json() == []
+
+    assert _scoped_entry(client, MEMBER_TG_ID, 3, "Физика").status_code == 200
+
+    # Личное перекрывает общее целиком, а не подмешивается.
+    effective = _scoped_list(client, MEMBER_TG_ID).json()
+    assert [entry["subject"] for entry in effective] == ["Физика"]
+    assert [entry["subject"] for entry in _scoped_list(client, MEMBER_TG_ID, "group").json()] == [
+        "Математика"
+    ]
+    assert [entry["subject"] for entry in _scoped_list(client, MEMBER_TG_ID, "personal").json()] == [
+        "Физика"
+    ]
+
+    assert client.post("/schedule/personal/clear", json={"telegram_user_id": MEMBER_TG_ID}).status_code == 200
+
+    # После сброса участник снова живёт по общему расписанию.
+    assert [entry["subject"] for entry in _scoped_list(client, MEMBER_TG_ID, "effective").json()] == [
+        "Математика"
+    ]
+
+
+def test_invalid_scope_returns_422(client) -> None:
+    _create_group(client, 1001)
+
+    assert _scoped_list(client, 1001, "everything").status_code == 422
+    assert _scoped_entry(client, 1001, 0, "Математика", scope="all").status_code == 422
+
+
+def test_personal_copy_requires_group_schedule_and_does_not_touch_it(client) -> None:
+    group = _create_group(client, 1001)
+    assert _join(client, group["invite_code"], MEMBER_TG_ID, "Пётр").status_code == 200
+
+    empty = client.post("/schedule/personal/copy", json={"telegram_user_id": MEMBER_TG_ID})
+    assert empty.status_code == 400, empty.text
+    assert _scoped_list(client, MEMBER_TG_ID, "personal").json() == []
+
+    entry_id = _add_entry(client, 1001, weekday=1, subject="Математика").json()["id"]
+
+    copied = client.post("/schedule/personal/copy", json={"telegram_user_id": MEMBER_TG_ID})
+    assert copied.status_code == 200, copied.text
+    assert [(entry["weekday"], entry["subject"]) for entry in copied.json()] == [
+        (1, "Математика")
+    ]
+    # Копия, а не перенос: общий слот на месте, личный — своя строка.
+    assert [entry["id"] for entry in _scoped_list(client, 1001, "group").json()] == [entry_id]
+    personal = _scoped_list(client, MEMBER_TG_ID, "personal").json()
+    assert len(personal) == 1
+    assert personal[0]["id"] != entry_id
+
+    # Повторная копия не плодит дубли.
+    again = client.post("/schedule/personal/copy", json={"telegram_user_id": MEMBER_TG_ID})
+    assert again.status_code == 200, again.text
+    assert len(_scoped_list(client, MEMBER_TG_ID, "personal").json()) == 1
+
+
+def test_personal_clear_reports_count_and_keeps_group_schedule(client) -> None:
+    group = _create_group(client, 1001)
+    assert _join(client, group["invite_code"], MEMBER_TG_ID, "Пётр").status_code == 200
+    _add_entry(client, 1001, weekday=0, subject="Математика")
+    _scoped_entry(client, MEMBER_TG_ID, 1, "Физика")
+    _scoped_entry(client, MEMBER_TG_ID, 2, "Химия")
+
+    cleared = client.post("/schedule/personal/clear", json={"telegram_user_id": MEMBER_TG_ID})
+
+    assert cleared.status_code == 200, cleared.text
+    assert cleared.json() == {"deleted_count": 2}
+    assert _scoped_list(client, MEMBER_TG_ID, "personal").json() == []
+    assert [entry["subject"] for entry in _scoped_list(client, 1001, "group").json()] == [
+        "Математика"
+    ]
+    # Повторный сброс — ноль, а не ошибка.
+    assert client.post(
+        "/schedule/personal/clear", json={"telegram_user_id": MEMBER_TG_ID}
+    ).json() == {"deleted_count": 0}
+
+
+def test_draft_from_text_marks_new_subjects_and_writes_nothing(
+    client, monkeypatch, session_factory
+) -> None:
+    _create_group(client, 1001)
+    _add_entry(client, 1001, weekday=0, subject="Математика")
+    before = _schedule_counts(session_factory)
+
+    def fake(raw_text, known_subjects=None, schedule_mode="weekly", client=None):
+        assert raw_text == "пн математика, ср информатика"
+        assert known_subjects == ["Математика"]
+        assert schedule_mode == "weekly"
+        return _parsed((0, "Математика", "every"), (2, "Информатика", "every"))
+
+    monkeypatch.setattr(schedule_router, "parse_schedule_text", fake)
+
+    response = _draft(client, 1001, raw_text="пн математика, ср информатика")
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["schedule_mode"] == "weekly"
+    assert body["new_subjects"] == ["Информатика"]
+    assert [(slot["weekday"], slot["subject"], slot["is_new_subject"]) for slot in body["slots"]] == [
+        (0, "Математика", False),
+        (2, "Информатика", True),
+    ]
+    # Черновик read-only: ни слотов, ни новых предметов.
+    assert _schedule_counts(session_factory) == before == (1, 1)
+
+
+def test_draft_from_csv_and_xlsx_extracts_table_text_then_parses(
+    client, monkeypatch
+) -> None:
+    _create_group(client, 1001)
+    seen: list[str] = []
+
+    def fake(raw_text, known_subjects=None, schedule_mode="weekly", client=None):
+        seen.append(raw_text)
+        return _parsed((0, "Математика", "every"))
+
+    monkeypatch.setattr(schedule_router, "parse_schedule_text", fake)
+
+    csv_bytes = "День,Предмет\nПонедельник,Математика\n".encode("utf-8-sig")
+    csv_response = _draft(
+        client,
+        1001,
+        file_base64=base64.b64encode(csv_bytes).decode(),
+        filename="schedule.csv",
+        mime_type="text/csv",
+    )
+    assert csv_response.status_code == 200, csv_response.text
+    assert "Понедельник | Математика" in seen[-1]
+
+    xlsx_response = _draft(
+        client,
+        1001,
+        file_base64=base64.b64encode(
+            _make_xlsx([["Понедельник", "Математика"]])
+        ).decode(),
+        filename="schedule.xlsx",
+    )
+    assert xlsx_response.status_code == 200, xlsx_response.text
+    assert "Понедельник | Математика" in seen[-1]
+    assert xlsx_response.json()["slots"][0]["subject"] == "Математика"
+
+
+def test_draft_from_image_passes_bytes_and_detects_mime_by_extension(
+    client, monkeypatch
+) -> None:
+    _create_group(client, 1001)
+    calls: list[dict] = []
+
+    def fake(image_bytes, mime_type, known_subjects=None, schedule_mode="weekly", client=None):
+        calls.append({"data": image_bytes, "mime": mime_type})
+        return _parsed((4, "Физика", "every"))
+
+    monkeypatch.setattr(schedule_router, "parse_schedule_image", fake)
+    image = b"\x89PNG\r\n\x1a\nfakeimage"
+
+    response = _draft(
+        client,
+        1001,
+        file_base64=base64.b64encode(image).decode(),
+        filename="photo.PNG",
+    )
+
+    assert response.status_code == 200, response.text
+    assert calls == [{"data": image, "mime": "image/png"}]
+    assert response.json()["slots"][0]["subject"] == "Физика"
+
+
+def test_draft_requires_exactly_one_source(client) -> None:
+    _create_group(client, 1001)
+
+    assert _draft(client, 1001).status_code == 400
+    both = _draft(
+        client,
+        1001,
+        raw_text="понедельник математика",
+        file_base64=base64.b64encode(b"x").decode(),
+        filename="a.csv",
+    )
+    assert both.status_code == 400, both.text
+
+
+def test_draft_rejects_broken_base64_oversized_and_unsupported_files(client) -> None:
+    _create_group(client, 1001)
+
+    broken = _draft(client, 1001, file_base64="not base64!!", filename="a.csv")
+    assert broken.status_code == 400, broken.text
+
+    oversized = _draft(
+        client,
+        1001,
+        file_base64=base64.b64encode(
+            b"a" * (schedule_router.MAX_SCHEDULE_FILE_BYTES + 1)
+        ).decode(),
+        filename="a.csv",
+    )
+    assert oversized.status_code == 413, oversized.text
+
+    unsupported = _draft(
+        client,
+        1001,
+        file_base64=base64.b64encode(b"hello").decode(),
+        filename="schedule.txt",
+        mime_type="text/plain",
+    )
+    assert unsupported.status_code == 400, unsupported.text
+
+    broken_xlsx = _draft(
+        client,
+        1001,
+        file_base64=base64.b64encode(b"not a zip").decode(),
+        filename="schedule.xlsx",
+    )
+    assert broken_xlsx.status_code == 400, broken_xlsx.text
+
+
+def test_draft_group_scope_is_owner_only_and_llm_errors_map_to_5xx(
+    client, monkeypatch
+) -> None:
+    group = _create_group(client, 1001)
+    assert _join(client, group["invite_code"], MEMBER_TG_ID, "Пётр").status_code == 200
+
+    assert _draft(client, MEMBER_TG_ID, raw_text="пн математика").status_code == 403
+    # В свою личную область готовить импорт можно.
+    monkeypatch.setattr(
+        schedule_router,
+        "parse_schedule_text",
+        lambda *args, **kwargs: _parsed((0, "Математика", "every")),
+    )
+    assert (
+        _draft(client, MEMBER_TG_ID, raw_text="пн математика", scope="personal").status_code
+        == 200
+    )
+
+    def unavailable(*args, **kwargs):
+        raise LLMUnavailableError("boom")
+
+    monkeypatch.setattr(schedule_router, "parse_schedule_text", unavailable)
+    assert _draft(client, 1001, raw_text="пн математика").status_code == 503
+
+    def broken(*args, **kwargs):
+        raise LLMParsingError("raw", "bad")
+
+    monkeypatch.setattr(schedule_router, "parse_schedule_text", broken)
+    assert _draft(client, 1001, raw_text="пн математика").status_code == 502
+
+
+def test_bulk_appends_or_replaces_only_its_own_scope(client) -> None:
+    group = _create_group(client, 1001)
+    assert _join(client, group["invite_code"], MEMBER_TG_ID, "Пётр").status_code == 200
+    _add_entry(client, 1001, weekday=0, subject="Математика")
+
+    appended = _bulk(
+        client,
+        1001,
+        [
+            {"weekday": 1, "subject": "Физика"},
+            {"weekday": 2, "subject": "Химия"},
+        ],
+    )
+    assert appended.status_code == 200, appended.text
+    assert [entry["subject"] for entry in appended.json()] == [
+        "Математика",
+        "Физика",
+        "Химия",
+    ]
+
+    # Личный replace не стирает общее расписание.
+    personal = _bulk(
+        client,
+        MEMBER_TG_ID,
+        [{"weekday": 3, "subject": "Биология"}],
+        scope="personal",
+        replace=True,
+    )
+    assert personal.status_code == 200, personal.text
+    assert [entry["subject"] for entry in _scoped_list(client, MEMBER_TG_ID, "group").json()] == [
+        "Математика",
+        "Физика",
+        "Химия",
+    ]
+
+    # Общий replace не стирает личное.
+    replaced = _bulk(
+        client,
+        1001,
+        [{"weekday": 4, "subject": "История"}],
+        replace=True,
+    )
+    assert replaced.status_code == 200, replaced.text
+    assert [entry["subject"] for entry in replaced.json()] == ["История"]
+    assert [
+        entry["subject"]
+        for entry in _scoped_list(client, MEMBER_TG_ID, "personal").json()
+    ] == ["Биология"]
+
+
+def test_bulk_validation_rejects_empty_blank_and_odd_in_weekly(client) -> None:
+    _create_group(client, 1001)
+
+    assert _bulk(client, 1001, []).status_code == 400
+    assert _bulk(client, 1001, [{"weekday": 0, "subject": "   "}]).status_code == 400
+    assert (
+        _bulk(
+            client,
+            1001,
+            [{"weekday": 0, "subject": "Физика", "week_type": "odd"}],
+        ).status_code
+        == 400
+    )
+    # Ни одна отклонённая пачка ничего не записала.
+    assert _scoped_list(client, 1001, "group").json() == []

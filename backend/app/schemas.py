@@ -27,6 +27,10 @@ class GroupStatusOut(BaseModel):
     # их сразу, без отдельного запроса. None — режим "weekly" (чётности нет).
     schedule_mode: str = "weekly"
     current_week_parity: str | None = None
+    # Флаги расписания: боту нужен один запрос /groups/me, чтобы понять, есть
+    # ли общее расписание и ведёт ли участник своё (для кнопок копии/сброса).
+    has_group_schedule: bool = False
+    has_personal_schedule: bool = False
 
 
 class JoinGroupRequest(BaseModel):
@@ -97,9 +101,21 @@ WeekParity = Literal["odd", "even"]
 # только чётную. В режиме "weekly" осмысленно только "every".
 WeekType = Literal["every", "odd", "even"]
 
+# Что показывать при чтении расписания: действующее у участника (личное →
+# общее → пусто), только общее или только личное.
+ScheduleScope = Literal["effective", "group", "personal"]
+# Какую область менять/импортировать: общее расписание группы (только
+# владелец) или личное расписание участника (любой участник).
+ScheduleEditScope = Literal["group", "personal"]
+
 
 class ScheduleEntryCreateRequest(BaseModel):
-    """Добавить предмет в расписание дня. Менять расписание может только владелец."""
+    """Добавить предмет в расписание дня.
+
+    scope="group" — общего расписания группы, только владелец (дефолт для
+    обратной совместимости). scope="personal" — своего личного расписания,
+    любой участник.
+    """
 
     telegram_user_id: int
     # 0 = понедельник … 6 = воскресенье: диапазон проверяется схемой (422),
@@ -108,11 +124,13 @@ class ScheduleEntryCreateRequest(BaseModel):
     subject: str
     # По умолчанию "every": старый payload без поля продолжает работать.
     week_type: WeekType = "every"
+    scope: ScheduleEditScope = "group"
 
 
 class ScheduleEntryDeleteRequest(BaseModel):
     telegram_user_id: int
     entry_id: int
+    scope: ScheduleEditScope = "group"
 
 
 class ScheduleEntryOut(BaseModel):
@@ -144,6 +162,64 @@ class ScheduleModeOut(BaseModel):
 
     schedule_mode: str
     current_week_parity: str | None = None
+
+
+class PersonalScheduleRequest(BaseModel):
+    """Копирование/сброс личного расписания участника."""
+
+    telegram_user_id: int
+
+
+class ScheduleDraftRequest(BaseModel):
+    """Черновой разбор расписания из текста или файла. В БД ничего не пишет.
+
+    Ровно один из источников: raw_text (текст/таблица текстом) либо
+    file_base64 (+ filename/mime_type). JSON+base64 выбран вместо multipart,
+    потому что python-multipart в проекте нет, а контракт должен быть
+    одинаковым для бота и будущего Mini App.
+    """
+
+    telegram_user_id: int
+    scope: ScheduleEditScope = "group"
+    raw_text: str | None = None
+    file_base64: str | None = None
+    filename: str | None = None
+    mime_type: str | None = None
+
+
+class ScheduleDraftSlotOut(BaseModel):
+    """Распознанный слот в черновике: is_new_subject — предмет новый для группы."""
+
+    weekday: int
+    subject: str
+    week_type: str
+    is_new_subject: bool
+
+
+class ScheduleDraftOut(BaseModel):
+    slots: list[ScheduleDraftSlotOut]
+    # Новые предметы в порядке первого появления (без повторов).
+    new_subjects: list[str]
+    schedule_mode: str
+
+
+class ScheduleBulkSlotIn(BaseModel):
+    weekday: int = Field(..., ge=0, le=6)
+    subject: str
+    week_type: WeekType = "every"
+
+
+class ScheduleBulkSaveRequest(BaseModel):
+    """Массовое сохранение (подтверждение импорта).
+
+    replace=True заменяет содержимое ТОЛЬКО выбранной области: личный импорт
+    не стирает общее расписание и наоборот.
+    """
+
+    telegram_user_id: int
+    scope: ScheduleEditScope = "group"
+    replace: bool = False
+    slots: list[ScheduleBulkSlotIn]
 
 
 # Вложения к заданию: бот присылает Telegram file_id, а не сами файлы —
@@ -237,5 +313,8 @@ class HomeworkOut(BaseModel):
     created_at: datetime
     completed_by: list[int]
     is_duplicate: bool = False
+    # True — срок посчитан по активному расписанию запрашивающего (личное →
+    # общее), а не взят из строки БД. У разных участников дата может отличаться.
+    deadline_from_schedule: bool = False
     # По умолчанию пусто: старые клиенты/тесты получают прежний контракт.
     attachments: list[AttachmentOut] = []

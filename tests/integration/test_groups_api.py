@@ -359,3 +359,55 @@ def test_register_user_returns_basics_without_group(client) -> None:
     assert body["full_name"] == "Аня"
     assert body["group_id"] is None
     assert body["can_post"] is False
+
+
+# --- флаги расписания в статусе группы (Шаг 14.2б) ---
+
+
+def _me(client: TestClient, telegram_user_id: int):
+    return client.get("/groups/me", params={"telegram_user_id": telegram_user_id})
+
+
+def test_group_status_reports_group_and_personal_schedule_flags(client) -> None:
+    """Бот узнаёт про расписания одним GET /groups/me, а не серией запросов."""
+    group = _create_group(client, 1001)
+
+    me = _me(client, 1001)
+    assert me.status_code == 200, me.text
+    assert me.json()["has_group_schedule"] is False
+    assert me.json()["has_personal_schedule"] is False
+
+    added = client.post(
+        "/schedule",
+        json={"telegram_user_id": 1001, "weekday": 0, "subject": "Математика"},
+    )
+    assert added.status_code == 200, added.text
+    me = _me(client, 1001).json()
+    assert me["has_group_schedule"] is True
+    # Общий слот ещё не делает личное расписание непустым.
+    assert me["has_personal_schedule"] is False
+
+    personal = client.post(
+        "/schedule",
+        json={
+            "telegram_user_id": 1001,
+            "weekday": 1,
+            "subject": "Физика",
+            "scope": "personal",
+        },
+    )
+    assert personal.status_code == 200, personal.text
+    assert _me(client, 1001).json()["has_personal_schedule"] is True
+
+    # Флаги — свойство конкретного участника: у вошедшего участника своего
+    # расписания нет, хотя общее у группы есть.
+    assert _join(client, group["invite_code"], 2001, "Пётр").status_code == 200
+    member_me = _me(client, 2001).json()
+    assert member_me["has_group_schedule"] is True
+    assert member_me["has_personal_schedule"] is False
+
+    cleared = client.post("/schedule/personal/clear", json={"telegram_user_id": 1001})
+    assert cleared.status_code == 200, cleared.text
+    assert _me(client, 1001).json()["has_personal_schedule"] is False
+    # Личный сброс не тронул общее расписание.
+    assert _me(client, 1001).json()["has_group_schedule"] is True

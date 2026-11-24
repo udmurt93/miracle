@@ -71,6 +71,12 @@ def _to_homework_out(
         subject=item.subject.name if item.subject is not None else None,
         description=item.description,
         deadline=deadline,
+        # Флаг имеет смысл только когда срок реально посчитан: у задания,
+        # которое считается по расписанию, но предмета в нём нет, дата None,
+        # и клиенту нечего объяснять пользователю.
+        deadline_from_schedule=bool(
+            item.deadline_from_schedule and deadline is not None
+        ),
         needs_clarification=parsed.needs_clarification if parsed is not None else False,
         clarification_question=(
             parsed.clarification_question if parsed is not None else None
@@ -257,6 +263,12 @@ def confirm_homework_endpoint(
         needs_clarification=False,
         clarification_question=None,
     )
+    # Флаг «срок плавающий»: либо он посчитан по расписанию в черновике, либо
+    # явной даты вообще нет. Второе — важный случай: задание без даты при
+    # пустом общем расписании не должно замирать на None у всех. Оно ложится
+    # в личное расписание тех студентов, у кого предмет есть, а остальным
+    # отдаётся None (см. resolve_homework_deadlines).
+    is_floating = payload.deadline_from_schedule or payload.deadline is None
     item = crud.create_homework(
         session,
         group,
@@ -264,7 +276,7 @@ def confirm_homework_endpoint(
         parsed,
         payload.raw_text,
         [attachment.model_dump() for attachment in payload.attachments],
-        deadline_from_schedule=payload.deadline_from_schedule,
+        deadline_from_schedule=is_floating,
     )
     session.commit()
     session.refresh(item)

@@ -69,6 +69,10 @@ def _to_group_status(session: Session, user: User, group: Group) -> GroupStatusO
             if is_biweekly
             else None
         ),
+        # Флаги считаются для конкретного пользователя: общее расписание —
+        # свойство группы, личное — свойство участника в этой группе.
+        has_group_schedule=crud.has_group_schedule(session, group.id),
+        has_personal_schedule=crud.has_personal_schedule(session, group.id, user.id),
     )
 
 

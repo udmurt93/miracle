@@ -14,11 +14,11 @@ psycopg 3, aiogram 3, google-genai, pytest.
 
 ## Статус на 2026-11-24
 
-- Шаги 1–14.2а закоммичены. Следующий — **14.2б (HTTP API личных
-  расписаний, импорта и сроков)**.
-- `pytest tests -q` → **442 passed**.
-- Alembic head: `b41d7c9a05e3`.
-- Бот на контракте 12.2/13.3; 14.2б (HTTP) и 14.3 (бот) впереди.
+- Шаги 1–14.2б закоммичены. Следующий — **14.3 (бот: импорт расписания,
+  личное расписание, сроки в ДЗ)**.
+- `pytest tests -q` → **474 passed**.
+- Alembic head: `b41d7c9a05e3` (14.2б без миграции).
+- Бот на контракте 12.2/13.3; API 14.2б готов, 14.3 впереди.
 
 ## Что умеет продукт
 
@@ -29,8 +29,8 @@ psycopg 3, aiogram 3, google-genai, pytest.
   (актуальные + архив), `/search`, отметка выполнения.
 - **Расписание:** `/schedule`; общее расписание группы; режимы
   `weekly`/`biweekly`, чётность недель, типы слотов `every`/`odd`/`even`;
-  автодедлайн. Личные расписания и импорт из текста/CSV/XLSX/фото готовы на
-  уровне CRUD и LLM (14.1–14.2а), HTTP и бот — 14.2б/14.3.
+  автодедлайн. Личные расписания (scope, копия общего/сброс) и импорт из
+  текста/CSV/XLSX/фото доступны по HTTP (14.2б); бот — 14.3.
 - **Группа:** `/members` — состав, выдача/снятие права публикации, политика
   для новых участников.
 
@@ -59,10 +59,12 @@ psycopg 3, aiogram 3, google-genai, pytest.
 |---|---|
 | Группы | `POST /groups`, `POST /groups/join`, `POST /groups/leave`, `GET /groups/me`, `GET /groups/members`, `POST /groups/members/permission`, `POST /groups/policy`, `POST /users/register` |
 | ДЗ | `POST /homework/draft`, `POST /homework`, `GET /homework?include_archived=`, `GET /homework/search?q=`, `GET /homework/{id}`, `POST /homework/{id}/toggle-completion` |
-| Расписание | `GET /schedule`, `POST /schedule`, `POST /schedule/delete`, `POST /schedule/mode` |
+| Расписание | `GET /schedule?scope=`, `POST /schedule`, `POST /schedule/delete`, `POST /schedule/mode`, `POST /schedule/personal/copy`, `POST /schedule/personal/clear`, `POST /schedule/draft`, `POST /schedule/bulk` |
 | Служебное | `GET /health` |
 
-Личные расписания, импорт и сроки в ответах ДЗ появятся в 14.2б.
+Сроки в ответах ДЗ пересчитываются под активное расписание запрашивающего
+(`deadline` + `deadline_from_schedule`); `GET /groups/me` отдаёт флаги
+`has_group_schedule`/`has_personal_schedule`.
 
 ## История шагов (сжато)
 
@@ -82,6 +84,7 @@ psycopg 3, aiogram 3, google-genai, pytest.
 | 13.1–13.3 | `weekly`/`biweekly`, `parity_anchor`, `week_type`, API и бот |
 | 14.1 | распознавание расписания из текста/CSV/XLSX/фото; retry `TransportError`; 503/502 |
 | 14.2а | личные слоты (`user_id`), частичные индексы, `deadline_from_schedule`, батч-сроки |
+| 14.2б | HTTP: `scope`, копия/сброс личного, `draft`/`bulk` импорт, сроки и флаги в ответах |
 
 ## Инварианты и ключевые решения
 
@@ -129,12 +132,24 @@ psycopg 3, aiogram 3, google-genai, pytest.
 - Уникальность слота включает `week_type`; для личных/общих слотов — два
   частичных индекса (`user_id IS NULL` / `IS NOT NULL`).
 - Личное расписание перекрывает общее целиком (`personal → group → []`),
-  без слияния; чётность всегда наследуется от группы (пока только CRUD).
+  без слияния; чётность всегда наследуется от группы.
 - Плавающий дедлайн считается от `created_at` задания, а не от «сегодня»
-  (пока только CRUD; API/бот — 14.2б/14.3).
-- Чтение расписания — всем участникам; правка общего — владельцу. Личные
-  слоты (`user_id`) и личные дедлайны живут в CRUD, HTTP-слой их пока не
-  отдаёт (14.2б).
+  (иначе вчерашняя работа никогда не становилась бы просроченной).
+- Чтение расписания — всем участникам (`scope=effective|group|personal`);
+  правка общего — только владельцу, личного — любому участнику. Правило
+  живёт в `_resolve_edit_target`; CRUD роли не знает.
+- Импорт: `POST /schedule/draft` — read-only (ни `flush`, ни создания
+  предметов), `POST /schedule/bulk` — единственная запись. `replace=True`
+  заменяет только свою область (personal не стирает group и наоборот).
+- Файл импорта едет JSON+base64 (`filename` + `mime_type`), а не multipart:
+  `python-multipart` не подключён, контракт одинаков для бота и Mini App.
+  Фото — по mime или расширению, таблицы — по `.csv`/`.xlsx`; потолок 10 МБ.
+- `is_floating` при confirm: `deadline_from_schedule or deadline is None`.
+  Задание без даты — плавающее: если у группы расписания нет, оно всё равно
+  получает срок у студентов с личным расписанием и остаётся `None` у прочих.
+- `GET /homework` фильтрует архив и сортирует по ЭФФЕКТИВНОМУ сроку
+  запрашивающего (личный → общий), а не по колонке `deadline`: иначе свежий
+  личный слот не спасал бы задание от архива по просроченному групповому.
 
 ### Бот
 - В API только через `bot/api_client.py`; один ленивый `httpx.AsyncClient`.
@@ -182,16 +197,13 @@ psycopg 3, aiogram 3, google-genai, pytest.
 | `SAWarning` FK-цикл, `StarletteDeprecationWarning` | косметика |
 | Нет теста полного pipeline с реальным LLM | при появлении ключа/лимитов |
 | Модель `gemini-3.1-flash-lite` иногда отдаёт 503 | если станет регулярным |
-| Личные расписания и импорт пока не доступны по HTTP и в боте | 14.2б / 14.3 |
+| Импорт и личное расписание пока не доступны в боте (HTTP готов) | 14.3 |
 
 ## Что дальше
 
-1. **14.2б — HTTP API:** `scope` для чтения/правки расписания, personal
-   copy/clear, `POST /schedule/draft` + `/bulk` (импорт), сроки в ответах ДЗ и
-   флаги расписания в статусе группы.
-2. **14.3 — бот:** импорт расписания (текст/файл/фото), предпросмотр и
+1. **14.3 — бот:** импорт расписания (текст/файл/фото), предпросмотр и
    подтверждение через `/schedule/draft` + `/schedule/bulk`; управление личным
    расписанием (копия общего/сброс); показ `deadline_from_schedule` в ДЗ.
-3. **Напоминания о дедлайнах** — планировщик, признак отправки, миграция.
-4. **Post-MVP:** праздники/переносы, аутентификация API, Redis для FSM,
+2. **Напоминания о дедлайнах** — планировщик, признак отправки, миграция.
+3. **Post-MVP:** праздники/переносы, аутентификация API, Redis для FSM,
    постраничность, VK/мини-приложение.

@@ -1096,3 +1096,149 @@ def test_draft_llm_errors_do_not_write_to_db(
 
     assert response.status_code == 503
     assert _counts(session_factory) == before
+
+
+# --- динамические сроки по личному расписанию (Шаг 14.2б) ---
+
+MEMBER_TG_ID = 2001
+
+
+def _join_member(client: TestClient, telegram_user_id: int = MEMBER_TG_ID) -> None:
+    me = client.get("/groups/me", params={"telegram_user_id": OWNER_TG_ID})
+    assert me.status_code == 200, me.text
+    response = client.post(
+        "/groups/join",
+        json={
+            "telegram_user_id": telegram_user_id,
+            "full_name": "Пётр",
+            "invite_code": me.json()["invite_code"],
+        },
+    )
+    assert response.status_code == 200, response.text
+
+
+def _add_personal_slot(
+    client: TestClient, telegram_user_id: int, weekday: int, subject: str = "Математика"
+):
+    return client.post(
+        "/schedule",
+        json={
+            "telegram_user_id": telegram_user_id,
+            "weekday": weekday,
+            "subject": subject,
+            "scope": "personal",
+        },
+    )
+
+
+def _list_as(client: TestClient, telegram_user_id: int) -> list[dict]:
+    response = client.get("/homework", params={"telegram_user_id": telegram_user_id})
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def test_personal_schedule_gives_each_student_own_deadline(
+    owner_client, parser_calls
+) -> None:
+    today = date.today()
+    group_day = today + timedelta(days=1)
+    personal_day = today + timedelta(days=2)
+    _add_schedule_slot(owner_client, weekday=group_day.weekday())
+    _join_member(owner_client)
+    personal = _add_personal_slot(owner_client, MEMBER_TG_ID, personal_day.weekday())
+    assert personal.status_code == 200, personal.text
+
+    created = _confirm(owner_client, deadline=None, deadline_from_schedule=True)
+
+    owner_items = _list_as(owner_client, OWNER_TG_ID)
+    member_items = _list_as(owner_client, MEMBER_TG_ID)
+    assert [(item["deadline"], item["deadline_from_schedule"]) for item in owner_items] == [
+        (group_day.isoformat(), True)
+    ]
+    assert [(item["deadline"], item["deadline_from_schedule"]) for item in member_items] == [
+        (personal_day.isoformat(), True)
+    ]
+
+    # Поиск и одиночное чтение считают так же, как список.
+    search = owner_client.get(
+        "/homework/search",
+        params={"telegram_user_id": MEMBER_TG_ID, "q": "математика"},
+    )
+    assert search.status_code == 200, search.text
+    assert search.json()[0]["deadline"] == personal_day.isoformat()
+    assert search.json()[0]["deadline_from_schedule"] is True
+
+    single = owner_client.get(
+        f"/homework/{created['id']}", params={"telegram_user_id": MEMBER_TG_ID}
+    )
+    assert single.json()["deadline"] == personal_day.isoformat()
+
+
+def test_homework_without_deadline_and_empty_group_schedule_is_floating(
+    owner_client, parser_calls
+) -> None:
+    """Задание без даты не замирает на None: у студента с личным расписанием есть срок."""
+    personal_day = date.today() + timedelta(days=2)
+    _join_member(owner_client)
+    assert _add_personal_slot(
+        owner_client, MEMBER_TG_ID, personal_day.weekday()
+    ).status_code == 200
+
+    # Явной даты нет, и черновик не подставил её: у группы расписания нет.
+    created = _confirm(owner_client, deadline=None, deadline_from_schedule=False)
+
+    owner_items = _list_as(owner_client, OWNER_TG_ID)
+    assert owner_items[0]["deadline"] is None
+    assert owner_items[0]["deadline_from_schedule"] is False
+
+    member_items = _list_as(owner_client, MEMBER_TG_ID)
+    assert member_items[0]["deadline"] == personal_day.isoformat()
+    assert member_items[0]["deadline_from_schedule"] is True
+    # В ответе на confirm тоже действует правило «нет даты → плавающий срок».
+    assert created["deadline"] is None
+    assert created["deadline_from_schedule"] is False
+
+
+def test_explicit_deadline_is_the_same_for_everyone(owner_client, parser_calls) -> None:
+    _join_member(owner_client)
+    _add_personal_slot(owner_client, MEMBER_TG_ID, weekday=(date.today() + timedelta(days=2)).weekday())
+    explicit = date.today() + timedelta(days=30)
+
+    _confirm(owner_client, deadline=explicit.isoformat(), deadline_from_schedule=False)
+
+    for telegram_user_id in (OWNER_TG_ID, MEMBER_TG_ID):
+        items = _list_as(owner_client, telegram_user_id)
+        assert items[0]["deadline"] == explicit.isoformat()
+        assert items[0]["deadline_from_schedule"] is False
+
+
+def test_seven_day_filter_uses_personal_resolved_deadline(
+    owner_client, parser_calls, session_factory
+) -> None:
+    """Архив считается по эффективному сроку: свежий личный слот прячет просрочку группы."""
+    today = date.today()
+    created_day = today - timedelta(days=14)
+    # Групповой слот: ближайшее занятие после создания — 13 дней назад (архив).
+    _add_schedule_slot(owner_client, weekday=(created_day + timedelta(days=1)).weekday())
+    _join_member(owner_client)
+    # Личный слот: ближайшее занятие после создания — ровно 7 дней назад (ещё не архив).
+    assert _add_personal_slot(
+        owner_client, MEMBER_TG_ID, created_day.weekday()
+    ).status_code == 200
+
+    created = _confirm(owner_client, deadline=None, deadline_from_schedule=True)
+    with session_factory() as session:
+        item = session.get(HomeworkItem, created["id"])
+        assert item is not None
+        item.created_at = datetime.combine(created_day, datetime.min.time())
+        session.commit()
+
+    assert _list_as(owner_client, OWNER_TG_ID) == []
+    assert [item["id"] for item in _list_as(owner_client, MEMBER_TG_ID)] == [
+        created["id"]
+    ]
+    archived = owner_client.get(
+        "/homework",
+        params={"telegram_user_id": OWNER_TG_ID, "include_archived": "true"},
+    )
+    assert [item["id"] for item in archived.json()] == [created["id"]]

@@ -961,12 +961,18 @@ def list_homework(
 
     # Сортировка в Python: действующий срок знает только карта, а в SQL лежит
     # NULL для schedule-based заданий (иначе они всегда висели бы в конце).
+    # `deadline is None` — отдельный ключ, а не подстановка date.max: задания
+    # без срока должны стоять в конце дня предмета, но не сравниваться по
+    # фиктивной дате. id — тай-брейкер для стабильного порядка при равных
+    # created_at (пакетное создание).
     items.sort(
         key=lambda item: (
             item.subject is None,
             item.subject.name if item.subject is not None else "",
+            deadlines.get(item.id) is None,
             deadlines.get(item.id) or date.max,
             item.created_at or datetime.min,
+            item.id,
         )
     )
     return items

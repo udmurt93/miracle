@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import base64
+import binascii
 from datetime import date
 
 from fastapi import APIRouter, Depends, HTTPException
@@ -8,16 +10,44 @@ from sqlalchemy.orm import Session
 
 from backend.app import crud
 from backend.app.db import get_db
-from backend.app.models import Group, ScheduleEntry, User
+from backend.app.llm.parser import (
+    SUPPORTED_IMAGE_MIME_TYPES,
+    SUPPORTED_TABLE_EXTENSIONS,
+    LLMParsingError,
+    LLMUnavailableError,
+    extract_text_from_table,
+    parse_schedule_image,
+    parse_schedule_text,
+)
+from backend.app.models import Group, ScheduleEntry, Subject, User
 from backend.app.schemas import (
+    PersonalScheduleRequest,
+    ScheduleBulkSaveRequest,
+    ScheduleDraftOut,
+    ScheduleDraftRequest,
+    ScheduleDraftSlotOut,
+    ScheduleEditScope,
     ScheduleEntryCreateRequest,
     ScheduleEntryDeleteRequest,
     ScheduleEntryOut,
     ScheduleModeOut,
     ScheduleModeUpdateRequest,
+    ScheduleScope,
 )
 
 router = APIRouter(prefix="/schedule", tags=["schedule"])
+
+# Файл расписания (CSV/XLSX/фото) целиком едет в JSON как base64: 10 МБ —
+# разумный потолок для фото доски и таблицы, а не для произвольного архива.
+MAX_SCHEDULE_FILE_BYTES = 10 * 1024 * 1024
+
+# Расширение → mime для фотографий: бот может прислать файл без mime_type.
+IMAGE_EXTENSION_MIME_TYPES = {
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".png": "image/png",
+    ".webp": "image/webp",
+}
 
 
 def _resolve_member(session: Session, telegram_user_id: int) -> tuple[User, Group]:
@@ -37,6 +67,29 @@ def _resolve_member(session: Session, telegram_user_id: int) -> tuple[User, Grou
     if group is None:
         raise HTTPException(status_code=404, detail="User is not in a group")
     return user, group
+
+
+def _resolve_edit_target(
+    session: Session, telegram_user_id: int, scope: ScheduleEditScope
+) -> tuple[User, Group, int | None]:
+    """Кого и в какой области можно править: (user, group, user_id области).
+
+    user_id=None — общее расписание группы, доступное только владельцу (403).
+    user_id=<id> — личное расписание запрашивающего, доступное любому
+    участнику (владелец тоже ведёт своё).
+
+    Права живут здесь, а не в CRUD: CRUD не знает про роли, он лишь пишет в
+    указанную область.
+    """
+    user, group = _resolve_member(session, telegram_user_id)
+    if scope == "group":
+        if group.owner_user_id != user.id:
+            raise HTTPException(
+                status_code=403,
+                detail="Only the group owner can change the group schedule",
+            )
+        return user, group, None
+    return user, group, user.id
 
 
 def _require_owner(user: User, group: Group) -> None:
@@ -78,17 +131,151 @@ def _to_schedule_out(entry: ScheduleEntry) -> ScheduleEntryOut:
     )
 
 
+def _to_schedule_out_list(entries: list[ScheduleEntry]) -> list[ScheduleEntryOut]:
+    """Сериализовать слоты до commit: после него объекты просрочены."""
+    return [_to_schedule_out(entry) for entry in entries]
+
+
+def _known_subjects(session: Session, group_id: int) -> list[str]:
+    return list(
+        session.scalars(select(Subject.name).where(Subject.group_id == group_id))
+    )
+
+
+def _call_llm(func, *args, **kwargs):
+    """Вызвать LLM-функцию и перевести её ошибки в HTTP-коды.
+
+    503 — модель недоступна (после ретраев 503/429 или сетевого обрыва);
+    502 — ответ пришёл, но не разобрался. Те же коды, что в homework.py:
+    клиент не должен различать «расписание» и «задание» по типу ошибки.
+    """
+    try:
+        return func(*args, **kwargs)
+    except LLMUnavailableError as exc:
+        raise HTTPException(
+            status_code=503, detail="LLM service is temporarily unavailable"
+        ) from exc
+    except LLMParsingError as exc:
+        raise HTTPException(
+            status_code=502, detail="Failed to parse LLM response"
+        ) from exc
+
+
+def _filename_extension(filename: str | None) -> str:
+    name = (filename or "").strip().lower()
+    if "." not in name:
+        return ""
+    return "." + name.rsplit(".", 1)[1]
+
+
+def _image_mime_type(mime_type: str | None, filename: str | None) -> str | None:
+    """Mime изображения: сначала заявленный, затем угаданный по расширению."""
+    normalized = (mime_type or "").strip().lower()
+    if normalized in SUPPORTED_IMAGE_MIME_TYPES:
+        return normalized
+    return IMAGE_EXTENSION_MIME_TYPES.get(_filename_extension(filename))
+
+
+def _decode_file_base64(payload: ScheduleDraftRequest) -> bytes:
+    """Декодировать base64 из черновика, проверив размер и валидность."""
+    try:
+        data = base64.b64decode(payload.file_base64 or "", validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise HTTPException(status_code=400, detail="file_base64 is not valid base64") from exc
+
+    if not data:
+        raise HTTPException(status_code=400, detail="File is empty")
+    if len(data) > MAX_SCHEDULE_FILE_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=(
+                f"File is too large; maximum is {MAX_SCHEDULE_FILE_BYTES} bytes"
+            ),
+        )
+    return data
+
+
+def _parse_schedule_source(
+    group: Group,
+    payload: ScheduleDraftRequest,
+    known_subjects: list[str],
+):
+    """Разобрать ровно один источник черновика: текст или файл."""
+    has_text = bool((payload.raw_text or "").strip())
+    has_file = bool((payload.file_base64 or "").strip())
+    if has_text == has_file:
+        # Ни одного или оба сразу: непонятно, что разбирать.
+        raise HTTPException(
+            status_code=400,
+            detail="Exactly one of raw_text or file_base64 must be provided",
+        )
+
+    if has_text:
+        return _call_llm(
+            parse_schedule_text,
+            payload.raw_text,
+            known_subjects=known_subjects,
+            schedule_mode=group.schedule_mode,
+        )
+
+    data = _decode_file_base64(payload)
+    filename = (payload.filename or "").strip()
+    extension = _filename_extension(filename)
+
+    image_mime = _image_mime_type(payload.mime_type, filename)
+    if image_mime is not None:
+        return _call_llm(
+            parse_schedule_image,
+            data,
+            image_mime,
+            known_subjects=known_subjects,
+            schedule_mode=group.schedule_mode,
+        )
+
+    if extension in SUPPORTED_TABLE_EXTENSIONS:
+        try:
+            text = extract_text_from_table(data, filename)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return _call_llm(
+            parse_schedule_text,
+            text,
+            known_subjects=known_subjects,
+            schedule_mode=group.schedule_mode,
+        )
+
+    raise HTTPException(
+        status_code=400,
+        detail=(
+            "Unsupported file format; expected an image (jpeg/png/webp), "
+            "CSV or XLSX"
+        ),
+    )
+
+
 @router.get("", response_model=list[ScheduleEntryOut])
 def list_schedule_endpoint(
     telegram_user_id: int,
+    scope: ScheduleScope = "effective",
     session: Session = Depends(get_db),
 ) -> list[ScheduleEntryOut]:
-    """Расписание группы: доступно любому её участнику (не только владельцу)."""
-    _user, group = _resolve_member(session, telegram_user_id)
-    return [
-        _to_schedule_out(entry)
-        for entry in crud.list_schedule(session, group.id)
-    ]
+    """Расписание: доступно любому участнику (не только владельцу).
+
+    scope="effective" (по умолчанию) — что реально действует у запрашивающего:
+    личное расписание, иначе общее. scope="group" — только общее,
+    scope="personal" — только личное (может быть пустым).
+    """
+    user, group = _resolve_member(session, telegram_user_id)
+
+    if scope == "group":
+        entries = crud.list_schedule(session, group.id, user_id=None)
+    elif scope == "personal":
+        entries = crud.list_schedule(session, group.id, user_id=user.id)
+    else:
+        entries = crud.list_schedule(
+            session, group.id, user_id=user.id, effective=True
+        )
+    return _to_schedule_out_list(entries)
 
 
 @router.post("", response_model=ScheduleEntryOut)
@@ -96,7 +283,10 @@ def add_schedule_entry_endpoint(
     payload: ScheduleEntryCreateRequest,
     session: Session = Depends(get_db),
 ) -> ScheduleEntryOut:
-    """Добавить предмет в расписание дня. Только владелец группы.
+    """Добавить предмет в расписание дня.
+
+    scope="group" — только владелец группы, scope="personal" — любой участник
+    в своё личное расписание.
 
     Повтор того же (weekday, subject, week_type) идемпотентен:
     `upsert_schedule_entry` вернёт существующий слот, дубль не создаётся.
@@ -105,10 +295,12 @@ def add_schedule_entry_endpoint(
 
     Слоты "odd"/"even" допустимы только в режиме "biweekly": в "weekly" они
     не участвуют в расчёте дедлайна, и молча проигнорированный слот выглядел
-    бы как поломка автодедлайна.
+    бы как поломка автодедлайна. Режим и чётность общие для группы, поэтому
+    правило одинаково для обеих областей.
     """
-    user, group = _resolve_member(session, payload.telegram_user_id)
-    _require_owner(user, group)
+    _user, group, target_user_id = _resolve_edit_target(
+        session, payload.telegram_user_id, payload.scope
+    )
 
     if (
         group.schedule_mode != crud.SCHEDULE_MODE_BIWEEKLY
@@ -128,7 +320,12 @@ def add_schedule_entry_endpoint(
         raise HTTPException(status_code=400, detail="Subject name must not be empty")
 
     entry = crud.upsert_schedule_entry(
-        session, group.id, payload.weekday, subject.id, payload.week_type
+        session,
+        group.id,
+        payload.weekday,
+        subject.id,
+        payload.week_type,
+        user_id=target_user_id,
     )
     session.commit()
     session.refresh(entry)
@@ -140,17 +337,23 @@ def delete_schedule_entry_endpoint(
     payload: ScheduleEntryDeleteRequest,
     session: Session = Depends(get_db),
 ) -> dict[str, bool]:
-    """Удалить слот расписания. Только владелец группы.
+    """Удалить слот расписания своей области.
+
+    scope="group" — только владелец, scope="personal" — любой участник.
+    Слот ищется вместе с областью: личный запрос не может снести общий слот
+    (и наоборот), поэтому чужой/не свой слот неотличим от несуществующего.
 
     POST, а не DELETE — по образцу `POST /groups/leave`: в клиенте бота
     используется один простой метод вместо набора HTTP-глаголов.
     """
-    user, group = _resolve_member(session, payload.telegram_user_id)
-    _require_owner(user, group)
+    _user, group, target_user_id = _resolve_edit_target(
+        session, payload.telegram_user_id, payload.scope
+    )
 
-    deleted = crud.delete_schedule_entry(session, group.id, payload.entry_id)
+    deleted = crud.delete_schedule_entry(
+        session, group.id, payload.entry_id, user_id=target_user_id
+    )
     if not deleted:
-        # Нет слота или он из чужой группы — для запросившего это одно и то же.
         raise HTTPException(status_code=404, detail="Schedule entry not found")
 
     session.commit()
@@ -186,3 +389,143 @@ def update_schedule_mode_endpoint(
 
     session.commit()
     return _to_schedule_mode_out(group)
+
+
+@router.post("/personal/copy", response_model=list[ScheduleEntryOut])
+def copy_personal_schedule_endpoint(
+    payload: PersonalScheduleRequest,
+    session: Session = Depends(get_db),
+) -> list[ScheduleEntryOut]:
+    """Скопировать общее расписание группы в своё личное.
+
+    Доступно любому участнику. Текущие личные слоты заменяются копией
+    (повторный вызов идемпотентен), общее расписание не меняется. Пустое общее
+    расписание — 400: копировать нечего, и молча стереть личное было бы
+    неожиданно.
+    """
+    user, group = _resolve_member(session, payload.telegram_user_id)
+
+    if not crud.has_group_schedule(session, group.id):
+        raise HTTPException(status_code=400, detail="Group schedule is empty")
+
+    entries = crud.copy_group_schedule_to_personal(session, group.id, user.id)
+    result = _to_schedule_out_list(entries)
+    session.commit()
+    return result
+
+
+@router.post("/personal/clear")
+def clear_personal_schedule_endpoint(
+    payload: PersonalScheduleRequest,
+    session: Session = Depends(get_db),
+) -> dict[str, int]:
+    """Сбросить личное расписание участника.
+
+    Доступно любому участнику. Удаляются только личные слоты: общее
+    расписание группы не трогается, и после сброса участник снова живёт по
+    нему (scope="effective").
+    """
+    user, group = _resolve_member(session, payload.telegram_user_id)
+
+    deleted_count = crud.clear_personal_schedule(session, group.id, user.id)
+    session.commit()
+    return {"deleted_count": deleted_count}
+
+
+@router.post("/draft", response_model=ScheduleDraftOut)
+def draft_schedule_endpoint(
+    payload: ScheduleDraftRequest,
+    session: Session = Depends(get_db),
+) -> ScheduleDraftOut:
+    """Разобрать расписание из текста или файла. В БД НИЧЕГО не пишется.
+
+    Ни `commit`, ни `flush`, ни `get_or_create_subject`: предметы только
+    ищутся среди существующих (`find_subject_by_name`), а новые попадают в
+    `new_subjects`, чтобы бот спросил подтверждение. Запись появляется лишь
+    в `POST /schedule/bulk`.
+
+    Доступ проверяется как для правки выбранной области: чужой не-владелец не
+    должен даже готовить импорт в общее расписание.
+    """
+    _user, group, _target_user_id = _resolve_edit_target(
+        session, payload.telegram_user_id, payload.scope
+    )
+    known_subjects = _known_subjects(session, group.id)
+
+    parsed = _parse_schedule_source(group, payload, known_subjects)
+
+    slots: list[ScheduleDraftSlotOut] = []
+    new_subjects: list[str] = []
+    for slot in parsed.slots:
+        existing = crud.find_subject_by_name(session, group.id, slot.subject)
+        is_new = existing is None
+        if is_new and slot.subject not in new_subjects:
+            new_subjects.append(slot.subject)
+        slots.append(
+            ScheduleDraftSlotOut(
+                weekday=slot.weekday,
+                subject=slot.subject,
+                week_type=slot.week_type,
+                is_new_subject=is_new,
+            )
+        )
+
+    return ScheduleDraftOut(
+        slots=slots,
+        new_subjects=new_subjects,
+        schedule_mode=group.schedule_mode,
+    )
+
+
+@router.post("/bulk", response_model=list[ScheduleEntryOut])
+def bulk_save_schedule_endpoint(
+    payload: ScheduleBulkSaveRequest,
+    session: Session = Depends(get_db),
+) -> list[ScheduleEntryOut]:
+    """Сохранить пачку слотов (подтверждение импорта) в выбранной области.
+
+    Вся валидация — до первой записи: пустой список, пустой предмет и odd/even
+    в режиме "weekly" отклоняются, ничего не оставив в БД. `replace=True`
+    заменяет только свою область.
+    """
+    _user, group, target_user_id = _resolve_edit_target(
+        session, payload.telegram_user_id, payload.scope
+    )
+
+    if not payload.slots:
+        raise HTTPException(status_code=400, detail="Slots list is empty")
+
+    for slot in payload.slots:
+        if not slot.subject.strip():
+            raise HTTPException(status_code=400, detail="Subject name must not be empty")
+        if (
+            group.schedule_mode != crud.SCHEDULE_MODE_BIWEEKLY
+            and slot.week_type != crud.WEEK_TYPE_EVERY
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "Week type other than 'every' requires the biweekly schedule; "
+                    "switch the group to biweekly first"
+                ),
+            )
+
+    resolved_slots: list[tuple[int, int, str]] = []
+    for slot in payload.slots:
+        subject = crud.get_or_create_subject(session, group, slot.subject)
+        if subject is None:
+            raise HTTPException(
+                status_code=400, detail="Subject name must not be empty"
+            )
+        resolved_slots.append((slot.weekday, subject.id, slot.week_type))
+
+    entries = crud.bulk_save_schedule(
+        session,
+        group.id,
+        resolved_slots,
+        user_id=target_user_id,
+        replace=payload.replace,
+    )
+    result = _to_schedule_out_list(entries)
+    session.commit()
+    return result
