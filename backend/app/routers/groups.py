@@ -1,13 +1,17 @@
 from __future__ import annotations
 
+import io
 from datetime import date
 
-from fastapi import APIRouter, Depends, HTTPException
+import qrcode
+from fastapi import APIRouter, Depends, HTTPException, Response
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from backend.app import crud
+from backend.app.auth import BearerUserId, resolve_telegram_user_id
 from backend.app.db import get_db
+from backend.app.invites import build_invite_link
 from backend.app.models import Group, User
 from backend.app.schemas import (
     CreateGroupRequest,
@@ -60,6 +64,7 @@ def _to_group_status(session: Session, user: User, group: Group) -> GroupStatusO
     return GroupStatusOut(
         id=group.id,
         invite_code=group.invite_code,
+        invite_link=build_invite_link(group.invite_code),
         posting_policy=group.posting_policy,
         is_owner=user.id == group.owner_user_id,
         can_post=crud.user_can_post(session, user),
@@ -76,13 +81,27 @@ def _to_group_status(session: Session, user: User, group: Group) -> GroupStatusO
     )
 
 
+def _qr_png(data: str) -> bytes:
+    """PNG QR-кода: чёрные модули на белом фоне, с полями по краям."""
+    qr = qrcode.QRCode(box_size=8, border=2)
+    qr.add_data(data)
+    qr.make(fit=True)
+    image = qr.make_image(fill_color="black", back_color="white")
+    buffer = io.BytesIO()
+    image.save(buffer, format="PNG")
+    return buffer.getvalue()
+
+
 @router.post("/groups", response_model=GroupStatusOut)
 def create_group_endpoint(
     payload: CreateGroupRequest,
     session: Session = Depends(get_db),
+    bearer_id: BearerUserId = None,
 ) -> GroupStatusOut:
+    telegram_user_id = resolve_telegram_user_id(payload.telegram_user_id, bearer_id)
+
     existing = session.scalar(
-        select(User).where(User.telegram_user_id == payload.telegram_user_id)
+        select(User).where(User.telegram_user_id == telegram_user_id)
     )
     if existing is not None and existing.group_id is not None:
         current_group = session.get(Group, existing.group_id)
@@ -95,7 +114,7 @@ def create_group_endpoint(
         )
 
     group, owner = crud.create_group(
-        session, payload.telegram_user_id, payload.full_name
+        session, telegram_user_id, payload.full_name
     )
     session.commit()
     session.refresh(group)
@@ -107,11 +126,14 @@ def create_group_endpoint(
 def join_group_endpoint(
     payload: JoinGroupRequest,
     session: Session = Depends(get_db),
+    bearer_id: BearerUserId = None,
 ) -> GroupStatusOut:
+    telegram_user_id = resolve_telegram_user_id(payload.telegram_user_id, bearer_id)
+
     group = crud.join_group_by_code(
         session,
         payload.invite_code,
-        payload.telegram_user_id,
+        telegram_user_id,
         payload.full_name,
     )
     if group is None:
@@ -120,15 +142,17 @@ def join_group_endpoint(
         )
     session.commit()
     session.refresh(group)
-    user = _get_user_or_404(session, payload.telegram_user_id)
+    user = _get_user_or_404(session, telegram_user_id)
     return _to_group_status(session, user, group)
 
 
 @router.get("/groups/me", response_model=GroupStatusOut)
 def get_my_group_endpoint(
-    telegram_user_id: int,
+    telegram_user_id: int | None = None,
     session: Session = Depends(get_db),
+    bearer_id: BearerUserId = None,
 ) -> GroupStatusOut:
+    telegram_user_id = resolve_telegram_user_id(telegram_user_id, bearer_id)
     user = _get_user_or_404(session, telegram_user_id)
     if user.group_id is None:
         raise HTTPException(status_code=404, detail="User is not in a group")
@@ -139,12 +163,40 @@ def get_my_group_endpoint(
     return _to_group_status(session, user, group)
 
 
+@router.get("/groups/me/qr")
+def get_my_group_qr_endpoint(
+    telegram_user_id: int | None = None,
+    session: Session = Depends(get_db),
+    bearer_id: BearerUserId = None,
+) -> Response:
+    """PNG QR-кода со ссылкой-приглашением в группу запрашивающего.
+
+    Работает и с Bearer Mini App, и с legacy `?telegram_user_id=`. Юзер без
+    группы неотличим от несуществующего — 404 в обоих случаях.
+    """
+    telegram_user_id = resolve_telegram_user_id(telegram_user_id, bearer_id)
+    user = _get_user_or_404(session, telegram_user_id)
+    if user.group_id is None:
+        raise HTTPException(status_code=404, detail="User is not in a group")
+
+    group = session.get(Group, user.group_id)
+    if group is None:
+        raise HTTPException(status_code=404, detail="User is not in a group")
+
+    return Response(
+        content=_qr_png(build_invite_link(group.invite_code)),
+        media_type="image/png",
+    )
+
+
 @router.post("/groups/leave")
 def leave_group_endpoint(
     payload: LeaveGroupRequest,
     session: Session = Depends(get_db),
+    bearer_id: BearerUserId = None,
 ) -> dict[str, bool]:
-    left = crud.leave_group(session, payload.telegram_user_id)
+    telegram_user_id = resolve_telegram_user_id(payload.telegram_user_id, bearer_id)
+    left = crud.leave_group(session, telegram_user_id)
     if not left:
         raise HTTPException(
             status_code=404, detail="User not found or not in a group"
@@ -155,14 +207,16 @@ def leave_group_endpoint(
 
 @router.get("/groups/members", response_model=list[MemberOut])
 def list_group_members_endpoint(
-    telegram_user_id: int,
+    telegram_user_id: int | None = None,
     session: Session = Depends(get_db),
+    bearer_id: BearerUserId = None,
 ) -> list[MemberOut]:
     """Состав группы: виден только её владельцу.
 
     404 — если запросившего нет в базе или он не состоит в группе;
     403 — если он не владелец своей группы.
     """
+    telegram_user_id = resolve_telegram_user_id(telegram_user_id, bearer_id)
     requester = _get_user_or_404(session, telegram_user_id)
     if requester.group_id is None:
         raise HTTPException(status_code=404, detail="User is not in a group")
@@ -184,8 +238,12 @@ def list_group_members_endpoint(
 def set_member_permission_endpoint(
     payload: SetMemberPermissionRequest,
     session: Session = Depends(get_db),
+    bearer_id: BearerUserId = None,
 ) -> dict[str, bool]:
-    requester = _get_user_or_404(session, payload.requester_telegram_user_id)
+    requester_id = resolve_telegram_user_id(
+        payload.requester_telegram_user_id, bearer_id
+    )
+    requester = _get_user_or_404(session, requester_id)
     group = _require_owner(session, requester)
 
     updated = crud.set_member_can_post(
@@ -206,8 +264,12 @@ def set_member_permission_endpoint(
 def set_policy_endpoint(
     payload: SetPolicyRequest,
     session: Session = Depends(get_db),
+    bearer_id: BearerUserId = None,
 ) -> dict[str, str]:
-    requester = _get_user_or_404(session, payload.requester_telegram_user_id)
+    requester_id = resolve_telegram_user_id(
+        payload.requester_telegram_user_id, bearer_id
+    )
+    requester = _get_user_or_404(session, requester_id)
     group = _require_owner(session, requester)
 
     try:
@@ -226,9 +288,11 @@ def set_policy_endpoint(
 def register_user_endpoint(
     payload: RegisterUserRequest,
     session: Session = Depends(get_db),
+    bearer_id: BearerUserId = None,
 ) -> User:
+    telegram_user_id = resolve_telegram_user_id(payload.telegram_user_id, bearer_id)
     user = crud.get_or_create_bare_user(
-        session, payload.telegram_user_id, payload.full_name
+        session, telegram_user_id, payload.full_name
     )
     session.commit()
     session.refresh(user)

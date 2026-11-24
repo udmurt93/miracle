@@ -15,6 +15,15 @@ class Settings(BaseSettings):
     # Имя модели Gemini для всех вызовов llm-слоя: смена модели — правка .env,
     # а не кода. Дефолт должен совпадать с `.env.example` и parser.DEFAULT_MODEL.
     gemini_model: str = "gemini-3.5-flash-lite"
+    # Токен бота нужен бэкенду для проверки подписи initData Mini App.
+    telegram_bot_token: str = ""
+    # Username бота — из него собирается deep-link приглашения. Без "@".
+    telegram_bot_username: str = "MiracleTracker_bot"
+    # Секрет JWT. Если не задан, используется SHA-256 от токена бота: отдельная
+    # настройка нужна, чтобы можно было менять её независимо от токена.
+    auth_secret: str | None = None
+    auth_token_ttl_seconds: int = 86400
+    auth_init_data_max_age_seconds: int = 86400
 
 
 @lru_cache

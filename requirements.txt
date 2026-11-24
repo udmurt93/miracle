@@ -9,4 +9,6 @@ google-genai
 tenacity>=8.2.3,<9.2.0
 python-dotenv
 httpx
+PyJWT
+qrcode[pil]
 pytest

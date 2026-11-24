@@ -7,8 +7,25 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
 class CreateGroupRequest(BaseModel):
-    telegram_user_id: int
+    # None допустим только вместе с Bearer-токеном Mini App; бот, как и
+    # раньше, передаёт id явно.
+    telegram_user_id: int | None = None
     full_name: str | None = None
+
+
+class TelegramAuthRequest(BaseModel):
+    """initData, который Mini App получает от Telegram при открытии."""
+
+    init_data: str
+
+
+class TelegramAuthOut(BaseModel):
+    access_token: str
+    token_type: str = "bearer"
+    expires_in: int
+    telegram_user_id: int
+    username: str | None = None
+    group_id: int | None = None
 
 
 class GroupStatusOut(BaseModel):
@@ -20,6 +37,9 @@ class GroupStatusOut(BaseModel):
 
     id: int
     invite_code: str
+    # Готовая ссылка-приглашение (?start=join_<code>), чтобы клиенты не
+    # собирали её сами из username бота.
+    invite_link: str = ""
     posting_policy: str
     is_owner: bool
     can_post: bool
@@ -34,17 +54,17 @@ class GroupStatusOut(BaseModel):
 
 
 class JoinGroupRequest(BaseModel):
-    telegram_user_id: int
+    telegram_user_id: int | None = None
     full_name: str | None = None
     invite_code: str
 
 
 class LeaveGroupRequest(BaseModel):
-    telegram_user_id: int
+    telegram_user_id: int | None = None
 
 
 class RegisterUserRequest(BaseModel):
-    telegram_user_id: int
+    telegram_user_id: int | None = None
     full_name: str | None = None
 
 
@@ -74,13 +94,13 @@ class MemberOut(BaseModel):
 
 
 class SetMemberPermissionRequest(BaseModel):
-    requester_telegram_user_id: int
+    requester_telegram_user_id: int | None = None
     target_telegram_user_id: int
     can_post: bool
 
 
 class SetPolicyRequest(BaseModel):
-    requester_telegram_user_id: int
+    requester_telegram_user_id: int | None = None
     policy: str
 
 
@@ -117,7 +137,7 @@ class ScheduleEntryCreateRequest(BaseModel):
     любой участник.
     """
 
-    telegram_user_id: int
+    telegram_user_id: int | None = None
     # 0 = понедельник … 6 = воскресенье: диапазон проверяется схемой (422),
     # а не констрейнтом БД — валидация живёт в сервисном слое.
     weekday: int = Field(ge=0, le=6)
@@ -128,7 +148,7 @@ class ScheduleEntryCreateRequest(BaseModel):
 
 
 class ScheduleEntryDeleteRequest(BaseModel):
-    telegram_user_id: int
+    telegram_user_id: int | None = None
     entry_id: int
     scope: ScheduleEditScope = "group"
 
@@ -146,7 +166,7 @@ class ScheduleEntryOut(BaseModel):
 class ScheduleModeUpdateRequest(BaseModel):
     """Переключение режима расписания группы. Доступно только владельцу."""
 
-    telegram_user_id: int
+    telegram_user_id: int | None = None
     schedule_mode: ScheduleMode
     # «Какая неделя идёт сейчас» — нужно только при первом включении biweekly:
     # якорь чётности из этого значения ставит CRUD.
@@ -167,7 +187,7 @@ class ScheduleModeOut(BaseModel):
 class PersonalScheduleRequest(BaseModel):
     """Копирование/сброс личного расписания участника."""
 
-    telegram_user_id: int
+    telegram_user_id: int | None = None
 
 
 class ScheduleDraftRequest(BaseModel):
@@ -179,7 +199,7 @@ class ScheduleDraftRequest(BaseModel):
     одинаковым для бота и будущего Mini App.
     """
 
-    telegram_user_id: int
+    telegram_user_id: int | None = None
     scope: ScheduleEditScope = "group"
     raw_text: str | None = None
     file_base64: str | None = None
@@ -216,7 +236,7 @@ class ScheduleBulkSaveRequest(BaseModel):
     не стирает общее расписание и наоборот.
     """
 
-    telegram_user_id: int
+    telegram_user_id: int | None = None
     scope: ScheduleEditScope = "group"
     replace: bool = False
     slots: list[ScheduleBulkSlotIn]
@@ -259,7 +279,7 @@ class AttachmentOut(BaseModel):
 class HomeworkDraftRequest(BaseModel):
     """Черновой разбор сообщения: пользователь ещё не подтвердил задание."""
 
-    telegram_user_id: int
+    telegram_user_id: int | None = None
     raw_text: str
     clarifications: list[str] = []
 
@@ -285,7 +305,7 @@ class HomeworkDraftOut(BaseModel):
 class HomeworkConfirmRequest(BaseModel):
     """Подтверждённый черновик: сохраняем как есть, LLM не вызывается."""
 
-    telegram_user_id: int
+    telegram_user_id: int | None = None
     raw_text: str
     subject: str | None
     description: str | None

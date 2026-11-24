@@ -7,6 +7,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from backend.app import crud
+from backend.app.auth import BearerUserId, resolve_telegram_user_id
 from backend.app.db import get_db
 from backend.app.llm.parser import (
     LLMParsingError,
@@ -159,6 +160,7 @@ def _known_subjects(session: Session, group_id: int) -> list[str]:
 def draft_homework_endpoint(
     payload: HomeworkDraftRequest,
     session: Session = Depends(get_db),
+    bearer_id: BearerUserId = None,
 ) -> HomeworkDraftOut:
     """Разобрать сообщение и вернуть черновик. В БД НИЧЕГО не записывается.
 
@@ -166,7 +168,8 @@ def draft_homework_endpoint(
     среди существующих. Запись появляется лишь после подтверждения
     (POST /homework), поэтому мусор вроде «машина» в списке не оседает.
     """
-    user, group = _resolve_posting_user(session, payload.telegram_user_id)
+    telegram_user_id = resolve_telegram_user_id(payload.telegram_user_id, bearer_id)
+    user, group = _resolve_posting_user(session, telegram_user_id)
 
     parsed = _call_llm(
         parse_homework_text,
@@ -237,9 +240,11 @@ def draft_homework_endpoint(
 def confirm_homework_endpoint(
     payload: HomeworkConfirmRequest,
     session: Session = Depends(get_db),
+    bearer_id: BearerUserId = None,
 ) -> HomeworkOut:
     """Сохранить подтверждённый черновик. LLM здесь не вызывается вообще."""
-    user, group = _resolve_posting_user(session, payload.telegram_user_id)
+    telegram_user_id = resolve_telegram_user_id(payload.telegram_user_id, bearer_id)
+    user, group = _resolve_posting_user(session, telegram_user_id)
 
     if payload.duplicate_of_id is not None:
         existing = session.get(HomeworkItem, payload.duplicate_of_id)
@@ -288,11 +293,13 @@ def confirm_homework_endpoint(
 
 @router.get("", response_model=list[HomeworkOut])
 def list_homework_endpoint(
-    telegram_user_id: int,
+    telegram_user_id: int | None = None,
     include_archived: bool = False,
     session: Session = Depends(get_db),
+    bearer_id: BearerUserId = None,
 ) -> list[HomeworkOut]:
     """Список заданий группы. По умолчанию без архива (просрочка > 7 дней)."""
+    telegram_user_id = resolve_telegram_user_id(telegram_user_id, bearer_id)
     user, group = _resolve_group_for_user(session, telegram_user_id)
     items = crud.list_homework(
         session,
@@ -312,14 +319,16 @@ def list_homework_endpoint(
 # новые статические пути тоже должны объявляться выше.
 @router.get("/search", response_model=list[HomeworkOut])
 def search_homework_endpoint(
-    telegram_user_id: int,
+    telegram_user_id: int | None = None,
     q: str = "",
     session: Session = Depends(get_db),
+    bearer_id: BearerUserId = None,
 ) -> list[HomeworkOut]:
     """Поиск по предмету и описанию всех заданий группы, включая архивные."""
     if not q.strip():
         raise HTTPException(status_code=400, detail="Search query is empty")
 
+    telegram_user_id = resolve_telegram_user_id(telegram_user_id, bearer_id)
     user, group = _resolve_group_for_user(session, telegram_user_id)
     items = crud.search_homework(session, group.id, q)
     deadlines = crud.resolve_homework_deadlines(
@@ -331,13 +340,15 @@ def search_homework_endpoint(
 @router.get("/{homework_id}", response_model=HomeworkOut)
 def get_homework_endpoint(
     homework_id: int,
-    telegram_user_id: int,
+    telegram_user_id: int | None = None,
     session: Session = Depends(get_db),
+    bearer_id: BearerUserId = None,
 ) -> HomeworkOut:
     """Одно задание своей группы вместе с вложениями (для отправки файлов в боте).
 
     Задание чужой группы неотличимо от несуществующего: 404 в обоих случаях.
     """
+    telegram_user_id = resolve_telegram_user_id(telegram_user_id, bearer_id)
     user, group = _resolve_group_for_user(session, telegram_user_id)
 
     item = crud.get_homework_by_id(session, group.id, homework_id)
@@ -352,8 +363,9 @@ def get_homework_endpoint(
 @router.post("/{homework_id}/toggle-completion")
 def toggle_completion_endpoint(
     homework_id: int,
-    telegram_user_id: int,
+    telegram_user_id: int | None = None,
     session: Session = Depends(get_db),
+    bearer_id: BearerUserId = None,
 ) -> dict[str, bool]:
     """Переключить отметку выполнения своей группы.
 
@@ -361,6 +373,7 @@ def toggle_completion_endpoint(
     несуществующего (404). Без этой проверки любой зарегистрированный
     пользователь мог бы отмечать/снимать чужие задания, зная id.
     """
+    telegram_user_id = resolve_telegram_user_id(telegram_user_id, bearer_id)
     user, group = _resolve_group_for_user(session, telegram_user_id)
 
     item = crud.get_homework_by_id(session, group.id, homework_id)
