@@ -24,6 +24,12 @@ class Settings(BaseSettings):
     auth_secret: str | None = None
     auth_token_ttl_seconds: int = 86400
     auth_init_data_max_age_seconds: int = 86400
+    # Локальное хранилище вложений. Путь относительный к рабочей директории
+    # процесса бэкенда; сама папка в git не попадает (см. .gitignore).
+    attachments_dir: str = "storage/attachments"
+    # Потолок размера одного файла. Совпадает с лимитом импорта расписания:
+    # 10 МБ — разумный компромисс для JSON+base64 и Telegram Bot API.
+    max_attachment_bytes: int = 10 * 1024 * 1024
 
 
 @lru_cache

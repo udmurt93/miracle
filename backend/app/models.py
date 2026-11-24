@@ -205,8 +205,14 @@ class Attachment(Base):
     homework_item_id: Mapped[int] = mapped_column(
         ForeignKey("homework_items.id"), nullable=False
     )
-    telegram_file_id: Mapped[str] = mapped_column(String, nullable=False)
+    # NULL — файл загружен через Mini App/HTTP и лежит на диске (storage_path).
+    # Так вложение может существовать без Telegram.
+    telegram_file_id: Mapped[str | None] = mapped_column(String, nullable=True)
     file_type: Mapped[str] = mapped_column(String, nullable=False)
+    # Путь относительно ATTACHMENTS_DIR (POSIX-вид: "12/<uuid>.pdf").
+    storage_path: Mapped[str | None] = mapped_column(String(500), nullable=True)
+    mime_type: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    file_size: Mapped[int | None] = mapped_column(Integer, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime, server_default=func.now(), nullable=False
     )

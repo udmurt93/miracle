@@ -3,7 +3,7 @@ from __future__ import annotations
 from datetime import date, datetime
 from typing import Literal, get_args
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 class CreateGroupRequest(BaseModel):
@@ -253,27 +253,71 @@ MAX_ATTACHMENTS_PER_HOMEWORK = 5
 
 
 class AttachmentCreate(BaseModel):
-    """Вложение, приложенное к подтверждаемому заданию."""
+    """Вложение, приложенное к подтверждаемому заданию.
 
-    telegram_file_id: str
-    file_type: AttachmentFileType
+    Два способа задать файл:
+    - `telegram_file_id` — файл уже в Telegram (бот приложил его к сообщению);
+    - `file_base64` (+ `filename`/`mime_type`) — файл загружен через Mini App
+      или HTTP и будет сохранён на сервере.
+    Нужен хотя бы один из них; оба одновременно допустимы (гибрид: бот
+    скачал файл, но оставил и ссылку на Telegram).
+    """
+
+    telegram_file_id: str | None = None
+    file_type: AttachmentFileType | None = None
+    file_base64: str | None = None
+    filename: str | None = None
+    mime_type: str | None = None
 
     @field_validator("telegram_file_id")
     @classmethod
-    def _file_id_not_blank(cls, value: str) -> str:
+    def _file_id_not_blank(cls, value: str | None) -> str | None:
         """Пустой file_id — не вложение: отсекаем и пробелы по краям."""
+        if value is None:
+            return None
         stripped = value.strip()
-        if not stripped:
-            raise ValueError("telegram_file_id must not be blank")
-        return stripped
+        return stripped or None
+
+    @field_validator("file_base64")
+    @classmethod
+    def _base64_not_blank(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        stripped = value.strip()
+        return stripped or None
+
+    @model_validator(mode="after")
+    def _has_a_source(self) -> "AttachmentCreate":
+        """Хотя бы один источник файла: file_id или base64."""
+        if self.telegram_file_id is None and self.file_base64 is None:
+            raise ValueError(
+                "Attachment must contain telegram_file_id or file_base64"
+            )
+        return self
 
 
 class AttachmentOut(BaseModel):
     """Вложение в ответе API. file_type строкой — расширяемо без ломки схемы."""
 
     id: int
-    telegram_file_id: str
+    telegram_file_id: str | None = None
     file_type: str
+    # Поля серверного хранилища. None — вложение живёт только в Telegram.
+    mime_type: str | None = None
+    file_size: int | None = None
+    # Готовая ссылка на скачивание; None, если файла на сервере нет.
+    download_url: str | None = None
+
+
+class AttachmentAddRequest(AttachmentCreate):
+    """POST /homework/{id}/attachments: вложение + legacy-авторизация бота.
+
+    Отдельная схема, а не поле в AttachmentCreate: внутри подтверждения ДЗ
+    `telegram_user_id` уже есть на уровне запроса, дублировать его в каждом
+    вложении не нужно.
+    """
+
+    telegram_user_id: int | None = None
 
 
 class HomeworkDraftRequest(BaseModel):

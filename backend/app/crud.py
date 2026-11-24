@@ -844,9 +844,11 @@ def create_homework(
     """Сохранить HomeworkItem из результата парсинга.
 
     attachments — список словарей `{"telegram_file_id": ..., "file_type": ...}`
-    в том порядке, в каком их прислали. Записи Attachment создаются после самого
-    задания (нужен homework_item_id), поэтому flush сначала задания, затем
-    вложений: без него id задания ещё нет, а без второго flush у вложений нет id.
+    в том порядке, в каком их прислали. Для вложений из Mini App/HTTP в
+    словаре дополнительно лежат `storage_path`, `mime_type`, `file_size`.
+    Записи Attachment создаются после самого задания (нужен homework_item_id),
+    поэтому flush сначала задания, затем вложений: без него id задания ещё
+    нет, а без второго flush у вложений нет id.
 
     deadline_from_schedule=True — срок не называли, он считается по расписанию
     (см. resolve_homework_deadlines). Значение по умолчанию False сохраняет
@@ -870,12 +872,39 @@ def create_homework(
             session.add(
                 Attachment(
                     homework_item_id=item.id,
-                    telegram_file_id=attachment["telegram_file_id"],
-                    file_type=attachment["file_type"],
+                    telegram_file_id=attachment.get("telegram_file_id"),
+                    file_type=attachment.get("file_type") or "document",
+                    storage_path=attachment.get("storage_path"),
+                    mime_type=attachment.get("mime_type"),
+                    file_size=attachment.get("file_size"),
                 )
             )
         session.flush()
     return item
+
+
+def add_attachment(
+    session: Session,
+    homework_item_id: int,
+    attachment: dict,
+) -> Attachment:
+    """Добавить вложение к уже сохранённому заданию.
+
+    `attachment` — словарь с полями AttachmentCreate + результатами
+    сохранения файла (`storage_path`, `mime_type`, `file_size`). Запись
+    делается через flush: id нужен для ответа API, commit — в роутере.
+    """
+    stored = Attachment(
+        homework_item_id=homework_item_id,
+        telegram_file_id=attachment.get("telegram_file_id"),
+        file_type=attachment.get("file_type") or "document",
+        storage_path=attachment.get("storage_path"),
+        mime_type=attachment.get("mime_type"),
+        file_size=attachment.get("file_size"),
+    )
+    session.add(stored)
+    session.flush()
+    return stored
 
 
 def get_homework_by_id(

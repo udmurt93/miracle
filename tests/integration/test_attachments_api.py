@@ -1,0 +1,339 @@
+"""Интеграционные тесты серверных вложений (Шаг 16)."""
+
+from __future__ import annotations
+
+import base64
+
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy import select
+
+from backend.app import crud
+from backend.app.auth import create_access_token
+from backend.app.config import get_settings
+from backend.app.models import Attachment, HomeworkItem
+
+OWNER_TG_ID = 9001
+OUTSIDER_TG_ID = 9002
+AUTH_SECRET = "test-attachments-secret"
+
+PNG_BYTES = b"\x89PNG\r\n\x1a\n" + b"fake-png-body"
+PDF_BYTES = b"%PDF-1.4 fake pdf body"
+
+
+def _b64(data: bytes) -> str:
+    return base64.b64encode(data).decode()
+
+
+@pytest.fixture(autouse=True)
+def attachments_env(tmp_path, monkeypatch):
+    """Каждому тесту — свой каталог вложений, ничего не пишем в рабочее дерево."""
+    monkeypatch.setenv("ATTACHMENTS_DIR", str(tmp_path / "attachments"))
+    monkeypatch.setenv("AUTH_SECRET", AUTH_SECRET)
+    get_settings.cache_clear()
+    yield
+    get_settings.cache_clear()
+
+
+@pytest.fixture
+def owner_client(client: TestClient) -> TestClient:
+    response = client.post(
+        "/groups",
+        json={"telegram_user_id": OWNER_TG_ID, "full_name": "Владелец"},
+    )
+    assert response.status_code == 200, response.text
+    return client
+
+
+def _auth_headers(telegram_user_id: int) -> dict[str, str]:
+    token = create_access_token(telegram_user_id, AUTH_SECRET)
+    return {"Authorization": f"Bearer {token}"}
+
+
+def _confirm_body(attachments: list[dict]) -> dict:
+    return {
+        "telegram_user_id": OWNER_TG_ID,
+        "raw_text": "математика параграф 5",
+        "subject": "Математика",
+        "description": "Параграф 5",
+        "deadline": None,
+        "attachments": attachments,
+    }
+
+
+def _create_homework(client: TestClient, attachments: list[dict]) -> dict:
+    response = client.post("/homework", json=_confirm_body(attachments))
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def _png_attachment() -> dict:
+    return {
+        "file_base64": _b64(PNG_BYTES),
+        "filename": "photo.png",
+        "mime_type": "image/png",
+    }
+
+
+def _pdf_attachment() -> dict:
+    return {
+        "file_base64": _b64(PDF_BYTES),
+        "filename": "task.pdf",
+        "mime_type": "application/pdf",
+    }
+
+
+def _attachment_by_type(item: dict, file_type: str) -> dict:
+    return next(
+        attachment
+        for attachment in item["attachments"]
+        if attachment["file_type"] == file_type
+    )
+
+
+def test_create_homework_with_base64_and_hybrid_attachments(
+    owner_client, session_factory
+) -> None:
+    item = _create_homework(
+        owner_client,
+        [
+            _png_attachment(),
+            _pdf_attachment(),
+            {
+                "telegram_file_id": "AgAC-hybrid",
+                "file_type": "photo",
+                "file_base64": _b64(PNG_BYTES),
+                "mime_type": "image/png",
+            },
+        ],
+    )
+
+    assert len(item["attachments"]) == 3
+    assert all(
+        attachment["download_url"] == f"/attachments/{attachment['id']}"
+        for attachment in item["attachments"]
+    )
+
+    photo = _attachment_by_type(item, "photo")
+    pdf = _attachment_by_type(item, "document")
+    assert photo["telegram_file_id"] is None
+    assert photo["mime_type"] == "image/png"
+    assert photo["file_size"] == len(PNG_BYTES)
+    assert pdf["mime_type"] == "application/pdf"
+
+    hybrid = next(
+        attachment
+        for attachment in item["attachments"]
+        if attachment["telegram_file_id"] == "AgAC-hybrid"
+    )
+    assert hybrid["download_url"] is not None
+
+    with session_factory() as session:
+        stored = session.scalars(select(Attachment)).all()
+    assert len(stored) == 3
+    assert all(attachment.storage_path for attachment in stored)
+
+
+def test_add_attachment_endpoint_returns_download_url(owner_client) -> None:
+    item = _create_homework(owner_client, [])
+
+    response = owner_client.post(
+        f"/homework/{item['id']}/attachments",
+        json={**_pdf_attachment(), "telegram_user_id": OWNER_TG_ID},
+    )
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["file_type"] == "document"
+    assert body["mime_type"] == "application/pdf"
+    assert body["download_url"] == f"/attachments/{body['id']}"
+
+
+def test_download_attachment_with_bearer_and_legacy(owner_client) -> None:
+    item = _create_homework(
+        owner_client, [_png_attachment(), _pdf_attachment()]
+    )
+    photo = _attachment_by_type(item, "photo")
+    pdf = _attachment_by_type(item, "document")
+
+    for headers, params in (
+        (_auth_headers(OWNER_TG_ID), None),
+        ({}, {"telegram_user_id": OWNER_TG_ID}),
+    ):
+        photo_response = owner_client.get(
+            f"/attachments/{photo['id']}", headers=headers, params=params
+        )
+        assert photo_response.status_code == 200, photo_response.text
+        assert photo_response.content == PNG_BYTES
+        assert photo_response.headers["content-type"] == "image/png"
+        assert photo_response.headers["x-content-type-options"] == "nosniff"
+        assert photo_response.headers["content-disposition"] == "inline"
+
+        pdf_response = owner_client.get(
+            f"/attachments/{pdf['id']}", headers=headers, params=params
+        )
+        assert pdf_response.status_code == 200, pdf_response.text
+        assert pdf_response.content == PDF_BYTES
+        assert pdf_response.headers["content-type"] == "application/pdf"
+        assert pdf_response.headers["x-content-type-options"] == "nosniff"
+        assert pdf_response.headers["content-disposition"].startswith("attachment;")
+        assert 'filename="attachment-' in pdf_response.headers["content-disposition"]
+
+
+def test_download_attachment_from_foreign_group_is_404(
+    owner_client, session_factory
+) -> None:
+    item = _create_homework(owner_client, [_png_attachment()])
+    attachment_id = item["attachments"][0]["id"]
+
+    # Второй пользователь создаёт СВОЮ группу: вложение первой ему не видно.
+    response = owner_client.post(
+        "/groups",
+        json={"telegram_user_id": OUTSIDER_TG_ID, "full_name": "Чужой"},
+    )
+    assert response.status_code == 200, response.text
+
+    foreign = owner_client.get(
+        f"/attachments/{attachment_id}",
+        params={"telegram_user_id": OUTSIDER_TG_ID},
+    )
+    assert foreign.status_code == 404
+
+    unknown = owner_client.get(
+        "/attachments/999999", params={"telegram_user_id": OWNER_TG_ID}
+    )
+    assert unknown.status_code == 404
+
+
+def test_download_attachment_without_auth_is_401(owner_client) -> None:
+    item = _create_homework(owner_client, [_png_attachment()])
+    attachment_id = item["attachments"][0]["id"]
+
+    response = owner_client.get(f"/attachments/{attachment_id}")
+
+    assert response.status_code == 401
+
+
+def test_attachment_larger_than_limit_is_413(owner_client, monkeypatch) -> None:
+    monkeypatch.setenv("MAX_ATTACHMENT_BYTES", "10")
+    get_settings.cache_clear()
+
+    response = owner_client.post(
+        "/homework",
+        json=_confirm_body(
+            [
+                {
+                    "file_base64": _b64(b"x" * 11),
+                    "filename": "big.txt",
+                    "mime_type": "text/plain",
+                }
+            ]
+        ),
+    )
+
+    assert response.status_code == 413
+
+
+@pytest.mark.parametrize(
+    ("filename", "mime_type"),
+    [
+        ("image.svg", "image/svg+xml"),
+        ("page.html", "text/html"),
+    ],
+)
+def test_forbidden_attachment_types_are_400(
+    owner_client, filename, mime_type
+) -> None:
+    response = owner_client.post(
+        "/homework",
+        json=_confirm_body(
+            [
+                {
+                    "file_base64": _b64(b"<script>alert(1)</script>"),
+                    "filename": filename,
+                    "mime_type": mime_type,
+                }
+            ]
+        ),
+    )
+
+    assert response.status_code == 400
+
+
+def test_invalid_base64_is_400(owner_client) -> None:
+    response = owner_client.post(
+        "/homework",
+        json=_confirm_body(
+            [
+                {
+                    "file_base64": "not-base64!!!",
+                    "filename": "photo.png",
+                    "mime_type": "image/png",
+                }
+            ]
+        ),
+    )
+
+    assert response.status_code == 400
+
+
+def test_telegram_only_attachment_has_no_download_url(
+    owner_client, session_factory
+) -> None:
+    item = _create_homework(
+        owner_client,
+        [{"telegram_file_id": "AgAC-legacy", "file_type": "photo"}],
+    )
+    attachment = item["attachments"][0]
+
+    assert attachment["telegram_file_id"] == "AgAC-legacy"
+    assert attachment["download_url"] is None
+
+    response = owner_client.get(
+        f"/attachments/{attachment['id']}",
+        params={"telegram_user_id": OWNER_TG_ID},
+    )
+    assert response.status_code == 404
+
+
+def test_attachment_record_without_storage_path_is_404(
+    owner_client, session_factory
+) -> None:
+    """Строка, созданная в обход API (без файла), не отдаётся как файл."""
+    item = _create_homework(owner_client, [])
+
+    with session_factory() as session:
+        homework = session.get(HomeworkItem, item["id"])
+        stored = crud.add_attachment(
+            session,
+            homework.id,
+            {"telegram_file_id": "AgAC-old", "file_type": "photo"},
+        )
+        session.commit()
+        attachment_id = stored.id
+
+    response = owner_client.get(
+        f"/attachments/{attachment_id}",
+        params={"telegram_user_id": OWNER_TG_ID},
+    )
+    assert response.status_code == 404
+
+
+def test_add_attachment_over_limit_is_400(owner_client) -> None:
+    item = _create_homework(
+        owner_client,
+        [
+            {
+                "telegram_file_id": f"AgAC-{index}",
+                "file_type": "photo",
+            }
+            for index in range(5)
+        ],
+    )
+
+    response = owner_client.post(
+        f"/homework/{item['id']}/attachments",
+        json={**_pdf_attachment(), "telegram_user_id": OWNER_TG_ID},
+    )
+
+    assert response.status_code == 400

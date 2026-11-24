@@ -37,3 +37,6 @@ htmlcov/
 
 # Docker volumes
 pgdata/
+
+# Локальное хранилище вложений (Шаг 16)
+storage/

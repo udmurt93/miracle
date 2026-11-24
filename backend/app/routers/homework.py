@@ -1,13 +1,18 @@
 from __future__ import annotations
 
+import base64
+import binascii
+import logging
 from datetime import date
+from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from backend.app import crud
+from backend.app import crud, storage
 from backend.app.auth import BearerUserId, resolve_telegram_user_id
+from backend.app.config import get_settings
 from backend.app.db import get_db
 from backend.app.llm.parser import (
     LLMParsingError,
@@ -18,6 +23,9 @@ from backend.app.llm.parser import (
 from backend.app.llm.schemas import ParsedHomework
 from backend.app.models import Attachment, Group, HomeworkItem, Subject, User
 from backend.app.schemas import (
+    MAX_ATTACHMENTS_PER_HOMEWORK,
+    AttachmentAddRequest,
+    AttachmentCreate,
     AttachmentOut,
     HomeworkConfirmRequest,
     HomeworkDraftOut,
@@ -25,7 +33,25 @@ from backend.app.schemas import (
     HomeworkOut,
 )
 
+logger = logging.getLogger("miracle.api.homework")
+
 router = APIRouter(prefix="/homework", tags=["homework"])
+
+
+def _attachments_dir() -> Path:
+    """Каталог вложений из настроек — читается на каждый вызов.
+
+    Не константа модуля: тесты подменяют ATTACHMENTS_DIR и сбрасывают кэш
+    настроек, а настройки можно поменять без перезапуска процесса.
+    """
+    return Path(get_settings().attachments_dir)
+
+
+def _attachment_download_url(attachment: Attachment) -> str | None:
+    """Ссылка на скачивание: есть только если файл сохранён на сервере."""
+    if attachment.storage_path is None:
+        return None
+    return f"/attachments/{attachment.id}"
 
 
 def _to_attachment_out(attachments: list[Attachment]) -> list[AttachmentOut]:
@@ -41,6 +67,9 @@ def _to_attachment_out(attachments: list[Attachment]) -> list[AttachmentOut]:
             id=attachment.id,
             telegram_file_id=attachment.telegram_file_id,
             file_type=attachment.file_type,
+            mime_type=attachment.mime_type,
+            file_size=attachment.file_size,
+            download_url=_attachment_download_url(attachment),
         )
         for attachment in sorted(attachments, key=lambda attachment: attachment.id)
     ]
@@ -154,6 +183,74 @@ def _known_subjects(session: Session, group_id: int) -> list[str]:
     return list(
         session.scalars(select(Subject.name).where(Subject.group_id == group_id))
     )
+
+
+def _decode_attachment_base64(raw: str) -> bytes:
+    """Декодировать base64 вложения; битая строка — 400, а не 500."""
+    try:
+        return base64.b64decode(raw, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise HTTPException(
+            status_code=400, detail="Attachment file_base64 is not valid base64"
+        ) from exc
+
+
+def _build_attachment_record(
+    attachment: AttachmentCreate, group_id: int
+) -> dict:
+    """Схема вложения → словарь для модели, с сохранением файла на диск.
+
+    Байты пишутся ДО записи в БД: это позволяет роутеру почистить только что
+    созданные файлы при откате транзакции. Ошибки формата/размера — это
+    ответы пользователю (400/413), а не внутренние сбои.
+    """
+    storage_path: str | None = None
+    mime_type: str | None = attachment.mime_type
+    file_size: int | None = None
+
+    if attachment.file_base64 is not None:
+        data = _decode_attachment_base64(attachment.file_base64)
+        try:
+            storage_path, mime_type, file_size = storage.save_attachment_bytes(
+                _attachments_dir(),
+                group_id,
+                data,
+                filename=attachment.filename,
+                mime_type=attachment.mime_type,
+                max_bytes=get_settings().max_attachment_bytes,
+            )
+        except storage.FileTooLargeError as exc:
+            raise HTTPException(
+                status_code=413, detail="Attachment is too large"
+            ) from exc
+        except storage.UnsupportedFileTypeError as exc:
+            raise HTTPException(
+                status_code=400, detail=str(exc)
+            ) from exc
+
+    file_type = attachment.file_type
+    if file_type is None:
+        # Тип выводим из нормализованного mime; если файла нет, это вложение
+        # из Telegram — документ безопаснее как значение по умолчанию.
+        file_type = (
+            "photo"
+            if (mime_type or "").startswith("image/")
+            else "document"
+        )
+
+    return {
+        "telegram_file_id": attachment.telegram_file_id,
+        "file_type": file_type,
+        "storage_path": storage_path,
+        "mime_type": mime_type,
+        "file_size": file_size,
+    }
+
+
+def _delete_stored_files(records: list[dict]) -> None:
+    """Убрать с диска файлы, записанные до отката транзакции."""
+    for record in records:
+        storage.delete_attachment_file(_attachments_dir(), record.get("storage_path"))
 
 
 @router.post("/draft", response_model=HomeworkDraftOut)
@@ -274,16 +371,27 @@ def confirm_homework_endpoint(
     # в личное расписание тех студентов, у кого предмет есть, а остальным
     # отдаётся None (см. resolve_homework_deadlines).
     is_floating = payload.deadline_from_schedule or payload.deadline is None
-    item = crud.create_homework(
-        session,
-        group,
-        user,
-        parsed,
-        payload.raw_text,
-        [attachment.model_dump() for attachment in payload.attachments],
-        deadline_from_schedule=is_floating,
-    )
-    session.commit()
+
+    # Файлы пишем на диск ДО транзакции: при любом сбое ниже их нужно убрать,
+    # иначе в хранилище остаются осиротевшие файлы без строки в БД.
+    records: list[dict] = []
+    try:
+        for attachment in payload.attachments:
+            records.append(_build_attachment_record(attachment, group.id))
+        item = crud.create_homework(
+            session,
+            group,
+            user,
+            parsed,
+            payload.raw_text,
+            records,
+            deadline_from_schedule=is_floating,
+        )
+        session.commit()
+    except Exception:
+        session.rollback()
+        _delete_stored_files(records)
+        raise
     session.refresh(item)
     deadlines = crud.resolve_homework_deadlines(
         session, group.id, [item], user_id=user.id
@@ -335,6 +443,48 @@ def search_homework_endpoint(
         session, group.id, items, user_id=user.id
     )
     return [_to_homework_out(item, deadlines=deadlines) for item in items]
+
+
+@router.post("/{homework_id}/attachments", response_model=AttachmentOut)
+def add_attachment_endpoint(
+    homework_id: int,
+    payload: AttachmentAddRequest,
+    session: Session = Depends(get_db),
+    bearer_id: BearerUserId = None,
+) -> AttachmentOut:
+    """Добавить вложение к уже сохранённому заданию своей группы.
+
+    Права те же, что у публикации ДЗ: добавлять файл может тот, кто имеет
+    право публиковать. Задание ищется по группе запрашивающего, поэтому
+    чужое неотличимо от несуществующего (404). Лимит
+    `MAX_ATTACHMENTS_PER_HOMEWORK` проверяется до сохранения файла.
+    """
+    telegram_user_id = resolve_telegram_user_id(payload.telegram_user_id, bearer_id)
+    user, group = _resolve_posting_user(session, telegram_user_id)
+
+    item = crud.get_homework_by_id(session, group.id, homework_id)
+    if item is None:
+        raise HTTPException(status_code=404, detail="Homework item not found")
+
+    if len(item.attachments) >= MAX_ATTACHMENTS_PER_HOMEWORK:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "A homework item cannot have more than "
+                f"{MAX_ATTACHMENTS_PER_HOMEWORK} attachments"
+            ),
+        )
+
+    record = _build_attachment_record(payload, group.id)
+    try:
+        stored = crud.add_attachment(session, item.id, record)
+        session.commit()
+    except Exception:
+        session.rollback()
+        _delete_stored_files([record])
+        raise
+    session.refresh(stored)
+    return _to_attachment_out([stored])[0]
 
 
 @router.get("/{homework_id}", response_model=HomeworkOut)
