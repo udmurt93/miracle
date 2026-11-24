@@ -44,6 +44,20 @@ def onboarding_keyboard() -> InlineKeyboardMarkup:
     )
 
 
+def group_keyboard() -> InlineKeyboardMarkup:
+    """Клавиатура статуса группы: QR-код приглашения."""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="📱 QR-код приглашения",
+                    callback_data="grp:qr",
+                )
+            ],
+        ]
+    )
+
+
 def leave_confirmation_keyboard() -> InlineKeyboardMarkup:
     """Клавиатура подтверждения выхода из группы."""
     return InlineKeyboardMarkup(
@@ -62,8 +76,38 @@ def leave_confirmation_keyboard() -> InlineKeyboardMarkup:
     )
 
 
-def homework_confirmation_keyboard() -> InlineKeyboardMarkup:
-    """Клавиатура подтверждения черновика ДЗ."""
+def homework_confirmation_keyboard(is_duplicate: bool = False) -> InlineKeyboardMarkup:
+    """Клавиатура подтверждения черновика ДЗ.
+
+    Для дубликата набор другой: пользователь явно выбирает, пропустить
+    существующее задание или всё равно добавить новое.
+    """
+    if is_duplicate:
+        return InlineKeyboardMarkup(
+            inline_keyboard=[
+                [
+                    InlineKeyboardButton(
+                        text="🔁 Это то же самое (не создавать)",
+                        callback_data="hw:dup_skip",
+                    ),
+                ],
+                [
+                    InlineKeyboardButton(
+                        text="➕ Добавить всё равно",
+                        callback_data="hw:confirm",
+                    ),
+                ],
+                [
+                    InlineKeyboardButton(
+                        text="✏️ Уточнить", callback_data="hw:clarify"
+                    ),
+                    InlineKeyboardButton(
+                        text="❌ Отмена", callback_data="hw:cancel"
+                    ),
+                ],
+            ]
+        )
+
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [

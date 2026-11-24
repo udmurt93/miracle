@@ -14,40 +14,35 @@ from aiogram.types import CallbackQuery, Message
 
 from bot import api_client
 from bot.api_client import ApiError
-from bot.keyboards import leave_confirmation_keyboard, onboarding_keyboard
+from bot.formatting import format_group_status
+from bot.keyboards import (
+    group_keyboard,
+    leave_confirmation_keyboard,
+    onboarding_keyboard,
+)
 from bot.states import OnboardingStates
 
 router = Router(name="start")
 
+# Префикс deep-link приглашения: t.me/<bot>?start=join_<code>. Старые ссылки
+# без префикса тоже поддерживаются.
+JOIN_PREFIX = "join_"
 
-def format_group_status(status: dict, bot_username: str) -> str:
-    """Отформатировать статус группы для пользователя.
 
-    `status` — ответ бэкенда (GroupStatusOut): invite_code, posting_policy,
-    is_owner, can_post. `bot_username` нужен для готовой deep-link ссылки,
-    чтобы староста мог сразу поделиться приглашением.
-    """
-    role = "владелец" if status["is_owner"] else "участник"
-    policy = (
-        "публиковать могут все участники"
-        if status["posting_policy"] == "everyone"
-        else "публикует только владелец"
-    )
-    can_post = "да" if status["can_post"] else "нет"
-    link = f"https://t.me/{bot_username}?start={status['invite_code']}"
-
-    return (
-        "Ваша группа\n"
-        f"Код приглашения: <code>{status['invite_code']}</code>\n"
-        f"Ваша роль: {role}\n"
-        f"Политика публикации: {policy}\n"
-        f"Можете публиковать ДЗ: {can_post}\n\n"
-        f"Ссылка-приглашение: {link}"
-    )
+def _parse_invite_arg(raw: str) -> str:
+    """Достать код из start-параметра, поддерживая `join_<code>` и `<code>`."""
+    code = (raw or "").strip()
+    if code.lower().startswith(JOIN_PREFIX):
+        code = code[len(JOIN_PREFIX) :]
+    return code.strip().upper()
 
 
 async def _show_status(message: Message, status: dict, bot_username: str) -> None:
-    await message.answer(format_group_status(status, bot_username), parse_mode="HTML")
+    await message.answer(
+        format_group_status(status, bot_username),
+        parse_mode="HTML",
+        reply_markup=group_keyboard(),
+    )
 
 
 async def _send_onboarding(message: Message) -> None:
@@ -72,11 +67,15 @@ async def handle_start(
     current = await api_client.get_my_group(user.id)
 
     if command.args:
-        # Deep-link приглашение. Если юзер уже в группе — код игнорируем.
+        # Deep-link приглашение: join_<code> или старый <code>.
         if current is not None:
+            await message.answer(
+                "Вы уже состоите в группе — чтобы перейти в другую, "
+                "сначала выйдите из текущей (/leave)."
+            )
             await _show_status(message, current, bot_username)
             return
-        code = command.args.strip().upper()
+        code = _parse_invite_arg(command.args)
         try:
             status = await api_client.join_group(user.id, user.full_name, code)
         except ApiError as error:
@@ -120,7 +119,9 @@ async def handle_create_group(
         return
 
     await callback.message.edit_text(
-        format_group_status(status, bot_username), parse_mode="HTML"
+        format_group_status(status, bot_username),
+        parse_mode="HTML",
+        reply_markup=group_keyboard(),
     )
     await callback.answer()
 

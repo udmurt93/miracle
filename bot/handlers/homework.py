@@ -70,6 +70,9 @@ GENERIC_ERROR_TEXT = "Что-то пошло не так. Попробуйте �
 STALE_CONFIRMATION_TEXT = "Это подтверждение устарело, отправьте задание заново"
 CLARIFICATION_PROMPT_TEXT = "Напишите уточнение: предмет, дату или что уточнить."
 CANCELLED_TEXT = "Отменено, задание не записано"
+DUPLICATE_SKIPPED_TEXT = (
+    "Ок, дубликат не создан — оставлено существующее задание."
+)
 CLARIFICATION_LIMIT_TEXT = (
     "Слишком много уточнений. Подтвердите черновик или отправьте задание заново."
 )
@@ -283,7 +286,9 @@ async def _start_draft(
     sent = await message.answer(
         format_homework_draft(draft, attachments_count=len(attachments)),
         parse_mode="HTML",
-        reply_markup=homework_confirmation_keyboard(),
+        reply_markup=homework_confirmation_keyboard(
+            is_duplicate=bool(draft.get("is_duplicate"))
+        ),
     )
     await state.set_state(HomeworkStates.confirming)
     await state.update_data(
@@ -312,7 +317,9 @@ async def _refresh_draft_preview(
         sent = await message.answer(
             text,
             parse_mode="HTML",
-            reply_markup=homework_confirmation_keyboard(),
+            reply_markup=homework_confirmation_keyboard(
+                is_duplicate=bool(draft.get("is_duplicate"))
+            ),
         )
         return sent.message_id
 
@@ -322,7 +329,9 @@ async def _refresh_draft_preview(
             chat_id=message.chat.id,
             message_id=draft_message_id,
             parse_mode="HTML",
-            reply_markup=homework_confirmation_keyboard(),
+            reply_markup=homework_confirmation_keyboard(
+                is_duplicate=bool(draft.get("is_duplicate"))
+            ),
         )
     except TelegramBadRequest as error:
         # Повторное добавление того же файла даёт идентичный текст.
@@ -350,9 +359,11 @@ async def _confirm_draft(
             draft.get("subject"),
             draft.get("description"),
             draft.get("deadline"),
-            # Бэкенд отдаёт id существующего задания только если он есть в
-            # ответе черновика; иначе None — сохраняем как новое.
-            draft.get("duplicate_of_id"),
+            # Для дубликата «Добавить всё равно» — это явный выбор создать
+            # новое задание: duplicate_of_id не отправляем, иначе бэкенд вернёт
+            # существующую запись. Остальные сценарии сохраняют прежний
+            # идемпотентный контракт.
+            None if draft.get("is_duplicate") else draft.get("duplicate_of_id"),
             attachments=attachments,
             # Срок мог быть подобран по расписанию: подтверждаем флаг вместе с
             # датой, иначе бэкенд зафризит его на сегодняшней дате.
@@ -710,6 +721,12 @@ async def handle_homework_callback(callback: CallbackQuery, state: FSMContext) -
         await state.set_state(HomeworkStates.waiting_for_clarification)
         await callback.answer()
         await callback.message.answer(CLARIFICATION_PROMPT_TEXT)
+    elif action == "dup_skip":
+        # Пользователь выбрал не создавать дубль: только чистим состояние и
+        # гасим кнопки, к бэкенду не ходим.
+        await state.clear()
+        await callback.answer()
+        await _edit_message(callback, DUPLICATE_SKIPPED_TEXT)
     elif action == "cancel":
         await state.clear()
         await callback.answer()

@@ -8,6 +8,7 @@ from aiogram.types import BotCommand, BotCommandScopeAllPrivateChats
 from bot import api_client
 from bot.config import settings
 from bot.handlers import errors as errors_handlers
+from bot.handlers import groups as groups_handlers
 from bot.handlers import homework as homework_handlers
 from bot.handlers import members as members_handlers
 from bot.handlers import schedule as schedule_handlers
@@ -30,6 +31,7 @@ dp.include_router(errors_handlers.router)
 # группой, затем расписание, затем приём ДЗ (у него broad-хендлер свободного
 # текста).
 dp.include_router(start_handlers.router)
+dp.include_router(groups_handlers.router)
 dp.include_router(members_handlers.router)
 dp.include_router(schedule_handlers.router)
 dp.include_router(homework_handlers.router)
@@ -37,6 +39,7 @@ dp.include_router(homework_handlers.router)
 # Команды в меню Telegram (кнопка «/»).
 BOT_COMMANDS = [
     BotCommand(command="start", description="Начало"),
+    BotCommand(command="group", description="Группа и приглашение"),
     BotCommand(command="list", description="Список заданий"),
     BotCommand(command="search", description="Поиск заданий"),
     BotCommand(command="schedule", description="Расписание"),

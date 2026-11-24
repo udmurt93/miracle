@@ -105,6 +105,29 @@ async def test_get_my_group_returns_dict_on_200(fake_http: _Recorder) -> None:
 
 
 @pytest.mark.anyio
+async def test_get_group_qr_returns_png_bytes(fake_http: _Recorder) -> None:
+    png = b"\x89PNG\r\n\x1a\nfake"
+    fake_http.queue(httpx.Response(200, content=png))
+
+    result = await api_client.get_group_qr(telegram_user_id=555)
+
+    assert result == png
+    call = fake_http.calls[0]
+    assert call["method"] == "GET"
+    assert call["url"] == "/groups/me/qr"
+    assert call["kwargs"]["params"] == {"telegram_user_id": 555}
+
+
+@pytest.mark.anyio
+async def test_get_group_qr_returns_none_on_404(fake_http: _Recorder) -> None:
+    fake_http.queue(_json_response(404, {"detail": "User is not in a group"}))
+
+    result = await api_client.get_group_qr(telegram_user_id=555)
+
+    assert result is None
+
+
+@pytest.mark.anyio
 async def test_create_group_raises_409_with_detail(fake_http: _Recorder) -> None:
     fake_http.queue(_json_response(409, {"detail": "Вы уже состоите в группе ABCDEFG"}))
 

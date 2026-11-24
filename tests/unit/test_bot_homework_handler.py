@@ -216,6 +216,39 @@ async def test_draft_duplicate_warns_about_existing(
     await feed_message(dp, bot, "матан №5", 2004)
 
     assert "Похоже, это уже было: Стр. 10, №5" in session_fake.sent[-1]["text"]
+    # У дубликата — явный выбор: пропустить или добавить ещё одно.
+    assert _buttons(session_fake.sent[-1]["reply_markup"]) == [
+        "hw:dup_skip",
+        "hw:confirm",
+        "hw:clarify",
+        "hw:cancel",
+    ]
+
+
+@pytest.mark.anyio
+async def test_dup_skip_does_not_call_backend_and_clears_state(
+    dp, bot, session_fake, monkeypatch
+) -> None:
+    save_calls: list = []
+
+    async def fake_draft(*args, **kwargs) -> dict:
+        return {**DRAFT, "is_duplicate": True, "duplicate_of_id": 99}
+
+    async def fake_save(*args, **kwargs) -> dict:
+        save_calls.append(args)
+        return SAVED
+
+    _patch(monkeypatch, draft_homework=fake_draft, save_homework=fake_save)
+
+    await feed_message(dp, bot, "матан №5", 2014)
+    await feed_callback(
+        dp, bot, "hw:dup_skip", 2014, message_id=_draft_message_id(session_fake)
+    )
+
+    assert save_calls == []
+    assert await _state(dp, bot, 2014) is None
+    assert "дубликат не создан" in session_fake.edits[-1]["text"]
+    assert session_fake.edits[-1]["reply_markup"].inline_keyboard == []
 
 
 # --- подтверждение ---
@@ -297,13 +330,13 @@ async def test_confirm_reports_existing_homework(
 
 
 @pytest.mark.anyio
-async def test_confirm_forwards_duplicate_of_id_from_draft(
+async def test_confirm_for_duplicate_creates_new_homework(
     dp, bot, session_fake, monkeypatch
 ) -> None:
-    """id дубля из черновика уходит обратно в confirm.
+    """«➕ Добавить всё равно» не отправляет duplicate_of_id.
 
-    Так подтверждение дубликата возвращает существующее задание, а не создаёт
-    второе: бэкенд отдаёт `duplicate_of_id` в `HomeworkDraftOut`.
+    Иначе бэкенд вернул бы существующее задание, и явный выбор пользователя
+    создать новое ничего бы не изменил.
     """
     saved: list[tuple] = []
 
@@ -312,7 +345,7 @@ async def test_confirm_forwards_duplicate_of_id_from_draft(
 
     async def fake_save(*args, **kwargs) -> dict:
         saved.append(args)
-        return {**SAVED, "is_duplicate": True}
+        return SAVED
 
     _patch(monkeypatch, draft_homework=fake_draft, save_homework=fake_save)
 
@@ -321,7 +354,7 @@ async def test_confirm_forwards_duplicate_of_id_from_draft(
         dp, bot, "hw:confirm", 2007, message_id=_draft_message_id(session_fake)
     )
 
-    assert saved[0][5] == 99
+    assert saved[0][5] is None
 
 
 # --- уточнение ---

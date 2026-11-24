@@ -76,7 +76,7 @@ async def test_start_with_deeplink_joins_and_shows_status(
 
     assert joined_with == [(1002, "ABC1234")]
     assert "ABC1234" in session_fake.sent[-1]["text"]
-    assert "miracle_bot?start=ABC1234" in session_fake.sent[-1]["text"]
+    assert "miracle_bot?start=join_ABC1234" in session_fake.sent[-1]["text"]
 
 
 @pytest.mark.anyio
@@ -133,7 +133,64 @@ async def test_start_with_deeplink_when_already_in_group_ignores_code(
     await feed_message(dp, bot, "/start ABC1234", 1004)
 
     assert join_calls == []
+    assert "уже состоите в группе" in session_fake.sent[-2]["text"]
     assert "ABC1234" in session_fake.sent[-1]["text"]
+
+
+@pytest.mark.anyio
+async def test_start_with_join_prefix_deeplink_joins(
+    dp, bot, session_fake, monkeypatch
+) -> None:
+    joined_with: list[tuple] = []
+
+    async def fake_register(*args, **kwargs) -> dict:
+        return {}
+
+    async def fake_get(*args, **kwargs):
+        return None
+
+    async def fake_join(user_id, full_name, invite_code) -> dict:
+        joined_with.append((user_id, invite_code))
+        return {**STATUS, "is_owner": False, "can_post": False}
+
+    _patch(
+        monkeypatch,
+        register_user=fake_register,
+        get_my_group=fake_get,
+        join_group=fake_join,
+    )
+
+    await feed_message(dp, bot, "/start join_abc1234", 1012)
+
+    assert joined_with == [(1012, "ABC1234")]
+    assert "join_ABC1234" in session_fake.sent[-1]["text"]
+
+
+@pytest.mark.anyio
+async def test_start_with_join_prefix_unknown_code_shows_error(
+    dp, bot, session_fake, monkeypatch
+) -> None:
+    async def fake_register(*args, **kwargs) -> dict:
+        return {}
+
+    async def fake_get(*args, **kwargs):
+        return None
+
+    async def fake_join(*args, **kwargs) -> dict:
+        raise ApiError(404, "not found")
+
+    _patch(
+        monkeypatch,
+        register_user=fake_register,
+        get_my_group=fake_get,
+        join_group=fake_join,
+    )
+
+    await feed_message(dp, bot, "/start join_ZZZ", 1013)
+
+    last = session_fake.sent[-1]
+    assert "не найден" in last["text"]
+    assert last["reply_markup"] is not None
 
 
 @pytest.mark.anyio
@@ -151,6 +208,9 @@ async def test_callback_create_group_success_shows_owner_status(
     assert "ABC1234" in last
     assert "владелец" in last
     assert len(session_fake.answered) == 1
+    markup = session_fake.edits[-1]["reply_markup"]
+    callbacks = [b.callback_data for row in markup.inline_keyboard for b in row]
+    assert callbacks == ["grp:qr"]
 
 
 @pytest.mark.anyio

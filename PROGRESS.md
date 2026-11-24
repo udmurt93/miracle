@@ -14,10 +14,10 @@ psycopg 3, aiogram 3, google-genai, pytest.
 
 ## Статус на 2026-11-24
 
-- Шаги 1–14.3б закоммичены; **Шаг 14 закрыт полностью** (импорт расписания
-  доступен и в HTTP, и в боте).
-- `pytest tests -q` → **530 passed**.
-- Alembic head: `b41d7c9a05e3` (14.3б без миграции; `alembic check` чистый).
+- Шаги 1–15 закоммичены; **Шаг 15 закрыт** (auth Mini App, 3 способа
+  приглашения, явный выбор при дубликате ДЗ).
+- `pytest tests -q` → **570 passed**.
+- Alembic head: `b41d7c9a05e3` (Шаг 15 без миграции; `alembic check` чистый).
 - Бот на контракте 14.2б/14.3а/14.3б: просмотр по дням, личное расписание,
   копия/сброс, массовый импорт из текста/CSV/XLSX/фото.
 - Живая проверка 14.3б на Postgres пройдена: `draft` → 400 (чужой формат,
@@ -42,7 +42,10 @@ psycopg 3, aiogram 3, google-genai, pytest.
   текста/CSV/XLSX/фото доступен и по HTTP, и в боте: предпросмотр с выбором
   «Дополнить / Заменить целиком».
 - **Группа:** `/members` — состав, выдача/снятие права публикации, политика
-  для новых участников.
+  для новых участников. `/group` — код, ссылка `?start=join_<code>` и QR-код
+  приглашения (PNG из бэкенда).
+- **Mini App auth:** `POST /auth/telegram` меняет `initData` на JWT Bearer;
+  все роутеры принимают Bearer, legacy `telegram_user_id` оставлен для бота.
 
 ## Карта кода
 
@@ -51,14 +54,16 @@ psycopg 3, aiogram 3, google-genai, pytest.
 | `backend/app/models.py` | 7 таблиц: Group, User, Subject, HomeworkItem, Attachment, Completion, ScheduleEntry |
 | `backend/app/schemas.py` | Pydantic-схемы HTTP API |
 | `backend/app/crud.py` | вся работа с БД; `flush()` без `commit()` |
-| `backend/app/routers/` | `groups.py`, `homework.py`, `schedule.py` |
+| `backend/app/auth.py` | initData → JWT, Bearer-dependency, согласование id |
+| `backend/app/invites.py` | сборка deep-link `?start=join_<code>` |
+| `backend/app/routers/` | `auth.py`, `groups.py`, `homework.py`, `schedule.py` |
 | `backend/app/llm/client.py` | единственная точка вызова провайдера |
 | `backend/app/llm/parser.py` | парсинг ДЗ, дедуп, распознавание расписания, CSV/XLSX |
 | `backend/app/llm/schemas.py` | внутренние схемы LLM (отдельно от API) |
 | `backend/alembic/versions/` | 4 миграции: initial → invite/policy → week modes → personal schedules |
 | `bot/api_client.py` | единственный HTTP-клиент бота к API |
 | `bot/formatting.py` | чистые форматтеры HTML и клавиатур |
-| `bot/handlers/` | `start`, `homework`, `members`, `schedule`, `errors` |
+| `bot/handlers/` | `start`, `groups`, `homework`, `members`, `schedule`, `errors` |
 | `bot/states.py`, `bot/keyboards.py` | FSM-состояния и инлайн-клавиатуры |
 | `tests/unit/` | чистая логика на SQLite in-memory (`StaticPool`) |
 | `tests/integration/` | `TestClient` с override `get_db` |
@@ -67,7 +72,8 @@ psycopg 3, aiogram 3, google-genai, pytest.
 
 | Группа | Эндпоинты |
 |---|---|
-| Группы | `POST /groups`, `POST /groups/join`, `POST /groups/leave`, `GET /groups/me`, `GET /groups/members`, `POST /groups/members/permission`, `POST /groups/policy`, `POST /users/register` |
+| Группы | `POST /groups`, `POST /groups/join`, `POST /groups/leave`, `GET /groups/me`, `GET /groups/me/qr`, `GET /groups/members`, `POST /groups/members/permission`, `POST /groups/policy`, `POST /users/register` |
+| Авторизация | `POST /auth/telegram` |
 | ДЗ | `POST /homework/draft`, `POST /homework`, `GET /homework?include_archived=`, `GET /homework/search?q=`, `GET /homework/{id}`, `POST /homework/{id}/toggle-completion` |
 | Расписание | `GET /schedule?scope=`, `POST /schedule`, `POST /schedule/delete`, `POST /schedule/mode`, `POST /schedule/personal/copy`, `POST /schedule/personal/clear`, `POST /schedule/draft`, `POST /schedule/bulk` |
 | Служебное | `GET /health` |
@@ -98,6 +104,8 @@ psycopg 3, aiogram 3, google-genai, pytest.
 | 14.2в | модель Gemini — в настройках (`GEMINI_MODEL`), дефолт `gemini-3.5-flash-lite`; `model` можно передать явно |
 | 14.3а | бот: просмотр «Сегодня/Завтра/Неделя» с ДЗ под парами и блоком «Вне пар»; «Настроить» отделён от просмотра; личное расписание (копия/сброс/правка); `deadline_from_schedule` в confirm |
 | 14.3б | бот: массовый импорт расписания из текста/CSV/XLSX/фото, предпросмотр, «Дополнить / Заменить целиком» |
+| 15.1 | бэкенд: initData → JWT Bearer, Bearer во всех роутерах, `invite_link`, `GET /groups/me/qr` |
+| 15.2 | бот: `/group` с QR-фото, `/start join_<code>`, явный выбор при дубликате ДЗ |
 
 ## Инварианты и ключевые решения
 
@@ -138,6 +146,17 @@ psycopg 3, aiogram 3, google-genai, pytest.
 - `GET /homework/{id}` фильтрует по группе в SQL; чужое = 404.
 - Коды: 404 — нет юзера/группы/объекта, 403 — нет прав, 409 — уже в группе,
   422 — валидация, 502/503 — ошибки LLM.
+
+### Авторизация Mini App
+- `initData` проверяется по HMAC-SHA256 (ключ — `HMAC("WebAppData", bot_token)`),
+  `auth_date` не старше 24 ч и не дальше +5 мин; любой сбой — 401.
+- Bearer — JWT HS256, секрет `AUTH_SECRET`, иначе SHA-256 от токена бота;
+  `exp` проверяется вручную, чтобы тесты инжектили `now`.
+- Если переданы и Bearer, и `telegram_user_id` и они разные — 403; без обоих —
+  401. Legacy-путь с одним `telegram_user_id` сохранён для бота.
+- Ссылка приглашения — `?start=join_<code>`; бот принимает и старый `<code>`.
+- При дубликате ДЗ `hw:confirm` создаёт новое задание (шлёт `duplicate_of_id=None`),
+  `hw:dup_skip` не ходит в бэкенд и просто очищает FSM.
 
 ### Группы и расписание
 - `invite_code` — `secrets.choice`, 7 символов без похожих; владелец — роль
@@ -228,7 +247,7 @@ psycopg 3, aiogram 3, google-genai, pytest.
 | Нельзя убрать файл из черновика/изменить вложения сохранённого ДЗ | если попросят |
 | Медиа в FSM-состояниях (`clarification`, `search`, `schedule`, `code`) молчит | полировка UX |
 | Альбомы (media group) не склеиваются в одно задание | при жалобах |
-| `telegram_file_id` принимается на веру; API без аутентификации | при появлении auth |
+| `telegram_file_id` принимается на веру; legacy-путь без Bearer остаётся для бота | при закрытии API полностью |
 | Лимит 5 вложений — константа в коде | если нужна настройка |
 | `.xls` не читается; XLSX: без объединённых ячеек, даты числами | когда начнут присылать |
 | Личное расписание перекрывает общее целиком | если нужен «общее + правки» |
@@ -246,7 +265,7 @@ psycopg 3, aiogram 3, google-genai, pytest.
 ## Что дальше
 
 1. **Напоминания о дедлайнах** — планировщик, признак отправки, миграция.
-2. **Post-MVP:** праздники/переносы, аутентификация API, Redis для FSM,
-   постраничность, VK/мини-приложение.
+2. **Post-MVP:** праздники/переносы, полное закрытие API (legacy-путь бота),
+   Redis для FSM, постраничность, VK/мини-приложение.
 
-Шаг 14 (расписание: режимы недель, личные слоты, импорт) закрыт полностью.
+Шаг 15 (auth Mini App, приглашения и выбор дубля) закрыт полностью.

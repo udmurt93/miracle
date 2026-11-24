@@ -452,6 +452,56 @@ def format_homework_draft(draft: dict, attachments_count: int = 0) -> str:
     return "\n".join(lines)
 
 
+def group_invite_link(status: dict, bot_username: str = "") -> str:
+    """Ссылка-приглашение: из бэкенда, иначе собрать из username и кода.
+
+    Бэкенд отдаёт готовый `invite_link` (?start=join_<code>). Fallback нужен
+    для старых ответов и тестов, где поля ещё нет.
+    """
+    link = (status.get("invite_link") or "").strip()
+    if link:
+        return link
+
+    username = (bot_username or "").lstrip("@")
+    code = status.get("invite_code")
+    if not username or not code:
+        return ""
+    return f"https://t.me/{username}?start=join_{code}"
+
+
+def format_group_status(status: dict, bot_username: str = "") -> str:
+    """Статус группы: роль, политика, код и ссылка-приглашение."""
+    role = "владелец" if status["is_owner"] else "участник"
+    policy = (
+        "публиковать могут все участники"
+        if status["posting_policy"] == POSTING_POLICY_EVERYONE
+        else "публикует только владелец"
+    )
+    can_post = "да" if status["can_post"] else "нет"
+    link = group_invite_link(status, bot_username)
+
+    lines = [
+        "Ваша группа",
+        f"Код приглашения: <code>{_escape(str(status['invite_code']))}</code>",
+        f"Ваша роль: {role}",
+        f"Политика публикации: {policy}",
+        f"Можете публиковать ДЗ: {can_post}",
+    ]
+    if link:
+        lines.append(f"Ссылка-приглашение: {link}")
+    return "\n".join(lines)
+
+
+def format_group_qr_caption(status: dict, bot_username: str = "") -> str:
+    """Подпись к PNG с QR-кодом приглашения."""
+    link = group_invite_link(status, bot_username)
+    return (
+        "📱 QR-код приглашения\n"
+        f"Код: <code>{_escape(str(status['invite_code']))}</code>\n"
+        f"{link}"
+    )
+
+
 def format_members(
     members: list[dict],
     posting_policy: str,

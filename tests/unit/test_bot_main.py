@@ -16,7 +16,7 @@ from bot import main as bot_main
 
 
 @pytest.mark.anyio
-async def test_setup_bot_commands_publishes_six_private_commands(
+async def test_setup_bot_commands_publishes_seven_private_commands(
     bot, session_fake
 ) -> None:
     await bot_main.setup_bot_commands(bot)
@@ -24,6 +24,7 @@ async def test_setup_bot_commands_publishes_six_private_commands(
     call = session_fake.commands[-1]
     assert [command.command for command in call["commands"]] == [
         "start",
+        "group",
         "list",
         "search",
         "schedule",
@@ -32,6 +33,7 @@ async def test_setup_bot_commands_publishes_six_private_commands(
     ]
     assert [command.description for command in call["commands"]] == [
         "Начало",
+        "Группа и приглашение",
         "Список заданий",
         "Поиск заданий",
         "Расписание",

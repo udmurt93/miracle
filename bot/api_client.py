@@ -158,6 +158,19 @@ async def get_my_group(telegram_user_id: int) -> dict | None:
     return response.json()
 
 
+async def get_group_qr(telegram_user_id: int) -> bytes | None:
+    """GET /groups/me/qr — PNG QR-кода приглашения; None, если нет группы."""
+    response = await _request(
+        "GET",
+        "/groups/me/qr",
+        params={"telegram_user_id": telegram_user_id},
+        allowed_statuses=(404,),
+    )
+    if response.status_code == 404:
+        return None
+    return response.content
+
+
 async def leave_group(telegram_user_id: int) -> bool:
     """POST /groups/leave — выйти из группы. True при успехе, False при 404."""
     response = await _request(
