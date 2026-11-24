@@ -15,7 +15,7 @@ week_type (0 = понедельник … 6 = воскресенье; week_type 
 from __future__ import annotations
 
 import html
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
@@ -81,9 +81,33 @@ WEEKDAY_NAMES = (
 )
 WEEKDAY_SHORT_NAMES = ("Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс")
 SCHEDULE_EMPTY_TEXT = "Расписание пока не заполнено."
+# Экран «расписания нет вообще»: задания можно вести и без него.
+SCHEDULE_EMPTY_HINT_TEXT = (
+    "Расписание пока не заполнено.\n\n"
+    "Задания можно вести и без расписания — список всегда доступен по /list."
+)
 SCHEDULE_SUBJECT_BUTTON_LIMIT = 25
 SCHEDULE_ADD_BUTTON_TEXT = "➕ Добавить предмет"
 SCHEDULE_ADD_CALLBACK = "sched_add:start"
+
+# Просмотр по дням (Шаг 14.3а): подписи источника, пустой день и блок «Вне пар».
+SCHEDULE_SOURCE_PERSONAL = "своё расписание"
+SCHEDULE_SOURCE_GROUP = "расписание группы"
+SCHEDULE_DAY_EMPTY_TEXT = "На этот день пар и заданий нет."
+SCHEDULE_OUTSIDE_HEADER = "📌 <b>Вне пар:</b>"
+SCHEDULE_NO_DESCRIPTION = "без описания"
+SCHEDULE_NAV_TODAY = "today"
+SCHEDULE_NAV_TOMORROW = "tomorrow"
+SCHEDULE_NAV_WEEK = "week"
+SCHEDULE_NAV_LABELS = {
+    SCHEDULE_NAV_TODAY: "Сегодня",
+    SCHEDULE_NAV_TOMORROW: "Завтра",
+    SCHEDULE_NAV_WEEK: "Неделя",
+}
+SCHEDULE_SETUP_BUTTON_TEXT = "⚙️ Настроить"
+SCHEDULE_SETUP_CALLBACK = "sched_cfg"
+SCHEDULE_BACK_TO_VIEW_CALLBACK = "sched_view:today"
+SCHEDULE_EDIT_BACK_TEXT = "◀️ К выбору дня"
 
 # Режимы расписания и типы недели слота (Шаг 13.3). Значения совпадают с
 # бэкендом (crud.SCHEDULE_MODE_*, crud.WEEK_TYPE_*).
@@ -94,6 +118,10 @@ WEEK_TYPE_ODD = "odd"
 WEEK_TYPE_EVEN = "even"
 PARITY_ODD = "odd"
 PARITY_EVEN = "even"
+PARITY_WEEK_LABELS = {
+    PARITY_ODD: "нечётная неделя",
+    PARITY_EVEN: "чётная неделя",
+}
 
 # Шапка режима «две недели» и подпись текущей недели в ней.
 SCHEDULE_BIWEEKLY_HEADER = "📅 Режим: 2 недели"
@@ -491,13 +519,6 @@ def _weekday_name(weekday: object) -> str:
     return str(weekday)
 
 
-def _weekday_short(weekday: object) -> str:
-    """Короткое название дня недели (Пн..Вс) для подписи кнопки."""
-    if isinstance(weekday, int) and 0 <= weekday < len(WEEKDAY_SHORT_NAMES):
-        return WEEKDAY_SHORT_NAMES[weekday]
-    return str(weekday)
-
-
 def _group_by_weekday(entries: list[dict]) -> list[tuple[object, list[dict]]]:
     """Сгруппировать слоты по дню недели в порядке 0..6.
 
@@ -536,25 +557,256 @@ def has_parity_entries(entries: list[dict]) -> bool:
     )
 
 
+def _parity_for_date(
+    target_date: date, today: date, current_week_parity: str | None
+) -> str | None:
+    """Чётность недели целевой даты относительно идущей недели.
+
+    Считается по понедельникам: неделя — это отрезок Пн..Вс, поэтому переход
+    «воскресенье → понедельник» даёт разницу ровно в одну неделю и инвертирует
+    чётность (важно для вкладки «Завтра»). Без известной чётности текущей
+    недели вернуть нечего — None.
+    """
+    if current_week_parity not in (PARITY_ODD, PARITY_EVEN):
+        return None
+    target_monday = target_date - timedelta(days=target_date.weekday())
+    today_monday = today - timedelta(days=today.weekday())
+    weeks = (target_monday - today_monday).days // 7
+    if weeks % 2 == 0:
+        return current_week_parity
+    return PARITY_EVEN if current_week_parity == PARITY_ODD else PARITY_ODD
+
+
+def _entry_applies_to_day(
+    entry: dict, target_date: date, day_parity: str | None, schedule_mode: str
+) -> bool:
+    """Показывать ли слот в этот день: совпадает день и тип недели.
+
+    В режиме одной недели `odd`/`even`-слоты не действуют (они не участвуют и
+    в расчёте сроков), поэтому на просмотре остаются только `every`.
+    """
+    if entry.get("weekday") != target_date.weekday():
+        return False
+    week_type = entry.get("week_type") or WEEK_TYPE_EVERY
+    if schedule_mode != SCHEDULE_MODE_BIWEEKLY:
+        return week_type == WEEK_TYPE_EVERY
+    return week_type == WEEK_TYPE_EVERY or week_type == day_parity
+
+
+def _homework_day_line(
+    item: dict, telegram_user_id: int, prefix: str, *, with_subject: bool
+) -> str:
+    """Строка задания под парой или в блоке «Вне пар»."""
+    description = item.get("description") or ""
+    if with_subject:
+        subject = item.get("subject")
+        description = f"[{subject}] {description}".strip() if subject else description
+    text = (
+        _escape(_truncate(description, DESCRIPTION_TEXT_LIMIT))
+        if description
+        else SCHEDULE_NO_DESCRIPTION
+    )
+    line = f"{prefix}{text}"
+    if telegram_user_id in (item.get("completed_by") or []):
+        line += " ✅"
+    attachments_count = len(item.get("attachments") or [])
+    if attachments_count:
+        line += ATTACHMENT_MARK_TEMPLATE.format(count=attachments_count)
+    return line
+
+
+def format_schedule_empty(is_owner: bool) -> tuple[str, InlineKeyboardMarkup]:
+    """Экран «расписания нет ни общего, ни личного».
+
+    Владельцу предлагаем завести общее расписание или своё личное, участнику —
+    только личное. Кнопки ведут в меню настройки (`sched_cfg:*`).
+    """
+    from bot.keyboards import schedule_scope_choice_keyboard
+
+    return SCHEDULE_EMPTY_HINT_TEXT, schedule_scope_choice_keyboard(
+        has_group=False, has_personal=False, is_owner=is_owner
+    )
+
+
+def format_schedule_day(
+    entries: list[dict],
+    homework_items: list[dict],
+    telegram_user_id: int,
+    *,
+    target_date: date,
+    view_mode: str,
+    is_personal: bool,
+    schedule_mode: str = SCHEDULE_MODE_WEEKLY,
+    current_week_parity: str | None = None,
+    today: date | None = None,
+) -> tuple[str, InlineKeyboardMarkup]:
+    """Один день расписания с привязанными к парами заданиями.
+
+    `entries` — слоты действующего расписания (`scope="effective"`), `homework_items`
+    — актуальные задания группы. Задание крепится под парой по имени предмета
+    (`strip().casefold()`), если его срок приходится ровно на `target_date`.
+    Если на этот день предмет встречается дважды, задания достаются первой паре:
+    дублировать их под второй было бы шумом.
+
+    Задания без пары в этот день (или без предмета) уходят в блок «Вне пар»,
+    чтобы они не пропали с экрана вовсе. Клавиатура — только навигация:
+    «Сегодня» / «Завтра» / «Неделя» и «Настроить», без удаления слотов.
+    """
+    from bot.keyboards import schedule_nav_keyboard
+
+    reference_today = today or date.today()
+    day_parity = _parity_for_date(target_date, reference_today, current_week_parity)
+    day_entries = [
+        entry
+        for entry in entries
+        if _entry_applies_to_day(entry, target_date, day_parity, schedule_mode)
+    ]
+    day_homework = [
+        item
+        for item in homework_items
+        if _deadline_as_date(item.get("deadline")) == target_date
+    ]
+
+    lines = [
+        f"📅 <b>{_weekday_name(target_date.weekday())}, "
+        f"{target_date.day:02d}.{target_date.month:02d}</b>"
+    ]
+    source = (
+        SCHEDULE_SOURCE_PERSONAL if is_personal else SCHEDULE_SOURCE_GROUP
+    )
+    if schedule_mode == SCHEDULE_MODE_BIWEEKLY and day_parity is not None:
+        source += f" · {PARITY_WEEK_LABELS[day_parity]}"
+    lines.append(source)
+
+    used_homework: set[int] = set()
+    attached_subjects: set[str] = set()
+    if day_entries:
+        lines.append("")
+        for entry in day_entries:
+            subject = (entry.get("subject") or "").strip()
+            lines.append(f"<b>{_escape(subject)}</b>")
+            subject_key = subject.casefold()
+            if not subject_key or subject_key in attached_subjects:
+                # Второй такой же предмет в дне или предмет не указан: задания
+                # уже показаны выше либо привязать их не к чему.
+                continue
+            attached_subjects.add(subject_key)
+            for index, item in enumerate(day_homework):
+                if index in used_homework:
+                    continue
+                item_subject = (item.get("subject") or "").strip().casefold()
+                if item_subject != subject_key:
+                    continue
+                used_homework.add(index)
+                lines.append(
+                    _homework_day_line(
+                        item, telegram_user_id, "└ ", with_subject=False
+                    )
+                )
+
+    outside = [
+        item
+        for index, item in enumerate(day_homework)
+        if index not in used_homework
+    ]
+    if outside:
+        lines.append("")
+        lines.append(SCHEDULE_OUTSIDE_HEADER)
+        for item in outside:
+            lines.append(
+                _homework_day_line(item, telegram_user_id, "• ", with_subject=True)
+            )
+
+    if not day_entries and not day_homework:
+        lines.append("")
+        lines.append(SCHEDULE_DAY_EMPTY_TEXT)
+
+    return "\n".join(lines), schedule_nav_keyboard(view_mode)
+
+
+def format_schedule_day_edit(
+    entries: list[dict],
+    *,
+    weekday: int,
+    scope: str,
+    schedule_mode: str = SCHEDULE_MODE_WEEKLY,
+) -> tuple[str, InlineKeyboardMarkup]:
+    """Экран правки одного дня: слоты только этого дня и кнопки действий.
+
+    Удаление доступно лишь для пар выбранного дня — это заменяет прежнюю
+    «стену» кнопок удаления на общем экране. `callback_data` несёт область
+    (`group`/`personal`), id слота и день, чтобы после удаления перерисовать
+    именно этот экран.
+    """
+    day_entries = [entry for entry in entries if entry.get("weekday") == weekday]
+
+    lines = [f"✏️ <b>{_weekday_name(weekday)}</b>"]
+    if day_entries:
+        for entry in day_entries:
+            lines.append(
+                f"• {_escape(entry.get('subject') or '')}"
+                f"{_week_type_suffix(entry)}"
+            )
+    else:
+        lines.append("На этот день пар нет.")
+
+    rows: list[list[InlineKeyboardButton]] = []
+    for entry in day_entries:
+        raw_subject = entry.get("subject") or ""
+        # В подписи кнопки HTML не экранируем: Telegram не разбирает разметку в
+        # тексте инлайн-кнопок.
+        label = _truncate(raw_subject, SCHEDULE_SUBJECT_BUTTON_LIMIT)
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=f"🗑 {label}{_week_type_suffix(entry)}",
+                    callback_data=f"sched_del:{scope}:{entry['id']}:{weekday}",
+                )
+            ]
+        )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text=SCHEDULE_ADD_BUTTON_TEXT,
+                callback_data=f"sched_add:{scope}:{weekday}",
+            )
+        ]
+    )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text=SCHEDULE_EDIT_BACK_TEXT,
+                callback_data=f"sched_edit:{scope}",
+            )
+        ]
+    )
+    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
+
+
 def _render_schedule_text(
     entries: list[dict],
     shown: int,
     schedule_mode: str,
     current_week_parity: str | None,
+    is_personal: bool,
 ) -> str:
-    """Текст расписания для первых `shown` слотов (без клавиатуры)."""
-    lines: list[str] = []
+    """Текст недельного просмотра для первых `shown` слотов."""
+    lines: list[str] = ["📅 <b>Расписание</b>"]
+    lines.append(
+        SCHEDULE_SOURCE_PERSONAL if is_personal else SCHEDULE_SOURCE_GROUP
+    )
     if schedule_mode == SCHEDULE_MODE_BIWEEKLY:
-        # В weekly шапки нет: режим по умолчанию не заслуживает строки.
         lines.append(
             SCHEDULE_BIWEEKLY_HEADER
             + SCHEDULE_PARITY_SUFFIXES.get(current_week_parity or "", "")
         )
 
     if not entries:
+        lines.append("")
         lines.append(SCHEDULE_EMPTY_TEXT)
     else:
         for weekday, day_entries in _group_by_weekday(entries[:shown]):
+            lines.append("")
             lines.append(f"<b>{_weekday_name(weekday)}</b>")
             for entry in day_entries:
                 # Предмет приходит из ответа бэкенда, но фактически его вводил
@@ -575,109 +827,60 @@ def _render_schedule_text(
     return "\n".join(lines)
 
 
-def format_schedule(
+def format_schedule_week(
     entries: list[dict],
-    is_owner: bool,
+    *,
+    is_personal: bool = False,
     limit: int = 30,
     schedule_mode: str = SCHEDULE_MODE_WEEKLY,
     current_week_parity: str | None = None,
-) -> tuple[str, InlineKeyboardMarkup | None]:
-    """Собрать расписание группы: текст (HTML) и клавиатуру управления.
+    active: str = SCHEDULE_NAV_WEEK,
+) -> tuple[str, InlineKeyboardMarkup]:
+    """Недельный просмотр: чистый список Пн..Вс без кнопок удаления.
 
-    `entries` — ответ бэкенда (`ScheduleEntryOut`): id, weekday, subject,
-    week_type. Слоты группируются по дню недели, предметы экранируются:
-    сообщение уходит с `parse_mode=HTML`. Участник только смотрит
-    (`keyboard is None`), владелец получает кнопку удаления на каждый
-    показанный слот, кнопку добавления и управление режимом расписания.
-
-    `schedule_mode`/`current_week_parity` — режим группы и чётность идущей
-    недели (оба поля приходят из `GET /groups/me`). В режиме `biweekly` в шапку
-    выводится режим и текущая неделя, а мигающие слоты помечаются « (нечёт)» /
-    « (чёт)»; в режиме `weekly` такие пометки не влияют на сроки, поэтому внизу
-    появляется пояснение — иначе пользователь не поймёт, почему у предмета
-    пропал дедлайн после переключения режима.
-
-    Если слотов больше `limit`, показываем первые `limit` и подписываем,
-    сколько всего. Если даже урезанный текст не влезает в лимит Telegram
-    (4096), показываем меньше слотов и обновляем подпись «Показаны первые N».
+    Правка живёт в отдельном меню (`⚙️ Настроить`), поэтому здесь остаются
+    только навигация по дням и вход в настройку. Урезание по `limit` и лимиту
+    Telegram (4096) — как в прежнем `format_schedule`.
     """
+    from bot.keyboards import schedule_nav_keyboard
+
     total = len(entries)
     shown = max(0, min(total, limit))
 
-    # Урезаем по количеству символов, а не только по числу слотов: длинные
-    # названия предметов в сумме дают «Message is too long» на 4096 символах.
     while True:
         text = _render_schedule_text(
-            entries, shown, schedule_mode, current_week_parity
+            entries, shown, schedule_mode, current_week_parity, is_personal
         )
         if len(text) <= TEXT_LIMIT or shown <= 0:
             break
         shown -= 1
 
-    shown_entries = entries[:shown]
-
-    if not is_owner:
-        # Обычный участник расписание только читает.
-        return text, None
-
-    rows: list[list[InlineKeyboardButton]] = []
-    for entry in shown_entries:
-        raw_subject = entry.get("subject") or ""
-        # В подписи кнопки HTML не экранируем: Telegram не разбирает разметку в
-        # тексте инлайн-кнопок, и «&amp;» показался бы пользователю буквально.
-        rows.append(
-            [
-                InlineKeyboardButton(
-                    text=(
-                        f"🗑 {_weekday_short(entry.get('weekday'))}: "
-                        f"{_truncate(raw_subject, SCHEDULE_SUBJECT_BUTTON_LIMIT)}"
-                        f"{_week_type_suffix(entry)}"
-                    ),
-                    callback_data=f"sched_del:{entry['id']}",
-                )
-            ]
-        )
-    rows.append(
-        [
-            InlineKeyboardButton(
-                text=SCHEDULE_ADD_BUTTON_TEXT,
-                callback_data=SCHEDULE_ADD_CALLBACK,
-            )
-        ]
-    )
-    rows.extend(_schedule_mode_rows(schedule_mode))
-
-    return text, InlineKeyboardMarkup(inline_keyboard=rows)
+    return text, schedule_nav_keyboard(active)
 
 
-def _schedule_mode_rows(schedule_mode: str) -> list[list[InlineKeyboardButton]]:
-    """Кнопки управления режимом расписания (только для владельца).
+def format_schedule(
+    entries: list[dict],
+    is_owner: bool = False,
+    limit: int = 30,
+    schedule_mode: str = SCHEDULE_MODE_WEEKLY,
+    current_week_parity: str | None = None,
+    *,
+    is_personal: bool = False,
+    active: str = SCHEDULE_NAV_WEEK,
+) -> tuple[str, InlineKeyboardMarkup]:
+    """Совместимая обёртка над `format_schedule_week`.
 
-    В обоих режимах включение `biweekly` открывает выбор чётности, поэтому
-    callback у «включить» и «сменить чётность» один и тот же.
+    `is_owner` больше не влияет на клавиатуру: удаление слотов переехало в
+    экран правки дня, а навигация нужна всем. Параметр оставлен, чтобы старые
+    вызовы не падали.
     """
-    if schedule_mode == SCHEDULE_MODE_BIWEEKLY:
-        return [
-            [
-                InlineKeyboardButton(
-                    text=SCHEDULE_CHANGE_PARITY_BUTTON_TEXT,
-                    callback_data=SCHEDULE_ENABLE_BIWEEKLY_CALLBACK,
-                )
-            ],
-            [
-                InlineKeyboardButton(
-                    text=SCHEDULE_ENABLE_WEEKLY_BUTTON_TEXT,
-                    callback_data=SCHEDULE_ENABLE_WEEKLY_CALLBACK,
-                )
-            ],
-        ]
-    return [
-        [
-            InlineKeyboardButton(
-                text=SCHEDULE_ENABLE_BIWEEKLY_BUTTON_TEXT,
-                callback_data=SCHEDULE_ENABLE_BIWEEKLY_CALLBACK,
-            )
-        ]
-    ]
+    return format_schedule_week(
+        entries,
+        is_personal=is_personal,
+        limit=limit,
+        schedule_mode=schedule_mode,
+        current_week_parity=current_week_parity,
+        active=active,
+    )
 
 

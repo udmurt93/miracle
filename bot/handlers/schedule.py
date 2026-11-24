@@ -1,26 +1,27 @@
-"""Расписание группы: просмотр и управление слотами.
+"""Расписание: просмотр по дням и настройка общего/личного расписания.
 
-Хендлеры не ходят в бэкенд напрямую — только через `bot.api_client`.
+Хендлеры не ходят в бэкенд напрямую — только через `bot/api_client`.
 
-Читать расписание может любой участник группы: `/schedule` показывает слоты по
-дням недели, и клавиатуры в этом случае нет. Правка — только владельцу: кнопки
-удаления, добавления и переключения режима появляются лишь у него, а бэкенд
-независимо отвечает 403 остальным.
+Новый UX (Шаг 14.3а) разделяет просмотр и настройку:
 
-Добавление предмета двухшаговое: «➕ Добавить предмет» → выбор дня недели →
-название предмета текстом (FSM `ScheduleStates.waiting_for_subject`, выбранный
-день лежит в данных состояния). В режиме «две недели» между днём и предметом
-появляется третий шаг — тип недели (`every`/`odd`/`even`), иначе «физру по
-чётным» было бы не добавить.
+* Просмотр — `/schedule` и вкладки «Сегодня» / «Завтра» / «Неделя»
+  (`sched_view:*`). Для дня показываем пары и привязанные к ним задания по
+  сроку, а задания без пары — блоком «Вне пар». Кнопок удаления здесь нет.
+* Настройка — `⚙️ Настроить` (`sched_cfg`), затем выбор области: общее
+  расписание группы (только владелец) или личное расписание участника.
+  Внутри — правка пар по дням, копирование общего расписания в личное и
+  сброс личного.
 
-Режим расписания — свойство группы, поэтому он читается из статуса группы
-(`GET /groups/me`) вместе с чётностью идущей недели, а не выводится ботом: у
-якоря чётности одно правило на весь проект, и второй его копии в боте нет.
+Личное расписание перекрывает общее целиком; какая область действует,
+бэкенд решает сам, а бот лишь передаёт `scope`. Режим расписания и чётность
+недели — свойства группы: читаем их из `GET /groups/me`, чтобы правило якоря
+чётности не дублировалось в боте.
 """
 
 from __future__ import annotations
 
 import logging
+from datetime import date, timedelta
 
 import httpx
 from aiogram import F, Router
@@ -37,19 +38,27 @@ from bot.formatting import (
     PARITY_ODD,
     SCHEDULE_MODE_BIWEEKLY,
     SCHEDULE_MODE_WEEKLY,
+    SCHEDULE_NAV_TODAY,
+    SCHEDULE_NAV_TOMORROW,
+    SCHEDULE_NAV_WEEK,
     WEEKDAY_NAMES,
     WEEK_TYPE_EVEN,
     WEEK_TYPE_EVERY,
     WEEK_TYPE_ODD,
     format_schedule,
+    format_schedule_day,
+    format_schedule_day_edit,
+    format_schedule_empty,
 )
 from bot.keyboards import (
     empty_keyboard,
     onboarding_keyboard,
     schedule_cancel_keyboard,
+    schedule_edit_weekdays_keyboard,
+    schedule_manage_keyboard,
     schedule_parity_keyboard,
+    schedule_scope_choice_keyboard,
     schedule_week_type_keyboard,
-    schedule_weekday_keyboard,
 )
 from bot.states import ScheduleStates
 
@@ -61,13 +70,11 @@ SERVICE_UNAVAILABLE_TEXT = "Сервис временно недоступен, 
 GENERIC_ERROR_TEXT = "Что-то пошло не так. Попробуйте позже."
 NOT_IN_GROUP_TEXT = "Вы ещё не в группе."
 OWNER_ONLY_TEXT = "Только для владельца"
-WEEKDAY_PROMPT_TEXT = "Выберите день недели:"
 SUBJECT_PROMPT_TEMPLATE = "День: {day}. Напишите название предмета:"
-# В режиме «две недели» между днём и предметом выбирается тип недели.
-WEEK_TYPE_PROMPT_TEMPLATE = "День: {day}. На какой неделе проходит предмет?"
 SUBJECT_PROMPT_WITH_TYPE_TEMPLATE = (
     "День: {day} ({week_type}). Напишите название предмета:"
 )
+WEEK_TYPE_PROMPT_TEMPLATE = "День: {day}. На какой неделе проходит предмет?"
 WEEK_TYPE_LABELS = {
     WEEK_TYPE_EVERY: "каждую неделю",
     WEEK_TYPE_ODD: "нечётная",
@@ -81,7 +88,39 @@ ENTRY_ADDED_TEXT = "Предмет добавлен в расписание."
 ENTRY_DELETED_TEXT = "Удалено"
 ENTRY_NOT_FOUND_TEXT = "Запись не найдена"
 ADD_CANCELLED_TEXT = "Добавление отменено."
-MISSING_WEEKDAY_TEXT = "Не понял, на какой день добавить предмет. Откройте /schedule заново."
+MISSING_WEEKDAY_TEXT = (
+    "Не понял, на какой день добавить предмет. Откройте /schedule заново."
+)
+MISSING_SCOPE_TEXT = (
+    "Не понял, какое расписание менять. Откройте /schedule заново."
+)
+CFG_TITLE_TEXT = "⚙️ <b>Настройка расписания</b>\n\nВыберите, что настроить:"
+MANAGE_GROUP_TEXT = (
+    "⚙️ <b>Общее расписание</b>\n\n"
+    "Эти пары видят все участники группы."
+)
+MANAGE_PERSONAL_TEXT = (
+    "⚙️ <b>Личное расписание</b>\n\n"
+    "Личные пары перекрывают общее: сроки заданий считаются по ним."
+)
+MANAGE_PERSONAL_EMPTY_HINT = (
+    "\n\nСвоего расписания пока нет."
+)
+MANAGE_PERSONAL_COPY_HINT = (
+    "\n\nМожно скопировать пары группы и потом поправить под себя."
+)
+COPY_DONE_TEXT = "Личное расписание создано"
+CLEAR_DONE_TEXT = "Личное расписание сброшено"
+GROUP_SCHEDULE_EMPTY_TEXT = "Общее расписание пустое"
+WEEKDAY_PROMPT_TEXT = "Выберите день недели:"
+
+SCOPES = ("group", "personal")
+
+# Какую дату показывает каждая вкладка просмотра.
+VIEW_OFFSETS = {
+    SCHEDULE_NAV_TODAY: 0,
+    SCHEDULE_NAV_TOMORROW: 1,
+}
 
 
 async def _is_not_command(message: Message) -> bool:
@@ -109,11 +148,7 @@ def _log_api_error(error: ApiError, context: str) -> None:
 
 
 def _group_schedule_mode(group: dict) -> str:
-    """Режим расписания из статуса группы.
-
-    `.get` с дефолтом, а не `group["schedule_mode"]`: старые ответы и моки без
-    этого ключа должны вести себя как еженедельное расписание, а не падать.
-    """
+    """Режим расписания из статуса группы (по умолчанию — одна неделя)."""
     return group.get("schedule_mode") or SCHEDULE_MODE_WEEKLY
 
 
@@ -122,53 +157,41 @@ def _group_week_parity(group: dict) -> str | None:
     return group.get("current_week_parity")
 
 
-async def _render_schedule(
-    telegram_user_id: int,
-    is_owner: bool,
-    schedule_mode: str = SCHEDULE_MODE_WEEKLY,
-    current_week_parity: str | None = None,
-) -> tuple[str, InlineKeyboardMarkup | None] | None:
-    """Собрать сообщение с расписанием.
-
-    None, если пользователь не в группе. ApiError и сетевые ошибки
-    пробрасываются наружу — их разбирает вызывающий хендлер.
-    """
-    entries = await api_client.list_schedule(telegram_user_id)
-    if entries is None:
-        return None
-    return format_schedule(
-        entries,
-        is_owner=is_owner,
-        schedule_mode=schedule_mode,
-        current_week_parity=current_week_parity,
-    )
+def _has_group_schedule(group: dict) -> bool:
+    return bool(group.get("has_group_schedule"))
 
 
-async def _render_current_schedule(
-    telegram_user_id: int, is_owner: bool
-) -> tuple[str, InlineKeyboardMarkup | None] | None:
-    """Свежий вид расписания: режим и чётность берём из статуса группы.
+def _has_personal_schedule(group: dict) -> bool:
+    return bool(group.get("has_personal_schedule"))
 
-    Нужен там, где под рукой нет статуса (после удаления или добавления слота):
-    без него шапка «2 недели» пропала бы, хотя режим группы не изменился.
-    """
-    group = await api_client.get_my_group(telegram_user_id)
-    if group is None:
-        return None
-    return await _render_schedule(
-        telegram_user_id,
-        is_owner=is_owner,
+
+def _manage_text(group: dict, scope: str) -> str:
+    """Текст меню настройки области."""
+    if scope == "group":
+        return MANAGE_GROUP_TEXT
+    text = MANAGE_PERSONAL_TEXT
+    if not _has_personal_schedule(group):
+        text += MANAGE_PERSONAL_EMPTY_HINT
+        if _has_group_schedule(group):
+            text += MANAGE_PERSONAL_COPY_HINT
+    return text
+
+
+def _manage_keyboard(group: dict, scope: str) -> InlineKeyboardMarkup:
+    return schedule_manage_keyboard(
+        scope,
+        has_group=_has_group_schedule(group),
+        has_personal=_has_personal_schedule(group),
         schedule_mode=_group_schedule_mode(group),
-        current_week_parity=_group_week_parity(group),
     )
 
 
-async def _edit_schedule_message(
+async def _edit_message(
     callback: CallbackQuery,
     text: str,
     keyboard: InlineKeyboardMarkup | None,
 ) -> None:
-    """Перерисовать сообщение с расписанием."""
+    """Перерисовать сообщение, не падая на идентичном тексте."""
     try:
         await callback.message.edit_text(
             text, parse_mode="HTML", reply_markup=keyboard
@@ -179,69 +202,428 @@ async def _edit_schedule_message(
             raise
 
 
-@router.message(Command("schedule"))
-async def handle_schedule(message: Message, state: FSMContext) -> None:
-    """Показать расписание группы по дням недели."""
-    # Команда всегда начинает заново: незавершённое добавление предмета
-    # сбрасываем, иначе следующий текст ушёл бы в старое состояние.
+async def _render_day_view(
+    telegram_user_id: int,
+    group: dict,
+    view_mode: str,
+) -> tuple[str, InlineKeyboardMarkup] | None:
+    """Собрать экран «Сегодня»/«Завтра»: эффективное расписание + актуальные ДЗ.
+
+    None, если пользователь успел выйти из группы.
+    """
+    entries = await api_client.list_schedule(telegram_user_id, scope="effective")
+    items = await api_client.list_homework(telegram_user_id, include_archived=False)
+    if entries is None or items is None:
+        return None
+
+    target_date = date.today() + timedelta(days=VIEW_OFFSETS[view_mode])
+    return format_schedule_day(
+        entries,
+        items,
+        telegram_user_id,
+        target_date=target_date,
+        view_mode=view_mode,
+        is_personal=_has_personal_schedule(group),
+        schedule_mode=_group_schedule_mode(group),
+        current_week_parity=_group_week_parity(group),
+    )
+
+
+async def _render_week_view(
+    telegram_user_id: int, group: dict
+) -> tuple[str, InlineKeyboardMarkup] | None:
+    """Собрать недельный просмотр эффективного расписания."""
+    entries = await api_client.list_schedule(telegram_user_id, scope="effective")
+    if entries is None:
+        return None
+    return format_schedule(
+        entries,
+        is_personal=_has_personal_schedule(group),
+        schedule_mode=_group_schedule_mode(group),
+        current_week_parity=_group_week_parity(group),
+        active=SCHEDULE_NAV_WEEK,
+    )
+
+
+async def _render_view(
+    telegram_user_id: int, group: dict, view_mode: str
+) -> tuple[str, InlineKeyboardMarkup] | None:
+    if view_mode == SCHEDULE_NAV_WEEK:
+        return await _render_week_view(telegram_user_id, group)
+    return await _render_day_view(telegram_user_id, group, view_mode)
+
+
+async def _load_group(telegram_user_id: int) -> dict | None:
+    """GET /groups/me с пробросом ошибок вызывающему хендлеру."""
+    return await api_client.get_my_group(telegram_user_id)
+
+
+async def _start_view(
+    *,
+    send: bool,
+    target: Message | CallbackQuery,
+    state: FSMContext,
+    view_mode: str,
+) -> None:
+    """Общий вход в просмотр: и для команды, и для колбэка вкладки.
+
+    `send=True` — отправить новое сообщение (команда `/schedule`), иначе
+    отредактировать текущее (нажатие вкладки).
+    """
     await state.clear()
+    user_id = target.from_user.id
+
+    def _answer(text: str, keyboard: InlineKeyboardMarkup | None) -> None:
+        if send:
+            return target.answer(text, parse_mode="HTML", reply_markup=keyboard)
+        return _edit_message(target, text, keyboard)
 
     try:
-        group = await api_client.get_my_group(message.from_user.id)
+        group = await _load_group(user_id)
     except ApiError as error:
         _log_api_error(error, "get_my_group")
-        await message.answer(_error_text(error))
+        if send:
+            await target.answer(_error_text(error))
+        else:
+            await target.answer(_error_text(error), show_alert=True)
         return
     except (httpx.ConnectError, httpx.TimeoutException) as error:
         logger.warning("Backend unavailable on get_my_group: %s", error)
-        await message.answer(SERVICE_UNAVAILABLE_TEXT)
+        if send:
+            await target.answer(SERVICE_UNAVAILABLE_TEXT)
+        else:
+            await target.answer(SERVICE_UNAVAILABLE_TEXT, show_alert=True)
         return
 
     if group is None:
-        await message.answer(NOT_IN_GROUP_TEXT, reply_markup=onboarding_keyboard())
+        if send:
+            await target.answer(NOT_IN_GROUP_TEXT, reply_markup=onboarding_keyboard())
+        else:
+            await target.answer(NOT_IN_GROUP_TEXT, show_alert=True)
+        return
+
+    if not _has_group_schedule(group) and not _has_personal_schedule(group):
+        text, keyboard = format_schedule_empty(bool(group.get("is_owner")))
+        await _answer(text, keyboard)
         return
 
     try:
-        rendered = await _render_schedule(
-            message.from_user.id,
-            is_owner=bool(group.get("is_owner")),
-            schedule_mode=_group_schedule_mode(group),
-            current_week_parity=_group_week_parity(group),
-        )
+        rendered = await _render_view(user_id, group, view_mode)
     except ApiError as error:
         _log_api_error(error, "list_schedule")
-        await message.answer(_error_text(error))
+        if send:
+            await target.answer(_error_text(error))
+        else:
+            await target.answer(_error_text(error), show_alert=True)
         return
     except (httpx.ConnectError, httpx.TimeoutException) as error:
         logger.warning("Backend unavailable on list_schedule: %s", error)
-        await message.answer(SERVICE_UNAVAILABLE_TEXT)
+        if send:
+            await target.answer(SERVICE_UNAVAILABLE_TEXT)
+        else:
+            await target.answer(SERVICE_UNAVAILABLE_TEXT, show_alert=True)
         return
 
     if rendered is None:
-        await message.answer(NOT_IN_GROUP_TEXT, reply_markup=onboarding_keyboard())
+        if send:
+            await target.answer(NOT_IN_GROUP_TEXT, reply_markup=onboarding_keyboard())
+        else:
+            await target.answer(NOT_IN_GROUP_TEXT, show_alert=True)
         return
 
-    text, keyboard = rendered
-    await message.answer(text, parse_mode="HTML", reply_markup=keyboard)
+    await _answer(*rendered)
 
 
-@router.callback_query(F.data.startswith("sched_del:"))
-async def handle_delete_entry(callback: CallbackQuery) -> None:
-    """Удалить слот расписания и перерисовать сообщение."""
-    try:
-        entry_id = int(callback.data.split(":", 1)[1])
-    except ValueError:
+@router.message(Command("schedule"))
+async def handle_schedule(message: Message, state: FSMContext) -> None:
+    """Показать расписание на сегодня (или приглашение его завести)."""
+    await _start_view(
+        send=True,
+        target=message,
+        state=state,
+        view_mode=SCHEDULE_NAV_TODAY,
+    )
+
+
+@router.callback_query(F.data.startswith("sched_view:"))
+async def handle_view(callback: CallbackQuery, state: FSMContext) -> None:
+    """Переключить вкладку просмотра: Сегодня / Завтра / Неделя."""
+    view_mode = callback.data.split(":", 1)[1]
+    if view_mode not in (SCHEDULE_NAV_TODAY, SCHEDULE_NAV_TOMORROW, SCHEDULE_NAV_WEEK):
         await callback.answer(GENERIC_ERROR_TEXT, show_alert=True)
         return
 
+    await _start_view(
+        send=False,
+        target=callback,
+        state=state,
+        view_mode=view_mode,
+    )
+    await callback.answer()
+
+
+# --- меню настройки ---
+
+
+@router.callback_query(F.data == "sched_cfg")
+async def handle_settings(callback: CallbackQuery, state: FSMContext) -> None:
+    """Открыть настройку: владельцу — выбор области, участнику — личное меню."""
+    await state.clear()
     try:
-        await api_client.delete_schedule_entry(callback.from_user.id, entry_id)
+        group = await _load_group(callback.from_user.id)
+    except ApiError as error:
+        _log_api_error(error, "get_my_group")
+        await callback.answer(_error_text(error), show_alert=True)
+        return
+    except (httpx.ConnectError, httpx.TimeoutException) as error:
+        logger.warning("Backend unavailable on get_my_group: %s", error)
+        await callback.answer(SERVICE_UNAVAILABLE_TEXT, show_alert=True)
+        return
+
+    if group is None:
+        await callback.answer(NOT_IN_GROUP_TEXT, show_alert=True)
+        return
+
+    if group.get("is_owner"):
+        await _edit_message(
+            callback,
+            CFG_TITLE_TEXT,
+            schedule_scope_choice_keyboard(
+                _has_group_schedule(group),
+                _has_personal_schedule(group),
+                is_owner=True,
+            ),
+        )
+    else:
+        # Участнику общее расписание недоступно: сразу его личное меню.
+        await _edit_message(
+            callback, _manage_text(group, "personal"), _manage_keyboard(group, "personal")
+        )
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("sched_cfg:"))
+async def handle_settings_scope(callback: CallbackQuery, state: FSMContext) -> None:
+    """Открыть меню настройки выбранной области."""
+    scope = callback.data.split(":", 1)[1]
+    if scope not in SCOPES:
+        await callback.answer(GENERIC_ERROR_TEXT, show_alert=True)
+        return
+
+    await state.clear()
+    try:
+        group = await _load_group(callback.from_user.id)
+    except ApiError as error:
+        _log_api_error(error, "get_my_group")
+        await callback.answer(_error_text(error), show_alert=True)
+        return
+    except (httpx.ConnectError, httpx.TimeoutException) as error:
+        logger.warning("Backend unavailable on get_my_group: %s", error)
+        await callback.answer(SERVICE_UNAVAILABLE_TEXT, show_alert=True)
+        return
+
+    if group is None:
+        await callback.answer(NOT_IN_GROUP_TEXT, show_alert=True)
+        return
+    if scope == "group" and not group.get("is_owner"):
+        # Кнопки у участника быть не должно, но нажатие могло остаться в
+        # истории чата — проверяем и здесь, а не только на бэкенде.
+        await callback.answer(OWNER_ONLY_TEXT, show_alert=True)
+        return
+
+    await _edit_message(callback, _manage_text(group, scope), _manage_keyboard(group, scope))
+    await callback.answer()
+
+
+async def _refresh_manage(
+    callback: CallbackQuery, scope: str, toast: str
+) -> None:
+    """Перечитать статус группы и перерисовать меню настройки области."""
+    try:
+        group = await _load_group(callback.from_user.id)
+    except (ApiError, httpx.ConnectError, httpx.TimeoutException) as error:
+        if isinstance(error, ApiError):
+            _log_api_error(error, "get_my_group")
+        else:
+            logger.warning("Backend unavailable on get_my_group: %s", error)
+        await callback.answer(toast)
+        return
+    if group is None:
+        await callback.answer(NOT_IN_GROUP_TEXT, show_alert=True)
+        return
+    await callback.answer(toast)
+    await _edit_message(callback, _manage_text(group, scope), _manage_keyboard(group, scope))
+
+
+@router.callback_query(F.data == "sched_copy")
+async def handle_copy_personal(callback: CallbackQuery, state: FSMContext) -> None:
+    """Скопировать общее расписание группы в личное."""
+    await state.clear()
+    try:
+        await api_client.copy_personal_schedule(callback.from_user.id)
+    except ApiError as error:
+        _log_api_error(error, "copy_personal_schedule")
+        if error.status_code == 400:
+            await callback.answer(GROUP_SCHEDULE_EMPTY_TEXT, show_alert=True)
+        elif error.status_code == 404:
+            await callback.answer(NOT_IN_GROUP_TEXT, show_alert=True)
+        else:
+            await callback.answer(_error_text(error), show_alert=True)
+        return
+    except (httpx.ConnectError, httpx.TimeoutException) as error:
+        logger.warning("Backend unavailable on copy_personal_schedule: %s", error)
+        await callback.answer(SERVICE_UNAVAILABLE_TEXT, show_alert=True)
+        return
+
+    await _refresh_manage(callback, "personal", COPY_DONE_TEXT)
+
+
+@router.callback_query(F.data == "sched_clear")
+async def handle_clear_personal(callback: CallbackQuery, state: FSMContext) -> None:
+    """Сбросить личное расписание: снова действует общее."""
+    await state.clear()
+    try:
+        await api_client.clear_personal_schedule(callback.from_user.id)
+    except ApiError as error:
+        _log_api_error(error, "clear_personal_schedule")
+        if error.status_code == 404:
+            await callback.answer(NOT_IN_GROUP_TEXT, show_alert=True)
+        else:
+            await callback.answer(_error_text(error), show_alert=True)
+        return
+    except (httpx.ConnectError, httpx.TimeoutException) as error:
+        logger.warning("Backend unavailable on clear_personal_schedule: %s", error)
+        await callback.answer(SERVICE_UNAVAILABLE_TEXT, show_alert=True)
+        return
+
+    await _refresh_manage(callback, "personal", CLEAR_DONE_TEXT)
+
+
+# --- правка пар по дням ---
+
+
+@router.callback_query(F.data.startswith("sched_edit:"))
+async def handle_edit_scope(callback: CallbackQuery, state: FSMContext) -> None:
+    """Выбор дня недели для правки пар выбранной области."""
+    scope = callback.data.split(":", 1)[1]
+    if scope not in SCOPES:
+        await callback.answer(GENERIC_ERROR_TEXT, show_alert=True)
+        return
+
+    await state.clear()
+    try:
+        group = await _load_group(callback.from_user.id)
+    except ApiError as error:
+        _log_api_error(error, "get_my_group")
+        await callback.answer(_error_text(error), show_alert=True)
+        return
+    except (httpx.ConnectError, httpx.TimeoutException) as error:
+        logger.warning("Backend unavailable on get_my_group: %s", error)
+        await callback.answer(SERVICE_UNAVAILABLE_TEXT, show_alert=True)
+        return
+
+    if group is None:
+        await callback.answer(NOT_IN_GROUP_TEXT, show_alert=True)
+        return
+    if scope == "group" and not group.get("is_owner"):
+        await callback.answer(OWNER_ONLY_TEXT, show_alert=True)
+        return
+
+    await _edit_message(
+        callback, WEEKDAY_PROMPT_TEXT, schedule_edit_weekdays_keyboard(scope)
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("sched_eday:"))
+async def handle_edit_day(callback: CallbackQuery, state: FSMContext) -> None:
+    """Показать экран правки выбранного дня."""
+    parts = callback.data.split(":")
+    if len(parts) != 3:
+        await callback.answer(GENERIC_ERROR_TEXT, show_alert=True)
+        return
+    _, scope, raw_weekday = parts
+    try:
+        weekday = int(raw_weekday)
+    except ValueError:
+        await callback.answer(GENERIC_ERROR_TEXT, show_alert=True)
+        return
+    if scope not in SCOPES or not 0 <= weekday < len(WEEKDAY_NAMES):
+        await callback.answer(GENERIC_ERROR_TEXT, show_alert=True)
+        return
+
+    await state.clear()
+    try:
+        group = await _load_group(callback.from_user.id)
+    except ApiError as error:
+        _log_api_error(error, "get_my_group")
+        await callback.answer(_error_text(error), show_alert=True)
+        return
+    except (httpx.ConnectError, httpx.TimeoutException) as error:
+        logger.warning("Backend unavailable on get_my_group: %s", error)
+        await callback.answer(SERVICE_UNAVAILABLE_TEXT, show_alert=True)
+        return
+
+    if group is None:
+        await callback.answer(NOT_IN_GROUP_TEXT, show_alert=True)
+        return
+    if scope == "group" and not group.get("is_owner"):
+        await callback.answer(OWNER_ONLY_TEXT, show_alert=True)
+        return
+
+    try:
+        entries = await api_client.list_schedule(callback.from_user.id, scope=scope)
+    except ApiError as error:
+        _log_api_error(error, "list_schedule")
+        await callback.answer(_error_text(error), show_alert=True)
+        return
+    except (httpx.ConnectError, httpx.TimeoutException) as error:
+        logger.warning("Backend unavailable on list_schedule: %s", error)
+        await callback.answer(SERVICE_UNAVAILABLE_TEXT, show_alert=True)
+        return
+
+    if entries is None:
+        await callback.answer(NOT_IN_GROUP_TEXT, show_alert=True)
+        return
+
+    text, keyboard = format_schedule_day_edit(
+        entries,
+        weekday=weekday,
+        scope=scope,
+        schedule_mode=_group_schedule_mode(group),
+    )
+    await _edit_message(callback, text, keyboard)
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("sched_del:"))
+async def handle_delete_entry(callback: CallbackQuery, state: FSMContext) -> None:
+    """Удалить слот выбранного дня и перерисовать этот же экран."""
+    parts = callback.data.split(":")
+    if len(parts) != 4:
+        await callback.answer(GENERIC_ERROR_TEXT, show_alert=True)
+        return
+    _, scope, raw_entry_id, raw_weekday = parts
+    try:
+        entry_id = int(raw_entry_id)
+        weekday = int(raw_weekday)
+    except ValueError:
+        await callback.answer(GENERIC_ERROR_TEXT, show_alert=True)
+        return
+    if scope not in SCOPES or not 0 <= weekday < len(WEEKDAY_NAMES):
+        await callback.answer(GENERIC_ERROR_TEXT, show_alert=True)
+        return
+
+    await state.clear()
+    try:
+        await api_client.delete_schedule_entry(
+            callback.from_user.id, entry_id, scope=scope
+        )
     except ApiError as error:
         _log_api_error(error, "delete_schedule_entry")
         if error.status_code == 403:
             await callback.answer(OWNER_ONLY_TEXT, show_alert=True)
         elif error.status_code == 404:
-            # Слота нет или он из чужой группы — для пользователя одно и то же.
             await callback.answer(ENTRY_NOT_FOUND_TEXT, show_alert=True)
         else:
             await callback.answer(_error_text(error), show_alert=True)
@@ -252,34 +634,60 @@ async def handle_delete_entry(callback: CallbackQuery) -> None:
         return
 
     try:
-        # Кнопки удаления есть только у владельца, поэтому и перерисовываем
-        # вид владельца: бэкенд уже подтвердил право этим запросом. Режим и
-        # чётность перечитываем из статуса группы — иначе шапка «2 недели»
-        # пропала бы из сообщения после удаления слота.
-        rendered = await _render_current_schedule(callback.from_user.id, is_owner=True)
+        group = await _load_group(callback.from_user.id)
+        entries = await api_client.list_schedule(callback.from_user.id, scope=scope)
     except ApiError as error:
         _log_api_error(error, "list_schedule")
-        await callback.answer(_error_text(error), show_alert=True)
+        await callback.answer(ENTRY_DELETED_TEXT)
         return
     except (httpx.ConnectError, httpx.TimeoutException) as error:
         logger.warning("Backend unavailable on list_schedule: %s", error)
-        await callback.answer(SERVICE_UNAVAILABLE_TEXT, show_alert=True)
+        await callback.answer(ENTRY_DELETED_TEXT)
         return
 
-    if rendered is None:
+    if group is None or entries is None:
         await callback.answer(NOT_IN_GROUP_TEXT, show_alert=True)
         return
 
-    text, keyboard = rendered
-    await _edit_schedule_message(callback, text, keyboard)
+    text, keyboard = format_schedule_day_edit(
+        entries,
+        weekday=weekday,
+        scope=scope,
+        schedule_mode=_group_schedule_mode(group),
+    )
+    await _edit_message(callback, text, keyboard)
     await callback.answer(ENTRY_DELETED_TEXT)
 
 
-@router.callback_query(F.data == "sched_add:start")
+@router.callback_query(F.data == "sched_add:cancel")
+async def handle_add_cancel(callback: CallbackQuery, state: FSMContext) -> None:
+    """Отменить добавление предмета (или выбор режима) и убрать клавиатуру."""
+    await state.clear()
+    await callback.message.edit_text(
+        ADD_CANCELLED_TEXT, reply_markup=empty_keyboard()
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("sched_add:"))
 async def handle_add_start(callback: CallbackQuery, state: FSMContext) -> None:
-    """Начать добавление предмета: показать выбор дня недели."""
+    """Начать добавление пары в конкретный день выбранной области."""
+    parts = callback.data.split(":")
+    if len(parts) != 3:
+        await callback.answer(GENERIC_ERROR_TEXT, show_alert=True)
+        return
+    _, scope, raw_weekday = parts
     try:
-        group = await api_client.get_my_group(callback.from_user.id)
+        weekday = int(raw_weekday)
+    except ValueError:
+        await callback.answer(GENERIC_ERROR_TEXT, show_alert=True)
+        return
+    if scope not in SCOPES or not 0 <= weekday < len(WEEKDAY_NAMES):
+        await callback.answer(GENERIC_ERROR_TEXT, show_alert=True)
+        return
+
+    try:
+        group = await _load_group(callback.from_user.id)
     except ApiError as error:
         _log_api_error(error, "get_my_group")
         await callback.answer(_error_text(error), show_alert=True)
@@ -292,45 +700,13 @@ async def handle_add_start(callback: CallbackQuery, state: FSMContext) -> None:
     if group is None:
         await callback.answer(NOT_IN_GROUP_TEXT, show_alert=True)
         return
-    if not group.get("is_owner"):
-        # Кнопки у участника быть не должно, но нажатие могло остаться в
-        # истории чата — проверяем и здесь, а не только на бэкенде.
+    if scope == "group" and not group.get("is_owner"):
         await callback.answer(OWNER_ONLY_TEXT, show_alert=True)
         return
 
-    # Режим запоминаем на входе: от него зависит, спросить ли тип недели после
-    # выбора дня. Перечитывать статус на следующем шаге незачем.
-    await state.update_data(schedule_mode=_group_schedule_mode(group))
-    # Состояние ставим сразу после кнопки «Добавить»: иначе текст, присланный
-    # до выбора дня, попал бы в homework-хендлер (он ловит StateFilter(None))
-    # и запустил разбор домашнего задания вместо расписания.
-    await state.set_state(ScheduleStates.waiting_for_weekday)
-
-    await callback.message.edit_text(
-        WEEKDAY_PROMPT_TEXT,
-        reply_markup=schedule_weekday_keyboard(),
-    )
-    await callback.answer()
-
-
-@router.callback_query(F.data.startswith("sched_day:"))
-async def handle_weekday_chosen(callback: CallbackQuery, state: FSMContext) -> None:
-    """Запомнить день недели и спросить тип недели либо название предмета."""
-    try:
-        weekday = int(callback.data.split(":", 1)[1])
-    except ValueError:
-        await callback.answer(GENERIC_ERROR_TEXT, show_alert=True)
-        return
-
-    if not 0 <= weekday < len(WEEKDAY_NAMES):
-        await callback.answer(GENERIC_ERROR_TEXT, show_alert=True)
-        return
-
-    data = await state.get_data()
-    schedule_mode = data.get("schedule_mode") or SCHEDULE_MODE_WEEKLY
-
-    # Данные пишем до смены состояния: следующий шаг уже читает их из FSM.
-    await state.update_data(weekday=weekday)
+    # Режим запоминаем на входе: от него зависит, спросить ли тип недели.
+    schedule_mode = _group_schedule_mode(group)
+    await state.update_data(scope=scope, weekday=weekday, schedule_mode=schedule_mode)
 
     if schedule_mode == SCHEDULE_MODE_BIWEEKLY:
         # Тип недели — отдельный шаг: без него «физра по чётным» неотличима от
@@ -340,7 +716,7 @@ async def handle_weekday_chosen(callback: CallbackQuery, state: FSMContext) -> N
         await state.set_state(ScheduleStates.waiting_for_week_type)
         await callback.message.edit_text(
             WEEK_TYPE_PROMPT_TEMPLATE.format(day=WEEKDAY_NAMES[weekday]),
-            reply_markup=schedule_week_type_keyboard(),
+            reply_markup=schedule_week_type_keyboard(scope, weekday),
         )
         await callback.answer()
         return
@@ -348,7 +724,6 @@ async def handle_weekday_chosen(callback: CallbackQuery, state: FSMContext) -> N
     # В одну неделю тип всегда every: odd/even бэкенд отклонил бы с 400.
     await state.update_data(week_type=WEEK_TYPE_EVERY)
     await state.set_state(ScheduleStates.waiting_for_subject)
-
     await callback.message.edit_text(
         SUBJECT_PROMPT_TEMPLATE.format(day=WEEKDAY_NAMES[weekday]),
         reply_markup=schedule_cancel_keyboard(),
@@ -361,20 +736,25 @@ async def handle_week_type_chosen(
     callback: CallbackQuery, state: FSMContext
 ) -> None:
     """Запомнить тип недели и попросить название предмета текстом."""
-    week_type = callback.data.split(":", 1)[1]
-    if week_type not in WEEK_TYPE_LABELS:
+    parts = callback.data.split(":")
+    if len(parts) != 4:
+        await callback.answer(GENERIC_ERROR_TEXT, show_alert=True)
+        return
+    _, scope, raw_weekday, week_type = parts
+    try:
+        weekday = int(raw_weekday)
+    except ValueError:
+        await callback.answer(GENERIC_ERROR_TEXT, show_alert=True)
+        return
+    if (
+        scope not in SCOPES
+        or not 0 <= weekday < len(WEEKDAY_NAMES)
+        or week_type not in WEEK_TYPE_LABELS
+    ):
         await callback.answer(GENERIC_ERROR_TEXT, show_alert=True)
         return
 
-    data = await state.get_data()
-    weekday = data.get("weekday")
-    if not isinstance(weekday, int) or not 0 <= weekday < len(WEEKDAY_NAMES):
-        # Состояние потерялось (например, FSM пересоздан) — начинаем заново.
-        await state.clear()
-        await callback.answer(MISSING_WEEKDAY_TEXT, show_alert=True)
-        return
-
-    await state.update_data(week_type=week_type)
+    await state.update_data(scope=scope, weekday=weekday, week_type=week_type)
     await state.set_state(ScheduleStates.waiting_for_subject)
 
     await callback.message.edit_text(
@@ -389,19 +769,6 @@ async def handle_week_type_chosen(
 
 @router.message(
     F.chat.type == ChatType.PRIVATE,
-    StateFilter(ScheduleStates.waiting_for_weekday),
-    F.text,
-    _is_not_command,
-)
-async def handle_weekday_step_text(message: Message) -> None:
-    """Текст на шаге выбора дня: напомнить про кнопки, а не разбирать ДЗ."""
-    await message.answer(
-        WEEKDAY_PROMPT_TEXT, reply_markup=schedule_weekday_keyboard()
-    )
-
-
-@router.message(
-    F.chat.type == ChatType.PRIVATE,
     StateFilter(ScheduleStates.waiting_for_week_type),
     F.text,
     _is_not_command,
@@ -409,36 +776,117 @@ async def handle_weekday_step_text(message: Message) -> None:
 async def handle_week_type_step_text(message: Message, state: FSMContext) -> None:
     """Текст на шаге выбора типа недели: напомнить про кнопки."""
     data = await state.get_data()
+    scope = data.get("scope")
     weekday = data.get("weekday")
-    if not isinstance(weekday, int) or not 0 <= weekday < len(WEEKDAY_NAMES):
+    if scope not in SCOPES or not isinstance(weekday, int):
         await state.clear()
         await message.answer(MISSING_WEEKDAY_TEXT)
         return
 
     await message.answer(
         WEEK_TYPE_PROMPT_TEMPLATE.format(day=WEEKDAY_NAMES[weekday]),
-        reply_markup=schedule_week_type_keyboard(),
+        reply_markup=schedule_week_type_keyboard(scope, weekday),
     )
 
 
-@router.callback_query(F.data == "sched_add:cancel")
-async def handle_add_cancel(callback: CallbackQuery, state: FSMContext) -> None:
-    """Отменить добавление предмета (или выбор режима) и убрать клавиатуру."""
+@router.message(
+    F.chat.type == ChatType.PRIVATE,
+    StateFilter(ScheduleStates.waiting_for_subject),
+    F.text,
+    _is_not_command,
+)
+async def handle_subject_text(message: Message, state: FSMContext) -> None:
+    """Название предмета: добавить слот и показать тот же день в правке."""
+    text = (message.text or "").strip()
+    if not text:
+        # Состояние не сбрасываем: пусть повторит ввод.
+        await message.answer(SUBJECT_EMPTY_TEXT)
+        return
+
+    data = await state.get_data()
+    scope = data.get("scope")
+    weekday = data.get("weekday")
+    if scope not in SCOPES:
+        await state.clear()
+        await message.answer(MISSING_SCOPE_TEXT)
+        return
+    if not isinstance(weekday, int):
+        # Состояние выставлено без дня недели (например, FSM пересоздан) —
+        # добавить слот некуда, просим начать заново.
+        await state.clear()
+        await message.answer(MISSING_WEEKDAY_TEXT)
+        return
+
+    # В режиме одной недели тип всегда every: значение кладётся ещё на шаге
+    # выбора дня, здесь остаётся только дефолт для старых состояний.
+    week_type = data.get("week_type") or WEEK_TYPE_EVERY
+
+    try:
+        await api_client.add_schedule_entry(
+            message.from_user.id,
+            weekday,
+            text,
+            week_type=week_type,
+            scope=scope,
+        )
+    except ApiError as error:
+        _log_api_error(error, "add_schedule_entry")
+        if error.status_code == 400:
+            # Имя из одних пробелов: бэкенд не считает его предметом. Просим
+            # ввести заново, состояние и выбранный день сохраняем.
+            await message.answer(SUBJECT_EMPTY_TEXT)
+            return
+        await state.clear()
+        if error.status_code == 403:
+            await message.answer(OWNER_ONLY_TEXT)
+        else:
+            await message.answer(_error_text(error))
+        return
+    except (httpx.ConnectError, httpx.TimeoutException) as error:
+        logger.warning("Backend unavailable on add_schedule_entry: %s", error)
+        await state.clear()
+        await message.answer(SERVICE_UNAVAILABLE_TEXT)
+        return
+
+    # Слот уже создан — дальше только обновляем картинку того же дня.
     await state.clear()
-    await callback.message.edit_text(
-        ADD_CANCELLED_TEXT, reply_markup=empty_keyboard()
+    try:
+        group = await _load_group(message.from_user.id)
+        entries = await api_client.list_schedule(message.from_user.id, scope=scope)
+    except ApiError as error:
+        _log_api_error(error, "list_schedule")
+        await message.answer(ENTRY_ADDED_TEXT)
+        return
+    except (httpx.ConnectError, httpx.TimeoutException) as error:
+        logger.warning("Backend unavailable on list_schedule: %s", error)
+        await message.answer(ENTRY_ADDED_TEXT)
+        return
+
+    if group is None or entries is None:
+        await message.answer(ENTRY_ADDED_TEXT)
+        return
+
+    text_out, keyboard = format_schedule_day_edit(
+        entries,
+        weekday=weekday,
+        scope=scope,
+        schedule_mode=_group_schedule_mode(group),
     )
-    await callback.answer()
+    await message.answer(
+        f"{ENTRY_ADDED_TEXT}\n\n{text_out}",
+        parse_mode="HTML",
+        reply_markup=keyboard,
+    )
 
 
-# --- режим расписания ---
+# --- режим расписания (только владелец) ---
 
 
 @router.callback_query(F.data == "sched_mode:biweekly")
 async def handle_mode_biweekly(callback: CallbackQuery, state: FSMContext) -> None:
     """Включить «две недели»: сначала спрашиваем, какая неделя идёт сейчас."""
     try:
-        group = await api_client.get_my_group(callback.from_user.id)
+        group = await _load_group(callback.from_user.id)
     except ApiError as error:
         _log_api_error(error, "get_my_group")
         await callback.answer(_error_text(error), show_alert=True)
@@ -477,6 +925,29 @@ async def handle_parity_step_text(message: Message) -> None:
     )
 
 
+async def _render_group_manage(
+    callback: CallbackQuery, toast: str
+) -> None:
+    """Показать меню настройки общего расписания после смены режима."""
+    try:
+        group = await _load_group(callback.from_user.id)
+    except ApiError as error:
+        _log_api_error(error, "get_my_group")
+        await callback.answer(_error_text(error), show_alert=True)
+        return
+    except (httpx.ConnectError, httpx.TimeoutException) as error:
+        logger.warning("Backend unavailable on get_my_group: %s", error)
+        await callback.answer(SERVICE_UNAVAILABLE_TEXT, show_alert=True)
+        return
+
+    if group is None:
+        await callback.answer(NOT_IN_GROUP_TEXT, show_alert=True)
+        return
+
+    await callback.answer(toast)
+    await _edit_message(callback, _manage_text(group, "group"), _manage_keyboard(group, "group"))
+
+
 @router.callback_query(F.data.startswith("sched_parity:"))
 async def handle_parity_chosen(callback: CallbackQuery, state: FSMContext) -> None:
     """Включить «две недели» с выбранной чётностью текущей недели."""
@@ -486,7 +957,7 @@ async def handle_parity_chosen(callback: CallbackQuery, state: FSMContext) -> No
         return
 
     try:
-        mode_result = await api_client.set_schedule_mode(
+        await api_client.set_schedule_mode(
             callback.from_user.id,
             SCHEDULE_MODE_BIWEEKLY,
             current_week_parity=parity,
@@ -506,39 +977,15 @@ async def handle_parity_chosen(callback: CallbackQuery, state: FSMContext) -> No
         return
 
     await state.clear()
-    try:
-        entries = await api_client.list_schedule(callback.from_user.id)
-    except ApiError as error:
-        _log_api_error(error, "list_schedule")
-        await callback.answer(_error_text(error), show_alert=True)
-        return
-    except (httpx.ConnectError, httpx.TimeoutException) as error:
-        logger.warning("Backend unavailable on list_schedule: %s", error)
-        await callback.answer(SERVICE_UNAVAILABLE_TEXT, show_alert=True)
-        return
-
-    if entries is None:
-        await callback.answer(NOT_IN_GROUP_TEXT, show_alert=True)
-        return
-
-    # Режим и чётность берём из ответа бэкенда: он и есть точка правды.
-    text, keyboard = format_schedule(
-        entries,
-        is_owner=True,
-        schedule_mode=mode_result.get("schedule_mode") or SCHEDULE_MODE_BIWEEKLY,
-        current_week_parity=mode_result.get("current_week_parity"),
-    )
-    await _edit_schedule_message(callback, text, keyboard)
-    await callback.answer(MODE_UPDATED_TEXT)
+    await _render_group_manage(callback, MODE_UPDATED_TEXT)
 
 
 @router.callback_query(F.data == "sched_mode:weekly")
 async def handle_mode_weekly(callback: CallbackQuery, state: FSMContext) -> None:
     """Вернуть режим одной недели.
 
-    Слоты `odd`/`even` при этом не удаляются (решение 13.1), поэтому в
-    перерисованном расписании появляется пояснение, что в сроках они больше
-    не участвуют.
+    Слоты `odd`/`even` при этом не удаляются (решение 13.1), поэтому на
+    недельном просмотре остаётся пояснение, что в сроках они не участвуют.
     """
     try:
         await api_client.set_schedule_mode(
@@ -558,102 +1005,4 @@ async def handle_mode_weekly(callback: CallbackQuery, state: FSMContext) -> None
 
     # Незавершённый выбор чётности больше не актуален: режим уже переключён.
     await state.clear()
-    try:
-        entries = await api_client.list_schedule(callback.from_user.id)
-    except ApiError as error:
-        _log_api_error(error, "list_schedule")
-        await callback.answer(_error_text(error), show_alert=True)
-        return
-    except (httpx.ConnectError, httpx.TimeoutException) as error:
-        logger.warning("Backend unavailable on list_schedule: %s", error)
-        await callback.answer(SERVICE_UNAVAILABLE_TEXT, show_alert=True)
-        return
-
-    if entries is None:
-        await callback.answer(NOT_IN_GROUP_TEXT, show_alert=True)
-        return
-
-    text, keyboard = format_schedule(
-        entries,
-        is_owner=True,
-        schedule_mode=SCHEDULE_MODE_WEEKLY,
-        current_week_parity=None,
-    )
-    await _edit_schedule_message(callback, text, keyboard)
-    await callback.answer(WEEKLY_MODE_TEXT)
-
-
-@router.message(
-    F.chat.type == ChatType.PRIVATE,
-    StateFilter(ScheduleStates.waiting_for_subject),
-    F.text,
-    _is_not_command,
-)
-async def handle_subject_text(message: Message, state: FSMContext) -> None:
-    """Название предмета: добавить слот и показать обновлённое расписание."""
-    text = (message.text or "").strip()
-    if not text:
-        # Состояние не сбрасываем: пусть повторит ввод.
-        await message.answer(SUBJECT_EMPTY_TEXT)
-        return
-
-    data = await state.get_data()
-    weekday = data.get("weekday")
-    if not isinstance(weekday, int):
-        # Состояние выставлено без дня недели (например, FSM пересоздан) —
-        # добавить слот некуда, просим начать заново.
-        await state.clear()
-        await message.answer(MISSING_WEEKDAY_TEXT)
-        return
-
-    # В режиме одной недели тип всегда every: значение кладётся ещё на шаге
-    # выбора дня, здесь остаётся только дефолт для старых состояний.
-    week_type = data.get("week_type") or WEEK_TYPE_EVERY
-
-    try:
-        await api_client.add_schedule_entry(
-            message.from_user.id, weekday, text, week_type=week_type
-        )
-    except ApiError as error:
-        _log_api_error(error, "add_schedule_entry")
-        if error.status_code == 400:
-            # Имя из одних пробелов: бэкенд не считает его предметом. Просим
-            # ввести заново, состояние и выбранный день сохраняем.
-            await message.answer(SUBJECT_EMPTY_TEXT)
-            return
-        await state.clear()
-        if error.status_code == 403:
-            await message.answer(OWNER_ONLY_TEXT)
-        else:
-            await message.answer(_error_text(error))
-        return
-    except (httpx.ConnectError, httpx.TimeoutException) as error:
-        logger.warning("Backend unavailable on add_schedule_entry: %s", error)
-        await state.clear()
-        await message.answer(SERVICE_UNAVAILABLE_TEXT)
-        return
-
-    # Слот уже создан — дальше только обновляем картинку. Режим и чётность
-    # перечитываем из статуса группы: иначе шапка «2 недели» пропала бы.
-    await state.clear()
-    try:
-        rendered = await _render_current_schedule(message.from_user.id, is_owner=True)
-    except ApiError as error:
-        _log_api_error(error, "list_schedule")
-        await message.answer(ENTRY_ADDED_TEXT)
-        return
-    except (httpx.ConnectError, httpx.TimeoutException) as error:
-        logger.warning("Backend unavailable on list_schedule: %s", error)
-        await message.answer(ENTRY_ADDED_TEXT)
-        return
-
-    if rendered is None:
-        await message.answer(ENTRY_ADDED_TEXT)
-        return
-
-    text_out, keyboard = rendered
-    await message.answer(
-        f"{ENTRY_ADDED_TEXT}\n\n{text_out}",
-        parse_mode="HTML",
-        reply_markup=keyboard,
-    )
+    await _render_group_manage(callback, WEEKLY_MODE_TEXT)

@@ -512,7 +512,26 @@ async def test_list_schedule_none_on_404_and_list_on_200(
     call = fake_http.calls[0]
     assert call["method"] == "GET"
     assert call["url"] == "/schedule"
-    assert call["kwargs"]["params"] == {"telegram_user_id": 555}
+    # По умолчанию читаем действующее расписание (личное → общее).
+    assert call["kwargs"]["params"] == {"telegram_user_id": 555, "scope": "effective"}
+
+
+@pytest.mark.anyio
+async def test_list_schedule_passes_scope(fake_http: _Recorder) -> None:
+    fake_http.queue(_json_response(200, []))
+    fake_http.queue(_json_response(200, []))
+
+    await api_client.list_schedule(555, scope="group")
+    await api_client.list_schedule(555, scope="personal")
+
+    assert fake_http.calls[0]["kwargs"]["params"] == {
+        "telegram_user_id": 555,
+        "scope": "group",
+    }
+    assert fake_http.calls[1]["kwargs"]["params"] == {
+        "telegram_user_id": 555,
+        "scope": "personal",
+    }
 
 
 @pytest.mark.anyio
@@ -528,13 +547,14 @@ async def test_add_schedule_entry_payload_and_403(fake_http: _Recorder) -> None:
     call = fake_http.calls[0]
     assert call["method"] == "POST"
     assert call["url"] == "/schedule"
-    # По умолчанию слот еженедельный: поле уходит всегда, чтобы поведение не
-    # зависело от дефолта на другой стороне.
+    # По умолчанию слот еженедельный и общий: поля уходят всегда, чтобы
+    # поведение не зависело от дефолта на другой стороне.
     assert call["kwargs"]["json"] == {
         "telegram_user_id": 555,
         "weekday": 2,
         "subject": "Математика",
         "week_type": "every",
+        "scope": "group",
     }
 
     # 403 (не владелец) — ошибка для хендлера, а не «ничего не произошло».
@@ -557,7 +577,19 @@ async def test_add_schedule_entry_passes_week_type(
         "weekday": 2,
         "subject": "Физкультура",
         "week_type": week_type,
+        "scope": "group",
     }
+
+
+@pytest.mark.anyio
+async def test_add_schedule_entry_passes_scope(fake_http: _Recorder) -> None:
+    fake_http.queue(_json_response(200, {"id": 8, "weekday": 1}))
+
+    await api_client.add_schedule_entry(
+        555, 1, "Химия", scope="personal"
+    )
+
+    assert fake_http.calls[0]["kwargs"]["json"]["scope"] == "personal"
 
 
 @pytest.mark.anyio
@@ -617,9 +649,82 @@ async def test_delete_schedule_entry_payload_and_404(fake_http: _Recorder) -> No
     call = fake_http.calls[0]
     assert call["method"] == "POST"
     assert call["url"] == "/schedule/delete"
-    assert call["kwargs"]["json"] == {"telegram_user_id": 555, "entry_id": 7}
+    assert call["kwargs"]["json"] == {
+        "telegram_user_id": 555,
+        "entry_id": 7,
+        "scope": "group",
+    }
 
     with pytest.raises(ApiError) as exc_info:
         await api_client.delete_schedule_entry(555, entry_id=7)
+    assert exc_info.value.status_code == 404
+
+
+@pytest.mark.anyio
+async def test_delete_schedule_entry_passes_scope(fake_http: _Recorder) -> None:
+    fake_http.queue(_json_response(200, {"deleted": True}))
+
+    await api_client.delete_schedule_entry(555, entry_id=9, scope="personal")
+
+    assert fake_http.calls[0]["kwargs"]["json"] == {
+        "telegram_user_id": 555,
+        "entry_id": 9,
+        "scope": "personal",
+    }
+
+
+@pytest.mark.anyio
+async def test_copy_personal_schedule_payload_and_200(fake_http: _Recorder) -> None:
+    entries = [{"id": 1, "weekday": 0, "subject": "Математика", "week_type": "every"}]
+    fake_http.queue(_json_response(200, entries))
+
+    assert await api_client.copy_personal_schedule(555) == entries
+
+    call = fake_http.calls[0]
+    assert call["method"] == "POST"
+    assert call["url"] == "/schedule/personal/copy"
+    assert call["kwargs"]["json"] == {"telegram_user_id": 555}
+
+
+@pytest.mark.anyio
+async def test_copy_personal_schedule_propagates_400(fake_http: _Recorder) -> None:
+    """Пустое общее расписание — ожидаемая ошибка, хендлер покажет алерт."""
+    fake_http.queue(_json_response(400, {"detail": "Group schedule is empty"}))
+
+    with pytest.raises(ApiError) as exc_info:
+        await api_client.copy_personal_schedule(555)
+
+    assert exc_info.value.status_code == 400
+
+
+@pytest.mark.anyio
+async def test_copy_personal_schedule_propagates_404(fake_http: _Recorder) -> None:
+    fake_http.queue(_json_response(404, {"detail": "User is not in a group"}))
+
+    with pytest.raises(ApiError) as exc_info:
+        await api_client.copy_personal_schedule(555)
+
+    assert exc_info.value.status_code == 404
+
+
+@pytest.mark.anyio
+async def test_clear_personal_schedule_payload_and_200(fake_http: _Recorder) -> None:
+    fake_http.queue(_json_response(200, {"deleted_count": 3}))
+
+    assert await api_client.clear_personal_schedule(555) == {"deleted_count": 3}
+
+    call = fake_http.calls[0]
+    assert call["method"] == "POST"
+    assert call["url"] == "/schedule/personal/clear"
+    assert call["kwargs"]["json"] == {"telegram_user_id": 555}
+
+
+@pytest.mark.anyio
+async def test_clear_personal_schedule_propagates_404(fake_http: _Recorder) -> None:
+    fake_http.queue(_json_response(404, {"detail": "User is not in a group"}))
+
+    with pytest.raises(ApiError) as exc_info:
+        await api_client.clear_personal_schedule(555)
+
     assert exc_info.value.status_code == 404
 

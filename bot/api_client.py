@@ -348,15 +348,19 @@ async def toggle_completion(homework_id: int, telegram_user_id: int) -> dict:
     return response.json()
 
 
-async def list_schedule(telegram_user_id: int) -> list[dict] | None:
-    """GET /schedule — расписание группы; None, если юзер ещё не в группе.
+async def list_schedule(
+    telegram_user_id: int, scope: str = "effective"
+) -> list[dict] | None:
+    """GET /schedule — расписание в выбранной области; None, если юзера нет в группе.
 
     Читать расписание может любой участник: слоты нужны всем, как и список ДЗ.
+    `scope="effective"` (по умолчанию) — что реально действует у участника
+    (личное → общее), `"group"` — только общее, `"personal"` — только личное.
     """
     response = await _request(
         "GET",
         "/schedule",
-        params={"telegram_user_id": telegram_user_id},
+        params={"telegram_user_id": telegram_user_id, "scope": scope},
         allowed_statuses=(404,),
     )
     if response.status_code == 404:
@@ -369,6 +373,7 @@ async def add_schedule_entry(
     weekday: int,
     subject: str,
     week_type: str = "every",
+    scope: str = "group",
 ) -> dict:
     """POST /schedule — добавить предмет в день недели.
 
@@ -378,6 +383,9 @@ async def add_schedule_entry(
 
     Только владелец: 403 пробрасывается как есть. 400 — имя предмета из одних
     пробелов или `odd`/`even` в режиме `weekly`, 404 — юзера нет / он не в группе.
+
+    `scope="group"` — общее расписание (только владелец, дефолт),
+    `"personal"` — своё личное расписание (любой участник).
     """
     response = await _request(
         "POST",
@@ -387,6 +395,7 @@ async def add_schedule_entry(
             "weekday": weekday,
             "subject": subject,
             "week_type": week_type,
+            "scope": scope,
         },
     )
     return response.json()
@@ -416,15 +425,53 @@ async def set_schedule_mode(
     return response.json()
 
 
-async def delete_schedule_entry(telegram_user_id: int, entry_id: int) -> dict:
-    """POST /schedule/delete — удалить слот расписания (только владелец).
+async def delete_schedule_entry(
+    telegram_user_id: int, entry_id: int, scope: str = "group"
+) -> dict:
+    """POST /schedule/delete — удалить слот своей области.
 
-    403 — не владелец, 404 — слота нет или он из чужой группы (для
-    запросившего это одно и то же).
+    `scope="group"` — общее расписание (только владелец, дефолт),
+    `"personal"` — своё личное расписание (любой участник).
+
+    403 — не владелец (для group), 404 — слота нет, он из чужой группы или
+    относится к другой области (для запросившего это одно и то же).
     """
     response = await _request(
         "POST",
         "/schedule/delete",
-        json={"telegram_user_id": telegram_user_id, "entry_id": entry_id},
+        json={
+            "telegram_user_id": telegram_user_id,
+            "entry_id": entry_id,
+            "scope": scope,
+        },
+    )
+    return response.json()
+
+
+async def copy_personal_schedule(telegram_user_id: int) -> list[dict]:
+    """POST /schedule/personal/copy — скопировать общее расписание в своё.
+
+    Пустое общее расписание бэкенд отклоняет 400: копировать нечего, и молча
+    стирать личное было бы неожиданно. 400/404 поднимаются как `ApiError` —
+    хендлер сам решает, что показать.
+    """
+    response = await _request(
+        "POST",
+        "/schedule/personal/copy",
+        json={"telegram_user_id": telegram_user_id},
+    )
+    return response.json()
+
+
+async def clear_personal_schedule(telegram_user_id: int) -> dict:
+    """POST /schedule/personal/clear — сбросить личное расписание.
+
+    Удаляются только личные слоты, общее расписание группы не трогается.
+    404 поднимается как `ApiError`.
+    """
+    response = await _request(
+        "POST",
+        "/schedule/personal/clear",
+        json={"telegram_user_id": telegram_user_id},
     )
     return response.json()

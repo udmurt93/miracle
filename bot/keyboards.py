@@ -2,7 +2,24 @@
 
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
-from bot.formatting import WEEKDAY_SHORT_NAMES
+from bot.formatting import (
+    SCHEDULE_ENABLE_BIWEEKLY_BUTTON_TEXT,
+    SCHEDULE_ENABLE_BIWEEKLY_CALLBACK,
+    SCHEDULE_ENABLE_WEEKLY_BUTTON_TEXT,
+    SCHEDULE_ENABLE_WEEKLY_CALLBACK,
+    SCHEDULE_NAV_LABELS,
+    SCHEDULE_NAV_TODAY,
+    SCHEDULE_NAV_TOMORROW,
+    SCHEDULE_NAV_WEEK,
+    SCHEDULE_SETUP_BUTTON_TEXT,
+    SCHEDULE_SETUP_CALLBACK,
+    SCHEDULE_BACK_TO_VIEW_CALLBACK,
+    WEEKDAY_SHORT_NAMES,
+    WEEK_TYPE_EVEN,
+    WEEK_TYPE_EVERY,
+    WEEK_TYPE_ODD,
+)
+
 
 
 def onboarding_keyboard() -> InlineKeyboardMarkup:
@@ -68,12 +85,180 @@ def empty_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[])
 
 
-def schedule_weekday_keyboard() -> InlineKeyboardMarkup:
-    """Выбор дня недели при добавлении предмета в расписание.
+def schedule_nav_keyboard(active: str = SCHEDULE_NAV_TODAY) -> InlineKeyboardMarkup:
+    """Нижняя навигация просмотра: вкладки дней и вход в настройку.
 
-    `callback_data` несёт номер дня в той же нумерации, что `weekday` бэкенда:
-    0 = понедельник … 6 = воскресенье.
+    Ровно два ряда, как в шаге 14.3а: активная вкладка выделена «• ... •»,
+    чтобы пользователь понимал, что именно он видит.
     """
+    tabs = [SCHEDULE_NAV_TODAY, SCHEDULE_NAV_TOMORROW, SCHEDULE_NAV_WEEK]
+    tab_row = []
+    for tab in tabs:
+        label = SCHEDULE_NAV_LABELS[tab]
+        tab_row.append(
+            InlineKeyboardButton(
+                text=f"• {label} •" if tab == active else label,
+                callback_data=f"sched_view:{tab}",
+            )
+        )
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            tab_row,
+            [
+                InlineKeyboardButton(
+                    text=SCHEDULE_SETUP_BUTTON_TEXT,
+                    callback_data=SCHEDULE_SETUP_CALLBACK,
+                )
+            ],
+        ]
+    )
+
+
+def schedule_scope_choice_keyboard(
+    has_group: bool, has_personal: bool, is_owner: bool = True
+) -> InlineKeyboardMarkup:
+    """Выбор области настройки: общее расписание группы или своё личное.
+
+    Владельцу доступны обе области, участнику — только личная. Подписи
+    подстраиваются под состояние: «Создать», если расписания ещё нет, и
+    «Изменить», если оно уже есть.
+    """
+    rows: list[list[InlineKeyboardButton]] = []
+    if is_owner:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=(
+                        "👥 Изменить для группы"
+                        if has_group
+                        else "👥 Создать для группы"
+                    ),
+                    callback_data="sched_cfg:group",
+                )
+            ]
+        )
+        personal_text = (
+            "👤 Изменить для себя" if has_personal else "👤 Создать для себя"
+        )
+    else:
+        personal_text = "👤 Создать своё расписание"
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text=personal_text,
+                callback_data="sched_cfg:personal",
+            )
+        ]
+    )
+    if is_owner:
+        # Участнику из этого экрана доступен только личный сценарий: «Назад»
+        # вернул бы его на тот же пустой экран.
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="◀️ Назад",
+                    callback_data=SCHEDULE_BACK_TO_VIEW_CALLBACK,
+                )
+            ]
+        )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def schedule_manage_keyboard(
+    scope: str,
+    *,
+    has_group: bool,
+    has_personal: bool,
+    schedule_mode: str,
+) -> InlineKeyboardMarkup:
+    """Меню настройки выбранной области.
+
+    Для личного расписания набор зависит от того, есть ли уже свои слоты и
+    общее расписание: пока личного нет — предлагаем копию общего, после сброса
+    возвращаемся к общему. Для общего — правим пары и переключаем режим недели.
+    """
+    rows: list[list[InlineKeyboardButton]] = []
+
+    if scope == "personal":
+        if not has_personal and has_group:
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        text="📋 Скопировать из группы",
+                        callback_data="sched_copy",
+                    )
+                ]
+            )
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="✏️ Добавить / править пары",
+                    callback_data="sched_edit:personal",
+                )
+            ]
+        )
+        if has_personal:
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        text=(
+                            "↩️ Вернуться к расписанию группы"
+                            if has_group
+                            else "🗑 Удалить своё расписание"
+                        ),
+                        callback_data="sched_clear",
+                    )
+                ]
+            )
+    else:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="✏️ Добавить / править пары",
+                    callback_data="sched_edit:group",
+                )
+            ]
+        )
+        if schedule_mode == "biweekly":
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        text="🔄 Сменить чётность недели",
+                        callback_data=SCHEDULE_ENABLE_BIWEEKLY_CALLBACK,
+                    )
+                ]
+            )
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        text=SCHEDULE_ENABLE_WEEKLY_BUTTON_TEXT,
+                        callback_data=SCHEDULE_ENABLE_WEEKLY_CALLBACK,
+                    )
+                ]
+            )
+        else:
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        text=SCHEDULE_ENABLE_BIWEEKLY_BUTTON_TEXT,
+                        callback_data=SCHEDULE_ENABLE_BIWEEKLY_CALLBACK,
+                    )
+                ]
+            )
+
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text="◀️ Назад",
+                callback_data=SCHEDULE_BACK_TO_VIEW_CALLBACK,
+            )
+        ]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def schedule_edit_weekdays_keyboard(scope: str) -> InlineKeyboardMarkup:
+    """Выбор дня для правки пар выбранной области."""
     rows: list[list[InlineKeyboardButton]] = []
     for index, short_name in enumerate(WEEKDAY_SHORT_NAMES):
         if index % 4 == 0:
@@ -81,14 +266,14 @@ def schedule_weekday_keyboard() -> InlineKeyboardMarkup:
         rows[-1].append(
             InlineKeyboardButton(
                 text=short_name,
-                callback_data=f"sched_day:{index}",
+                callback_data=f"sched_eday:{scope}:{index}",
             )
         )
     rows.append(
         [
             InlineKeyboardButton(
-                text="❌ Отмена",
-                callback_data="sched_add:cancel",
+                text="◀️ Назад",
+                callback_data=f"sched_cfg:{scope}",
             )
         ]
     )
@@ -139,29 +324,33 @@ def schedule_parity_keyboard() -> InlineKeyboardMarkup:
     )
 
 
-def schedule_week_type_keyboard() -> InlineKeyboardMarkup:
+def schedule_week_type_keyboard(
+    scope: str, weekday: int
+) -> InlineKeyboardMarkup:
     """Выбор типа недели для нового слота в режиме «две недели».
 
     Значения совпадают с `week_type` бэкенда; `every` — пара каждую неделю.
+    Область и день едут в `callback_data`, чтобы следующий шаг не зависел от
+    того, что успело сохраниться в FSM.
     """
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
                 InlineKeyboardButton(
                     text="Каждую неделю",
-                    callback_data="sched_wtype:every",
+                    callback_data=f"sched_wtype:{scope}:{weekday}:{WEEK_TYPE_EVERY}",
                 )
             ],
             [
                 InlineKeyboardButton(
                     text="Только нечётная",
-                    callback_data="sched_wtype:odd",
+                    callback_data=f"sched_wtype:{scope}:{weekday}:{WEEK_TYPE_ODD}",
                 )
             ],
             [
                 InlineKeyboardButton(
                     text="Только чётная",
-                    callback_data="sched_wtype:even",
+                    callback_data=f"sched_wtype:{scope}:{weekday}:{WEEK_TYPE_EVEN}",
                 )
             ],
             [
