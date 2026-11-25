@@ -220,13 +220,25 @@ def test_members_list_reflects_granted_permission(client) -> None:
     assert member["can_post"] is True
 
 
-def test_member_cannot_list_group_members(client) -> None:
+def test_member_can_list_group_members_but_cannot_change_them(client) -> None:
+    """Читать состав может любой участник, менять права — только владелец."""
     group = _create_group(client, 1001)
     _join(client, group["invite_code"], 1002, "Пётр")
 
     response = client.get("/groups/members", params={"telegram_user_id": 1002})
 
-    assert response.status_code == 403
+    assert response.status_code == 200, response.text
+    assert {item["telegram_user_id"] for item in response.json()} == {1001, 1002}
+
+    denied = client.post(
+        "/groups/members/permission",
+        json={
+            "requester_telegram_user_id": 1002,
+            "target_telegram_user_id": 1001,
+            "can_post": True,
+        },
+    )
+    assert denied.status_code == 403
 
 
 def test_members_list_without_group_returns_404(client) -> None:

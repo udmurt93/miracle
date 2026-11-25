@@ -882,6 +882,51 @@ def test_schedule_prompt_mentions_mode_and_week_type_markers() -> None:
     assert "знаменатель" in biweekly_prompt
 
 
+def test_schedule_text_fixed_weekday_forces_prompt_and_slots() -> None:
+    """Шаг 19: день задан ботом — промпт называет день, а слоты получают его."""
+    payload = json.dumps(
+        {
+            "slots": [
+                {"weekday": 5, "subject": " математика ", "week_type": "every"},
+                {"weekday": 3, "subject": "физика", "week_type": "even"},
+            ]
+        }
+    )
+    client = _FakeClient(payload)
+
+    result = parse_schedule_text(
+        "Математика, физика (чёт)",
+        schedule_mode="biweekly",
+        client=client,
+        fixed_weekday=0,
+    )
+
+    prompt = client.models.calls[0]["config"].system_instruction
+    assert "Понедельник" in prompt
+    assert "строго на конкретный день" in prompt
+    # День из ответа модели (5 и 3) игнорируется: код выставляет понедельник.
+    assert [(s.weekday, s.subject, s.week_type) for s in result.slots] == [
+        (0, "Математика", "every"),
+        (0, "Физика", "even"),
+    ]
+
+
+def test_schedule_normalize_fixed_weekday_keeps_dedup_and_weekly_rule() -> None:
+    parsed = ParsedSchedule(
+        slots=[
+            ParsedScheduleSlot(weekday=2, subject="Математика", week_type="odd"),
+            ParsedScheduleSlot(weekday=4, subject="математика", week_type="odd"),
+        ]
+    )
+
+    result = parser._normalize_parsed_schedule(parsed, "weekly", fixed_weekday=2)
+
+    # День принудительно = 2, weekly превращает odd в every, дубль схлопнут.
+    assert [(s.weekday, s.subject, s.week_type) for s in result.slots] == [
+        (2, "Математика", "every")
+    ]
+
+
 def test_schedule_drops_duplicates_and_blank_subjects() -> None:
     payload = json.dumps(
         {

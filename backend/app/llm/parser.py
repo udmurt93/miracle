@@ -67,6 +67,18 @@ WEEK_TYPE_ODD = "odd"
 WEEK_TYPE_EVEN = "even"
 ALLOWED_WEEK_TYPES = (WEEK_TYPE_EVERY, WEEK_TYPE_ODD, WEEK_TYPE_EVEN)
 
+# Названия дней недели для промпта быстрого заполнения дня (Шаг 19).
+# Индекс совпадает с `weekday`: 0 = понедельник … 6 = воскресенье.
+WEEKDAY_NAMES = (
+    "Понедельник",
+    "Вторник",
+    "Среда",
+    "Четверг",
+    "Пятница",
+    "Суббота",
+    "Воскресенье",
+)
+
 # Что google-genai умеет принимать как изображение.
 SUPPORTED_IMAGE_MIME_TYPES = ("image/jpeg", "image/png", "image/webp")
 
@@ -685,8 +697,18 @@ def match_homework_subjects(
 
 # --- Расписание: текст, таблицы, изображения -------------------------------
 
-def _build_schedule_prompt(known_subjects: list[str], schedule_mode: str) -> str:
-    """Системный промпт разбора расписания (текст, таблица или фото)."""
+def _build_schedule_prompt(
+    known_subjects: list[str],
+    schedule_mode: str,
+    fixed_weekday: int | None = None,
+) -> str:
+    """Системный промпт разбора расписания (текст, таблица или фото).
+
+    `fixed_weekday` (Шаг 19) — режим быстрого заполнения одного дня: бот уже
+    знает, какой это день, и просит модель извлечь ВСЕ предметы из сообщения
+    без поиска названия дня. День недели всё равно выставляется кодом после
+    разбора (`_normalize_parsed_schedule`), чтобы модель не «придумала» другой.
+    """
     subjects_text = ", ".join(known_subjects) if known_subjects else "(список пуст)"
     if schedule_mode == SCHEDULE_MODE_BIWEEKLY:
         mode_rule = (
@@ -700,6 +722,22 @@ def _build_schedule_prompt(known_subjects: list[str], schedule_mode: str) -> str
             "week_type='every', даже если во входе упомянуты чётность недели "
             "или числитель/знаменатель."
         )
+
+    day_rule = ""
+    if fixed_weekday is not None and 0 <= fixed_weekday < len(WEEKDAY_NAMES):
+        day_name = WEEKDAY_NAMES[fixed_weekday]
+        day_rule = (
+            f"Пользователь заполняет расписание строго на конкретный день "
+            f"недели: {day_name} (weekday={fixed_weekday}). Название дня в "
+            "сообщении может отсутствовать — это нормально. Извлеки ВСЕ "
+            "предметы из сообщения (через запятую, с новой строки, списком, "
+            "с временем или номерами пар) и для каждого предмета верни "
+            "weekday="
+            f"{fixed_weekday}. Тип недели (week_type) по-прежнему определяй "
+            "по пометкам чётности: 'odd' — нечётная, 'even' — чётная, без "
+            "пометки — 'every'. Не добавляй дни и пары, которых нет во входе. "
+        )
+
     return (
         "Ты помощник, который извлекает расписание занятий из текста, таблицы "
         "или изображения и возвращает список пар. Для каждой пары нужны три "
@@ -717,6 +755,7 @@ def _build_schedule_prompt(known_subjects: list[str], schedule_mode: str) -> str
         "('матан' — это 'Математика', а не 'Математический анализ') и не "
         "объединяй разные предметы. Если предмета в списке нет — это "
         "нормально, верни его в разумной короткой форме. "
+        f"{day_rule}"
         f"{mode_rule} "
         "Не выдумывай пары: бери только то, что есть во входе. Если во входе "
         "нет ни одного предмета или ни одного дня недели — верни пустой "
@@ -746,13 +785,18 @@ def _canonical_subject(name: str) -> str:
 
 
 def _normalize_parsed_schedule(
-    parsed: ParsedSchedule, schedule_mode: str
+    parsed: ParsedSchedule,
+    schedule_mode: str,
+    fixed_weekday: int | None = None,
 ) -> ParsedSchedule:
     """Привести ответ модели к виду, который можно писать в расписание.
 
     Гарантии кодом, а не только промптом:
     - слоты с пустым предметом и день вне 0..6 отбрасываются;
     - имя предмета канонизируется (trim + заглавная первая буква);
+    - при `fixed_weekday` (Шаг 19) день недели принудительно выставляется
+      кодом: пользователь заполняет конкретный день, и галлюцинация модели
+      не должна перенести пару на другой день;
     - в режиме `weekly` week_type принудительно становится 'every': иначе
       бэкенд 13.2 всё равно ответит 400 на odd/even, и весь импорт упадёт;
     - полные дубликаты (weekday, предмет, week_type) схлопываются с
@@ -761,11 +805,18 @@ def _normalize_parsed_schedule(
     slots: list[ParsedScheduleSlot] = []
     seen: set[tuple[int, str, str]] = set()
 
+    forced_weekday = (
+        fixed_weekday
+        if fixed_weekday is not None and 0 <= fixed_weekday <= 6
+        else None
+    )
+
     for slot in parsed.slots:
         subject = _canonical_subject(slot.subject)
         if not subject:
             continue
-        if not 0 <= slot.weekday <= 6:
+        weekday = forced_weekday if forced_weekday is not None else slot.weekday
+        if not 0 <= weekday <= 6:
             continue
         week_type = (
             slot.week_type
@@ -775,13 +826,13 @@ def _normalize_parsed_schedule(
         if schedule_mode == SCHEDULE_MODE_WEEKLY:
             week_type = WEEK_TYPE_EVERY
 
-        key = (slot.weekday, subject, week_type)
+        key = (weekday, subject, week_type)
         if key in seen:
             continue
         seen.add(key)
         slots.append(
             ParsedScheduleSlot(
-                weekday=slot.weekday, subject=subject, week_type=week_type
+                weekday=weekday, subject=subject, week_type=week_type
             )
         )
 
@@ -794,11 +845,16 @@ def parse_schedule_text(
     schedule_mode: str = SCHEDULE_MODE_WEEKLY,
     client: genai.Client | None = None,
     model: str | None = None,
+    fixed_weekday: int | None = None,
 ) -> ParsedSchedule:
     """Разобрать расписание из свободного текста или текста таблицы.
 
     Пустой текст — пустой результат без вызова LLM: просить модель разобрать
     ничего не значит, а платный вызов тратится.
+
+    `fixed_weekday` (Шаг 19) — быстрое заполнение конкретного дня из бота:
+    все извлечённые предметы получают этот день недели (промпт просит модель
+    вернуть его же, а нормализация выставляет день кодом).
     """
     if not raw_text or not raw_text.strip():
         return ParsedSchedule(slots=[])
@@ -810,12 +866,14 @@ def parse_schedule_text(
         client,
         contents=raw_text,
         system_instruction=_build_schedule_prompt(
-            known_subjects or [], schedule_mode
+            known_subjects or [], schedule_mode, fixed_weekday=fixed_weekday
         ),
         response_schema=ParsedSchedule,
         model=model,
     )
-    return _normalize_parsed_schedule(parsed, schedule_mode)
+    return _normalize_parsed_schedule(
+        parsed, schedule_mode, fixed_weekday=fixed_weekday
+    )
 
 
 def _prepare_image_for_llm(image_bytes: bytes, mime_type: str) -> tuple[bytes, str]:

@@ -201,6 +201,10 @@ class ScheduleDraftRequest(BaseModel):
 
     telegram_user_id: int | None = None
     scope: ScheduleEditScope = "group"
+    # Быстрое заполнение одного дня (Шаг 19): пользователь уже выбрал день в
+    # боте, поэтому день недели принудительно выставляется кодом после разбора,
+    # а не берётся из вольного текста (модель могла его не упомянуть).
+    fixed_weekday: int | None = Field(default=None, ge=0, le=6)
     raw_text: str | None = None
     file_base64: str | None = None
     filename: str | None = None

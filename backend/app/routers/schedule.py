@@ -360,6 +360,7 @@ def _parse_schedule_source(
             payload.raw_text,
             known_subjects=known_subjects,
             schedule_mode=group.schedule_mode,
+            fixed_weekday=payload.fixed_weekday,
         )
 
     data = _decode_file_base64(payload)
@@ -437,6 +438,7 @@ def _parse_schedule_source(
             text,
             known_subjects=known_subjects,
             schedule_mode=group.schedule_mode,
+            fixed_weekday=payload.fixed_weekday,
         )
 
     if table_extension == ".xls":

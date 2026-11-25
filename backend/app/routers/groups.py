@@ -211,17 +211,21 @@ def list_group_members_endpoint(
     session: Session = Depends(get_db),
     bearer_id: BearerUserId = None,
 ) -> list[MemberOut]:
-    """Состав группы: виден только её владельцу.
+    """Состав группы: виден любому участнику (Шаг 19).
 
-    404 — если запросившего нет в базе или он не состоит в группе;
-    403 — если он не владелец своей группы.
+    404 — если запросившего нет в базе или он не состоит в группе.
+    Менять права по-прежнему может только владелец (`/groups/members/permission`
+    и `/groups/policy`), а читать состав нужно всем: объединённый экран
+    «👥 Группа» в боте показывает участников и обычным участникам.
     """
     telegram_user_id = resolve_telegram_user_id(telegram_user_id, bearer_id)
     requester = _get_user_or_404(session, telegram_user_id)
     if requester.group_id is None:
         raise HTTPException(status_code=404, detail="User is not in a group")
 
-    group = _require_owner(session, requester)
+    group = session.get(Group, requester.group_id)
+    if group is None:
+        raise HTTPException(status_code=404, detail="User is not in a group")
     return [
         MemberOut(
             telegram_user_id=member.telegram_user_id,

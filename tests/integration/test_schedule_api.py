@@ -650,7 +650,13 @@ def test_draft_from_text_marks_new_subjects_and_writes_nothing(
     _add_entry(client, 1001, weekday=0, subject="Математика")
     before = _schedule_counts(session_factory)
 
-    def fake(raw_text, known_subjects=None, schedule_mode="weekly", client=None):
+    def fake(
+        raw_text,
+        known_subjects=None,
+        schedule_mode="weekly",
+        client=None,
+        fixed_weekday=None,
+    ):
         assert raw_text == "пн математика, ср информатика"
         assert known_subjects == ["Математика"]
         assert schedule_mode == "weekly"
@@ -672,13 +678,49 @@ def test_draft_from_text_marks_new_subjects_and_writes_nothing(
     assert _schedule_counts(session_factory) == before == (1, 1)
 
 
+def test_draft_fixed_weekday_is_passed_to_parser(client, monkeypatch) -> None:
+    """Шаг 19: день из быстрого заполнения уходит в парсер и остаётся в слотах."""
+    _create_group(client, 1001)
+    seen: list[int | None] = []
+
+    def fake(
+        raw_text,
+        known_subjects=None,
+        schedule_mode="weekly",
+        client=None,
+        fixed_weekday=None,
+    ):
+        seen.append(fixed_weekday)
+        assert raw_text == "Математика, физика"
+        return _parsed((2, "Математика", "every"), (2, "Физика", "every"))
+
+    monkeypatch.setattr(schedule_router, "parse_schedule_text", fake)
+
+    response = _draft(
+        client, 1001, raw_text="Математика, физика", fixed_weekday=2
+    )
+
+    assert response.status_code == 200, response.text
+    assert seen == [2]
+    assert [(slot["weekday"], slot["subject"]) for slot in response.json()["slots"]] == [
+        (2, "Математика"),
+        (2, "Физика"),
+    ]
+
+
 def test_draft_from_csv_and_xlsx_extracts_table_text_then_parses(
     client, monkeypatch
 ) -> None:
     _create_group(client, 1001)
     seen: list[str] = []
 
-    def fake(raw_text, known_subjects=None, schedule_mode="weekly", client=None):
+    def fake(
+        raw_text,
+        known_subjects=None,
+        schedule_mode="weekly",
+        client=None,
+        fixed_weekday=None,
+    ):
         seen.append(raw_text)
         return _parsed((0, "Математика", "every"))
 
@@ -792,7 +834,13 @@ def test_draft_accepts_cp1251_csv_with_semicolons_and_uneven_rows(
     _create_group(client, 1001)
     seen: list[str] = []
 
-    def fake(raw_text, known_subjects=None, schedule_mode="weekly", client=None):
+    def fake(
+        raw_text,
+        known_subjects=None,
+        schedule_mode="weekly",
+        client=None,
+        fixed_weekday=None,
+    ):
         seen.append(raw_text)
         return _parsed((0, "Математика", "every"))
 
@@ -823,7 +871,13 @@ def test_draft_detects_csv_by_mime_when_filename_has_no_extension(
     _create_group(client, 1001)
     seen: list[str] = []
 
-    def fake(raw_text, known_subjects=None, schedule_mode="weekly", client=None):
+    def fake(
+        raw_text,
+        known_subjects=None,
+        schedule_mode="weekly",
+        client=None,
+        fixed_weekday=None,
+    ):
         seen.append(raw_text)
         return _parsed((1, "Физика", "every"))
 
@@ -846,7 +900,13 @@ def test_draft_from_xlsx_with_merged_cells(client, monkeypatch) -> None:
     _create_group(client, 1001)
     seen: list[str] = []
 
-    def fake(raw_text, known_subjects=None, schedule_mode="weekly", client=None):
+    def fake(
+        raw_text,
+        known_subjects=None,
+        schedule_mode="weekly",
+        client=None,
+        fixed_weekday=None,
+    ):
         seen.append(raw_text)
         return _parsed((0, "Математика", "every"))
 
