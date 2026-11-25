@@ -11,8 +11,11 @@ from __future__ import annotations
 import pytest
 from aiogram.fsm.storage.base import StorageKey
 
+from aiogram.types import ReplyKeyboardMarkup, ReplyKeyboardRemove
+
 from bot import api_client
 from bot.api_client import ApiError
+from bot.keyboards import MAIN_MENU_BUTTONS
 from tests.unit.conftest import feed_callback, feed_message
 
 
@@ -325,3 +328,83 @@ async def test_leave_cancel_does_not_call_backend(
 
     assert leave_calls == []
     assert "отменён" in session_fake.edits[-1]["text"]
+
+
+# --- нижнее меню (Шаг 19) ---
+
+
+def _menu_texts(markup: ReplyKeyboardMarkup) -> set[str]:
+    return {button.text for row in markup.keyboard for button in row}
+
+
+@pytest.mark.anyio
+async def test_start_with_group_shows_main_menu_keyboard(
+    dp, bot, session_fake, monkeypatch
+) -> None:
+    async def fake_register(*args, **kwargs) -> dict:
+        return {}
+
+    async def fake_get(*args, **kwargs) -> dict:
+        return STATUS
+
+    _patch(monkeypatch, register_user=fake_register, get_my_group=fake_get)
+
+    await feed_message(dp, bot, "/start", 1020)
+
+    markup = session_fake.sent[-1]["reply_markup"]
+    assert isinstance(markup, ReplyKeyboardMarkup)
+    assert _menu_texts(markup) == set(MAIN_MENU_BUTTONS)
+    assert markup.is_persistent is True
+    assert markup.resize_keyboard is True
+
+
+@pytest.mark.anyio
+async def test_create_group_sends_main_menu_after_inline_status(
+    dp, bot, session_fake, monkeypatch
+) -> None:
+    async def fake_create(*args, **kwargs) -> dict:
+        return STATUS
+
+    _patch(monkeypatch, create_group=fake_create)
+
+    await feed_callback(dp, bot, "onboarding:create", 1021)
+
+    # Статус с QR остаётся в изменённом сообщении, меню — новым сообщением.
+    assert _menu_texts(session_fake.sent[-1]["reply_markup"]) == set(
+        MAIN_MENU_BUTTONS
+    )
+
+
+@pytest.mark.anyio
+async def test_join_by_code_sends_main_menu(
+    dp, bot, session_fake, monkeypatch
+) -> None:
+    async def fake_join(*args, **kwargs) -> dict:
+        return STATUS
+
+    _patch(monkeypatch, join_group=fake_join)
+
+    await feed_callback(dp, bot, "onboarding:join", 1022)
+    await feed_message(dp, bot, "ABC1234", 1022)
+
+    assert _menu_texts(session_fake.sent[-1]["reply_markup"]) == set(
+        MAIN_MENU_BUTTONS
+    )
+
+
+@pytest.mark.anyio
+async def test_leave_confirm_removes_main_menu_keyboard(
+    dp, bot, session_fake, monkeypatch
+) -> None:
+    async def fake_get(*args, **kwargs) -> dict:
+        return STATUS
+
+    async def fake_leave(user_id: int) -> bool:
+        return True
+
+    _patch(monkeypatch, get_my_group=fake_get, leave_group=fake_leave)
+
+    await feed_message(dp, bot, "/leave", 1023)
+    await feed_callback(dp, bot, "leave:confirm", 1023)
+
+    assert isinstance(session_fake.sent[-1]["reply_markup"], ReplyKeyboardRemove)

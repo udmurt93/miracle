@@ -20,6 +20,8 @@ from bot.formatting import (
     SCHEDULE_SUBJECT_BUTTON_LIMIT,
     TEXT_LIMIT,
     format_deadline,
+    format_group_screen,
+    format_group_settings,
     format_homework_draft,
     format_homework_list,
     format_members,
@@ -1207,4 +1209,138 @@ def test_search_results_honour_limit() -> None:
     assert "3. задание 3" not in text
     assert "Показаны первые 2 из 4" in text
     assert len(keyboard.inline_keyboard) == 2
+
+
+
+# --- Шаг 19: экран группы, настройки и сортировка ---
+
+
+def _status(**overrides) -> dict:
+    status = {
+        "invite_code": "ABC1234",
+        "invite_link": "https://t.me/miracle_bot?start=join_ABC1234",
+        "posting_policy": "owner_only",
+        "is_owner": True,
+        "can_post": True,
+    }
+    status.update(overrides)
+    return status
+
+
+def test_group_screen_shows_invite_and_member_roles() -> None:
+    members = [
+        _member(1001, "Иван", is_owner=True, can_post=True),
+        _member(1002, "Пётр", can_post=True),
+        _member(1003, "Аня"),
+    ]
+
+    text, keyboard = format_group_screen(_status(), members, "miracle_bot")
+
+    assert "Код приглашения: <code>ABC1234</code>" in text
+    assert "https://t.me/miracle_bot?start=join_ABC1234" in text
+    assert "Политика публикации: публикует только владелец" in text
+    assert "<b>Участники (3):</b>" in text
+    assert "Иван — 👑 владелец" in text
+    assert "Пётр — ✏️ может добавлять ДЗ" in text
+    assert "Аня — участник" in text
+    assert _buttons(keyboard) == ["grp:qr", "grp:settings", "grp:leave"]
+
+
+def test_group_screen_member_has_no_settings_button() -> None:
+    members = [_member(1001, "Иван", is_owner=True, can_post=True)]
+
+    _, keyboard = format_group_screen(
+        _status(is_owner=False, can_post=False), members, "miracle_bot"
+    )
+
+    assert _buttons(keyboard) == ["grp:qr", "grp:leave"]
+
+
+def test_group_settings_lists_permissions_and_policy() -> None:
+    members = [
+        _member(1001, "Иван", is_owner=True, can_post=True),
+        _member(1002, "Пётр"),
+        _member(1003, "Аня", can_post=True),
+    ]
+
+    text, keyboard = format_group_settings(members, "owner_only")
+
+    assert "⚙️ <b>Настройки группы</b>" in text
+    assert "Новые участники сразу могут добавлять задания: нет" in text
+    assert "Пётр — участник" in text
+    assert _buttons(keyboard) == [
+        "sperm:1002:1",
+        "sperm:1003:0",
+        "spolicy:everyone",
+        "grp:back",
+    ]
+
+
+def test_homework_list_by_deadline_keeps_order_and_marks_overdue() -> None:
+    today = date(2026, 10, 10)
+    items = [
+        _item(1, "Математика", "№5", deadline="2026-10-01"),
+        _item(2, "Физика", "лаб 2", deadline="2026-10-12"),
+        _item(3, "История", "викторина"),
+    ]
+
+    text, keyboard = format_homework_list(
+        items,
+        100,
+        today=today,
+        show_archive_toggle=True,
+        sort_by="deadline",
+        show_sort_toggle=True,
+    )
+
+    lines = [line for line in text.splitlines() if line]
+    assert lines[0].startswith("1. <b>Математика</b> — №5 до 01.10")
+    assert "🔴 просрочено" in lines[0]
+    assert lines[1].startswith("2. <b>Физика</b> — лаб 2 до 12.10")
+    assert lines[2].startswith("3. <b>История</b> — викторина")
+    assert _buttons(keyboard)[-2] == "list:sort:subject:0"
+    assert _buttons(keyboard)[-1] == "list:archive:1:deadline"
+
+
+def test_homework_list_sort_toggle_switches_to_subject_grouping() -> None:
+    items = [
+        _item(1, "Математика", "№5", deadline="2026-10-01"),
+        _item(2, "Физика", "лаб 2"),
+    ]
+
+    text, keyboard = format_homework_list(
+        items,
+        100,
+        show_archive_toggle=True,
+        sort_by="subject",
+        show_sort_toggle=True,
+    )
+
+    assert text.splitlines()[0] == "<b>Математика</b>"
+    assert _buttons(keyboard)[-2] == "list:sort:deadline:0"
+
+
+def test_schedule_week_attaches_homework_to_subjects_once() -> None:
+    entries = [
+        _slot(1, 0, "Математика"),
+        _slot(2, 0, "Физика"),
+        _slot(3, 2, "Математика"),
+    ]
+    homework = [
+        _item(10, "Математика", "№5", deadline="2026-10-05"),
+        _item(11, "Математика", "реферат"),
+        _item(12, "История", "викторина"),
+    ]
+    # 2026-10-05 — понедельник.
+
+    text, _ = format_schedule_week(
+        entries, homework_items=homework, telegram_user_id=100
+    )
+
+    assert "└ №5" in text
+    assert "└ реферат" in text
+    assert "викторина" not in text
+    # У «Математики» два слота (Пн и Ср), но задания не дублируются.
+    assert text.count("№5") == 1
+    assert text.count("реферат") == 1
 

@@ -43,6 +43,10 @@ from bot.api_client import ApiError
 from bot.formatting import (
     PARITY_EVEN,
     PARITY_ODD,
+    SCHEDULE_DAY_FILL_ADDED_TEMPLATE,
+    SCHEDULE_DAY_FILL_EMPTY_TEXT,
+    SCHEDULE_DAY_FILL_PROMPT_BIWEEKLY,
+    SCHEDULE_DAY_FILL_PROMPT_WEEKLY,
     SCHEDULE_MODE_BIWEEKLY,
     SCHEDULE_MODE_WEEKLY,
     SCHEDULE_NAV_TODAY,
@@ -59,6 +63,7 @@ from bot.formatting import (
     format_schedule_empty,
 )
 from bot.keyboards import (
+    MAIN_MENU_BUTTONS,
     empty_keyboard,
     onboarding_keyboard,
     schedule_cancel_keyboard,
@@ -80,7 +85,6 @@ SERVICE_UNAVAILABLE_TEXT = "Сервис временно недоступен, 
 GENERIC_ERROR_TEXT = "Что-то пошло не так. Попробуйте позже."
 NOT_IN_GROUP_TEXT = "Вы ещё не в группе."
 OWNER_ONLY_TEXT = "Только для владельца"
-SUBJECT_PROMPT_TEMPLATE = "День: {day}. Напишите название предмета:"
 SUBJECT_PROMPT_WITH_TYPE_TEMPLATE = (
     "День: {day} ({week_type}). Напишите название предмета:"
 )
@@ -94,7 +98,6 @@ PARITY_PROMPT_TEXT = "Какая неделя идёт сейчас?"
 MODE_UPDATED_TEXT = "Режим обновлён"
 WEEKLY_MODE_TEXT = "Включён режим одной недели"
 SUBJECT_EMPTY_TEXT = "Название предмета не может быть пустым. Напишите ещё раз:"
-ENTRY_ADDED_TEXT = "Предмет добавлен в расписание."
 ENTRY_DELETED_TEXT = "Удалено"
 ENTRY_NOT_FOUND_TEXT = "Запись не найдена"
 ADD_CANCELLED_TEXT = "Добавление отменено."
@@ -200,8 +203,10 @@ VIEW_OFFSETS = {
 
 
 async def _is_not_command(message: Message) -> bool:
-    """Пропустить дальше только название предмета, а не команду (/schedule)."""
-    text = (message.text or "").lstrip()
+    """Пропустить дальше только название предмета, а не команду и не меню."""
+    text = (message.text or "").strip()
+    if text in MAIN_MENU_BUTTONS:
+        return False
     return not text.startswith("/")
 
 
@@ -308,9 +313,15 @@ async def _render_day_view(
 async def _render_week_view(
     telegram_user_id: int, group: dict
 ) -> tuple[str, InlineKeyboardMarkup] | None:
-    """Собрать недельный просмотр эффективного расписания."""
+    """Собрать недельный просмотр: слоты + активные задания у своих пар.
+
+    Задания берём только актуальные (`include_archived=False`): архив нужен в
+    `/list`, а в расписании он бы мешал. Привязка — по дню недели срока (или
+    по предмету, если срок не указан) без дублей на нескольких днях.
+    """
     entries = await api_client.list_schedule(telegram_user_id, scope="effective")
-    if entries is None:
+    items = await api_client.list_homework(telegram_user_id, include_archived=False)
+    if entries is None or items is None:
         return None
     return format_schedule(
         entries,
@@ -318,6 +329,8 @@ async def _render_week_view(
         schedule_mode=_group_schedule_mode(group),
         current_week_parity=_group_week_parity(group),
         active=SCHEDULE_NAV_WEEK,
+        homework_items=items,
+        telegram_user_id=telegram_user_id,
     )
 
 
@@ -780,29 +793,26 @@ async def handle_add_start(callback: CallbackQuery, state: FSMContext) -> None:
         await callback.answer(OWNER_ONLY_TEXT, show_alert=True)
         return
 
-    # Режим запоминаем на входе: от него зависит, спросить ли тип недели.
+    # Режим запоминаем на входе: от него зависит подсказка про чётность.
     schedule_mode = _group_schedule_mode(group)
-    await state.update_data(scope=scope, weekday=weekday, schedule_mode=schedule_mode)
+    await state.update_data(
+        scope=scope,
+        weekday=weekday,
+        schedule_mode=schedule_mode,
+        week_type=None,
+    )
 
-    if schedule_mode == SCHEDULE_MODE_BIWEEKLY:
-        # Тип недели — отдельный шаг: без него «физра по чётным» неотличима от
-        # обычной пары. Состояние ставим, чтобы свободный текст на этом шаге
-        # не ушёл в разбор ДЗ.
-        await state.update_data(week_type=None)
-        await state.set_state(ScheduleStates.waiting_for_week_type)
-        await callback.message.edit_text(
-            WEEK_TYPE_PROMPT_TEMPLATE.format(day=WEEKDAY_NAMES[weekday]),
-            reply_markup=schedule_week_type_keyboard(scope, weekday),
-        )
-        await callback.answer()
-        return
-
-    # В одну неделю тип всегда every: odd/even бэкенд отклонил бы с 400.
-    await state.update_data(week_type=WEEK_TYPE_EVERY)
+    # Шаг 19: пары вводятся сразу списком, без промежуточного выбора чётности
+    # для каждой пары. В режиме «две недели» чётность пишется в тексте
+    # («физика (чёт)»), её извлекает LLM при разборе.
+    prompt = (
+        SCHEDULE_DAY_FILL_PROMPT_BIWEEKLY
+        if schedule_mode == SCHEDULE_MODE_BIWEEKLY
+        else SCHEDULE_DAY_FILL_PROMPT_WEEKLY
+    ).format(day=WEEKDAY_NAMES[weekday])
     await state.set_state(ScheduleStates.waiting_for_subject)
     await callback.message.edit_text(
-        SUBJECT_PROMPT_TEMPLATE.format(day=WEEKDAY_NAMES[weekday]),
-        reply_markup=schedule_cancel_keyboard(),
+        prompt, reply_markup=schedule_cancel_keyboard()
     )
     await callback.answer()
 
@@ -865,6 +875,134 @@ async def handle_week_type_step_text(message: Message, state: FSMContext) -> Non
     )
 
 
+async def _render_day_edit(
+    telegram_user_id: int, scope: str, weekday: int
+) -> tuple[str, InlineKeyboardMarkup] | None:
+    """Перечитать область и собрать экран правки дня; None — нет группы."""
+    group = await _load_group(telegram_user_id)
+    if group is None:
+        return None
+    entries = await api_client.list_schedule(telegram_user_id, scope=scope)
+    if entries is None:
+        return None
+    return format_schedule_day_edit(
+        entries,
+        weekday=weekday,
+        scope=scope,
+        schedule_mode=_group_schedule_mode(group),
+    )
+
+
+# Маркеры чётности в тексте: если они есть, это уже список пар, а не одно
+# название предмета — ручной fallback при недоступном LLM такому тексту не
+# поможет (чётность нужно разобрать).
+PARITY_TEXT_MARKERS = (
+    "чёт",
+    "чет",
+    "нечёт",
+    "нечет",
+    "числ",
+    "знам",
+)
+
+
+def _looks_like_single_subject(text: str) -> bool:
+    """Похоже ли сообщение на одно простое название предмета (Шаг 19).
+
+    Проверка для graceful fallback: если LLM недоступна, но пользователь
+    вводит «Физика», пару можно сохранить напрямую (`week_type=every`).
+    Одна строка без `,`/`;` и без пометок чётности — безопасный случай.
+    """
+    stripped = (text or "").strip()
+    if not stripped or "\n" in stripped:
+        return False
+    if "," in stripped or ";" in stripped:
+        return False
+    lowered = stripped.casefold()
+    return not any(marker in lowered for marker in PARITY_TEXT_MARKERS)
+
+
+async def _finish_day_fill(
+    message: Message,
+    scope: str,
+    weekday: int,
+    count: int,
+) -> None:
+    """Подтвердить добавление и перерисовать экран того же дня.
+
+    Если перечитать день не удалось, пользователь всё равно узнает, что пары
+    сохранены: подтверждение важнее картинки.
+    """
+    confirmation = SCHEDULE_DAY_FILL_ADDED_TEMPLATE.format(count=count)
+    try:
+        rendered = await _render_day_edit(message.from_user.id, scope, weekday)
+    except ApiError as error:
+        _log_api_error(error, "list_schedule")
+        await message.answer(confirmation)
+        return
+    except (httpx.ConnectError, httpx.TimeoutException) as error:
+        logger.warning("Backend unavailable on list_schedule: %s", error)
+        await message.answer(confirmation)
+        return
+
+    if rendered is None:
+        await message.answer(confirmation)
+        return
+
+    text_out, keyboard = rendered
+    await message.answer(
+        f"{confirmation}\n\n{text_out}",
+        parse_mode="HTML",
+        reply_markup=keyboard,
+    )
+
+
+async def _fallback_single_subject(
+    message: Message,
+    state: FSMContext,
+    scope: str,
+    weekday: int,
+    text: str,
+) -> None:
+    """Сохранить одну пару без LLM, если сервис распознавания недоступен.
+
+    Работает только для явно одиночного названия предмета: список пар без
+    разбора сохранить нельзя (неизвестно, где чей предмет и чётность).
+    """
+    if not _looks_like_single_subject(text):
+        # Состояние оставляем: пользователь может повторить ввод позже.
+        await message.answer(SCHEDULE_IMPORT_UNAVAILABLE_TEXT)
+        return
+
+    try:
+        await api_client.add_schedule_entry(
+            message.from_user.id,
+            weekday,
+            text,
+            week_type=WEEK_TYPE_EVERY,
+            scope=scope,
+        )
+    except ApiError as error:
+        _log_api_error(error, "add_schedule_entry")
+        if error.status_code == 400:
+            await message.answer(SUBJECT_EMPTY_TEXT)
+            return
+        await state.clear()
+        if error.status_code == 403:
+            await message.answer(OWNER_ONLY_TEXT)
+        else:
+            await message.answer(_error_text(error))
+        return
+    except (httpx.ConnectError, httpx.TimeoutException) as error:
+        logger.warning("Backend unavailable on add_schedule_entry: %s", error)
+        await state.clear()
+        await message.answer(SERVICE_UNAVAILABLE_TEXT)
+        return
+
+    await state.clear()
+    await _finish_day_fill(message, scope, weekday, count=1)
+
+
 @router.message(
     F.chat.type == ChatType.PRIVATE,
     StateFilter(ScheduleStates.waiting_for_subject),
@@ -872,7 +1010,13 @@ async def handle_week_type_step_text(message: Message, state: FSMContext) -> Non
     _is_not_command,
 )
 async def handle_subject_text(message: Message, state: FSMContext) -> None:
-    """Название предмета: добавить слот и показать тот же день в правке."""
+    """Пары одного дня одним сообщением: разбор LLM → сохранение → перерисовка.
+
+    Пользователь уже выбрал день (`fixed_weekday`), поэтому разбору не нужно
+    искать день недели: бэкенд извлекает все предметы и принудительно ставит
+    выбранный день. Подтверждения «дополнить/заменить» здесь нет: добавление
+    по кнопке всегда дополняет день (`replace=False`).
+    """
     text = (message.text or "").strip()
     if not text:
         # Состояние не сбрасываем: пусть повторит ввод.
@@ -893,66 +1037,79 @@ async def handle_subject_text(message: Message, state: FSMContext) -> None:
         await message.answer(MISSING_WEEKDAY_TEXT)
         return
 
-    # В режиме одной недели тип всегда every: значение кладётся ещё на шаге
-    # выбора дня, здесь остаётся только дефолт для старых состояний.
-    week_type = data.get("week_type") or WEEK_TYPE_EVERY
-
+    await message.bot.send_chat_action(message.chat.id, ChatAction.TYPING)
     try:
-        await api_client.add_schedule_entry(
+        draft = await api_client.draft_schedule(
             message.from_user.id,
-            weekday,
-            text,
-            week_type=week_type,
             scope=scope,
+            raw_text=text,
+            fixed_weekday=weekday,
         )
     except ApiError as error:
-        _log_api_error(error, "add_schedule_entry")
-        if error.status_code == 400:
-            # Имя из одних пробелов: бэкенд не считает его предметом. Просим
-            # ввести заново, состояние и выбранный день сохраняем.
-            await message.answer(SUBJECT_EMPTY_TEXT)
+        if error.status_code in (502, 503):
+            # Распознавание недоступно — одиночный предмет можно сохранить
+            # напрямую, список пар без LLM не разобрать.
+            _log_api_error(error, "draft_schedule")
+            await _fallback_single_subject(message, state, scope, weekday, text)
             return
+        if error.status_code == 400:
+            # Источник не разобрался (пустой/битый текст): остаёмся в состоянии.
+            await message.answer(SCHEDULE_DAY_FILL_EMPTY_TEXT)
+            return
+        _log_api_error(error, "draft_schedule")
         await state.clear()
         if error.status_code == 403:
             await message.answer(OWNER_ONLY_TEXT)
+        elif error.status_code == 404:
+            await message.answer(NOT_IN_GROUP_TEXT, reply_markup=onboarding_keyboard())
         else:
             await message.answer(_error_text(error))
         return
     except (httpx.ConnectError, httpx.TimeoutException) as error:
-        logger.warning("Backend unavailable on add_schedule_entry: %s", error)
-        await state.clear()
+        logger.warning("Backend unavailable on draft_schedule: %s", error)
+        await _fallback_single_subject(message, state, scope, weekday, text)
+        return
+
+    slots = [
+        {
+            "weekday": slot.get("weekday"),
+            "subject": slot.get("subject"),
+            "week_type": slot.get("week_type") or WEEK_TYPE_EVERY,
+        }
+        for slot in draft.get("slots") or []
+    ]
+    if not slots:
+        # Ничего не распознано — остаёмся в waiting_for_subject.
+        await message.answer(SCHEDULE_DAY_FILL_EMPTY_TEXT)
+        return
+
+    try:
+        await api_client.bulk_save_schedule(
+            message.from_user.id,
+            slots,
+            scope=scope,
+            replace=False,
+        )
+    except ApiError as error:
+        _log_api_error(error, "bulk_save_schedule")
+        if error.status_code == 403:
+            await state.clear()
+            await message.answer(OWNER_ONLY_TEXT)
+            return
+        if error.status_code == 404:
+            await state.clear()
+            await message.answer(NOT_IN_GROUP_TEXT, reply_markup=onboarding_keyboard())
+            return
+        # Состояние и выбранный день сохраняем: сохранение можно повторить.
+        await message.answer(_error_text(error))
+        return
+    except (httpx.ConnectError, httpx.TimeoutException) as error:
+        logger.warning("Backend unavailable on bulk_save_schedule: %s", error)
         await message.answer(SERVICE_UNAVAILABLE_TEXT)
         return
 
-    # Слот уже создан — дальше только обновляем картинку того же дня.
     await state.clear()
-    try:
-        group = await _load_group(message.from_user.id)
-        entries = await api_client.list_schedule(message.from_user.id, scope=scope)
-    except ApiError as error:
-        _log_api_error(error, "list_schedule")
-        await message.answer(ENTRY_ADDED_TEXT)
-        return
-    except (httpx.ConnectError, httpx.TimeoutException) as error:
-        logger.warning("Backend unavailable on list_schedule: %s", error)
-        await message.answer(ENTRY_ADDED_TEXT)
-        return
-
-    if group is None or entries is None:
-        await message.answer(ENTRY_ADDED_TEXT)
-        return
-
-    text_out, keyboard = format_schedule_day_edit(
-        entries,
-        weekday=weekday,
-        scope=scope,
-        schedule_mode=_group_schedule_mode(group),
-    )
-    await message.answer(
-        f"{ENTRY_ADDED_TEXT}\n\n{text_out}",
-        parse_mode="HTML",
-        reply_markup=keyboard,
-    )
+    await _finish_day_fill(message, scope, weekday, count=len(slots))
 
 
 # --- режим расписания (только владелец) ---

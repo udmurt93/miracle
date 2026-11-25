@@ -1,6 +1,11 @@
-"""Инлайн-клавиатуры бота."""
+"""Клавиатуры бота: инлайн-кнопки и постоянное нижнее меню."""
 
-from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+from aiogram.types import (
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    KeyboardButton,
+    ReplyKeyboardMarkup,
+)
 
 from bot.formatting import (
     SCHEDULE_ENABLE_BIWEEKLY_BUTTON_TEXT,
@@ -22,7 +27,31 @@ from bot.formatting import (
     WEEK_TYPE_ODD,
 )
 
+# Постоянная нижняя клавиатура (Шаг 19): разделы бота вместо слэш-команд.
+# Тексты кнопок — единственный контракт с хендлерами: по ним фильтруется
+# сообщение, поэтому они вынесены в константы, а не рассыпаны по коду.
+BTN_HOMEWORK = "📋 Задания"
+BTN_SCHEDULE = "📅 Расписание"
+BTN_SEARCH = "🔍 Поиск"
+BTN_GROUP = "👥 Группа"
+MAIN_MENU_BUTTONS = frozenset({BTN_HOMEWORK, BTN_SCHEDULE, BTN_SEARCH, BTN_GROUP})
 
+
+
+def main_menu_keyboard() -> ReplyKeyboardMarkup:
+    """Постоянное нижнее меню 2×2: задания, расписание, поиск, группа.
+
+    `is_persistent=True` держит клавиатуру открытой в Telegram, а
+    `resize_keyboard=True` не растягивает её на пол-экрана.
+    """
+    return ReplyKeyboardMarkup(
+        keyboard=[
+            [KeyboardButton(text=BTN_HOMEWORK), KeyboardButton(text=BTN_SCHEDULE)],
+            [KeyboardButton(text=BTN_SEARCH), KeyboardButton(text=BTN_GROUP)],
+        ],
+        resize_keyboard=True,
+        is_persistent=True,
+    )
 
 def onboarding_keyboard() -> InlineKeyboardMarkup:
     """Клавиатура онбординга: создать группу или присоединиться по коду."""
@@ -56,6 +85,40 @@ def group_keyboard() -> InlineKeyboardMarkup:
             ],
         ]
     )
+
+
+def group_screen_keyboard(is_owner: bool = False) -> InlineKeyboardMarkup:
+    """Кнопки объединённого экрана «👥 Группа» (Шаг 19).
+
+    QR-код и выход — всем участникам, настройки — только владельцу: экран
+    «⚙️ Настройки группы» управляет правами публикации.
+    """
+    rows = [
+        [
+            InlineKeyboardButton(
+                text="📱 QR-код приглашения",
+                callback_data="grp:qr",
+            )
+        ]
+    ]
+    if is_owner:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="⚙️ Настройки группы",
+                    callback_data="grp:settings",
+                )
+            ]
+        )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text="🚪 Выйти из группы",
+                callback_data="grp:leave",
+            )
+        ]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def leave_confirmation_keyboard() -> InlineKeyboardMarkup:

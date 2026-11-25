@@ -1,47 +1,302 @@
-"""Команда /group: статус группы, приглашение и QR-код.
+"""Экран «👥 Группа»: приглашение, состав и отдельные настройки (Шаг 19).
 
-Три способа пригласить участника:
-- код (`invite_code`, виден в статусе),
+Три способа пригласить участника живут на одном экране:
+- код (`invite_code`, виден в тексте),
 - deep-link `https://t.me/<bot>?start=join_<code>`,
 - QR-код этой же ссылки (PNG приходит из бэкенда).
+
+Основной экран (`/group`, кнопка `👥 Группа`) остаётся информационным: код,
+ссылка, политика публикации и состав группы с пометками ролей. Управление
+правами вынесено в `⚙️ Настройки группы` (`grp:settings`, только владелец),
+чтобы список участников не превращался в стену кнопок. `/members` со своей
+механикой `perm:`/`policy:` остаётся рабочим алиасом.
 """
 
 from __future__ import annotations
 
 import logging
 
+import httpx
 from aiogram import F, Router
+from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.filters import Command
-from aiogram.types import BufferedInputFile, CallbackQuery, Message
+from aiogram.fsm.context import FSMContext
+from aiogram.types import (
+    BufferedInputFile,
+    CallbackQuery,
+    InlineKeyboardMarkup,
+    Message,
+)
 
 from bot import api_client
 from bot.api_client import ApiError
-from bot.formatting import format_group_qr_caption, format_group_status
-from bot.keyboards import group_keyboard, onboarding_keyboard
+from bot.formatting import (
+    format_group_qr_caption,
+    format_group_screen,
+    format_group_settings,
+)
+from bot.keyboards import leave_confirmation_keyboard, onboarding_keyboard
 
 logger = logging.getLogger("miracle.bot.groups")
 
 router = Router(name="groups")
 
 NOT_IN_GROUP_TEXT = "Вы не в группе. Создайте её или присоединитесь по коду."
+SERVICE_UNAVAILABLE_TEXT = "Сервис временно недоступен, попробуйте через минуту."
+GENERIC_ERROR_TEXT = "Что-то пошло не так. Попробуйте позже."
+OWNER_ONLY_TEXT = "Настройки доступны только владельцу группы"
+PERMISSION_GRANTED_TEXT = "Владелец разрешил вам добавлять задания"
+PERMISSION_CHANGED_TEXT = "Право обновлено"
+POLICY_CHANGED_TEXT = "Политика обновлена"
+
+
+def _error_text(error: ApiError) -> str:
+    return SERVICE_UNAVAILABLE_TEXT if error.status_code >= 500 else GENERIC_ERROR_TEXT
+
+
+async def _load_screen(
+    telegram_user_id: int, bot_username: str
+) -> tuple[str, InlineKeyboardMarkup] | None:
+    """Собрать объединённый экран группы; None — пользователь не в группе.
+
+    `ApiError`/сетевые ошибки пробрасываются наружу: каждый хендлер показывает
+    их по-своему (сообщением или алертом).
+    """
+    status = await api_client.get_my_group(telegram_user_id)
+    if status is None:
+        return None
+    members = await api_client.list_members(telegram_user_id)
+    return format_group_screen(status, members or [], bot_username)
+
+
+async def _load_settings(
+    telegram_user_id: int,
+) -> tuple[dict, list[dict]] | None:
+    """Данные для экрана настроек: статус группы и её участники."""
+    status = await api_client.get_my_group(telegram_user_id)
+    if status is None:
+        return None
+    members = await api_client.list_members(telegram_user_id)
+    return status, members or []
+
+
+async def _edit(
+    callback: CallbackQuery, text: str, keyboard: InlineKeyboardMarkup
+) -> None:
+    """Перерисовать сообщение, не падая на идентичном тексте."""
+    try:
+        await callback.message.edit_text(
+            text, parse_mode="HTML", reply_markup=keyboard
+        )
+    except TelegramBadRequest as error:
+        if "message is not modified" not in str(error):
+            raise
+
+
+async def _notify_permission_granted(
+    callback: CallbackQuery, telegram_user_id: int
+) -> None:
+    """Сообщить участнику о выданном праве; ошибки отправки не критичны."""
+    try:
+        await callback.bot.send_message(telegram_user_id, PERMISSION_GRANTED_TEXT)
+    except TelegramAPIError as error:
+        logger.info("Cannot notify user %s: %s", telegram_user_id, error)
 
 
 @router.message(Command("group"))
 async def handle_group(message: Message, bot_username: str) -> None:
-    """Показать статус группы и кнопку QR-кода приглашения."""
-    status = await api_client.get_my_group(message.from_user.id)
-    if status is None:
+    """Показать объединённый экран группы: приглашение + участники."""
+    try:
+        rendered = await _load_screen(message.from_user.id, bot_username)
+    except ApiError as error:
+        logger.warning("Backend returned %s on /group: %s", error.status_code, error.detail)
+        await message.answer(_error_text(error))
+        return
+    except (httpx.ConnectError, httpx.TimeoutException) as error:
+        logger.warning("Backend unavailable on /group: %s", error)
+        await message.answer(SERVICE_UNAVAILABLE_TEXT)
+        return
+
+    if rendered is None:
         await message.answer(
             NOT_IN_GROUP_TEXT,
             reply_markup=onboarding_keyboard(),
         )
         return
 
-    await message.answer(
-        format_group_status(status, bot_username),
-        parse_mode="HTML",
-        reply_markup=group_keyboard(),
+    text, keyboard = rendered
+    await message.answer(text, parse_mode="HTML", reply_markup=keyboard)
+
+
+@router.callback_query(F.data == "grp:back")
+async def handle_group_back(callback: CallbackQuery, bot_username: str) -> None:
+    """Вернуться с настроек к объединённому экрану группы."""
+    await callback.answer()
+    try:
+        rendered = await _load_screen(callback.from_user.id, bot_username)
+    except ApiError as error:
+        await callback.answer(_error_text(error), show_alert=True)
+        return
+    except (httpx.ConnectError, httpx.TimeoutException) as error:
+        logger.warning("Backend unavailable on grp:back: %s", error)
+        await callback.answer(SERVICE_UNAVAILABLE_TEXT, show_alert=True)
+        return
+
+    if rendered is None:
+        await callback.answer(NOT_IN_GROUP_TEXT, show_alert=True)
+        return
+
+    await _edit(callback, *rendered)
+
+
+@router.callback_query(F.data == "grp:settings")
+async def handle_group_settings(callback: CallbackQuery, state: FSMContext) -> None:
+    """Открыть «⚙️ Настройки группы»: только владельцу."""
+    await state.clear()
+    try:
+        loaded = await _load_settings(callback.from_user.id)
+    except ApiError as error:
+        logger.warning(
+            "Backend returned %s on grp:settings: %s", error.status_code, error.detail
+        )
+        await callback.answer(_error_text(error), show_alert=True)
+        return
+    except (httpx.ConnectError, httpx.TimeoutException) as error:
+        logger.warning("Backend unavailable on grp:settings: %s", error)
+        await callback.answer(SERVICE_UNAVAILABLE_TEXT, show_alert=True)
+        return
+
+    if loaded is None:
+        await callback.answer(NOT_IN_GROUP_TEXT, show_alert=True)
+        return
+
+    status, members = loaded
+    if not status.get("is_owner"):
+        # Кнопки у участника нет, но нажатие могло остаться в истории чата.
+        await callback.answer(OWNER_ONLY_TEXT, show_alert=True)
+        return
+
+    text, keyboard = format_group_settings(members, status.get("posting_policy", ""))
+    await _edit(callback, text, keyboard)
+    await callback.answer()
+
+
+async def _refresh_settings(callback: CallbackQuery, toast: str | None) -> None:
+    """Перечитать участников и перерисовать экран настроек."""
+    try:
+        loaded = await _load_settings(callback.from_user.id)
+    except ApiError as error:
+        logger.warning(
+            "Backend returned %s on settings refresh: %s",
+            error.status_code,
+            error.detail,
+        )
+        await callback.answer(_error_text(error), show_alert=True)
+        return
+    except (httpx.ConnectError, httpx.TimeoutException) as error:
+        logger.warning("Backend unavailable on settings refresh: %s", error)
+        await callback.answer(SERVICE_UNAVAILABLE_TEXT, show_alert=True)
+        return
+
+    if loaded is None:
+        await callback.answer(NOT_IN_GROUP_TEXT, show_alert=True)
+        return
+
+    status, members = loaded
+    if toast is not None:
+        await callback.answer(toast)
+    else:
+        await callback.answer()
+    text, keyboard = format_group_settings(members, status.get("posting_policy", ""))
+    await _edit(callback, text, keyboard)
+
+
+@router.callback_query(F.data.startswith("sperm:"))
+async def handle_settings_permission(callback: CallbackQuery) -> None:
+    """Выдать/снять право публикации участнику из экрана настроек."""
+    parts = callback.data.split(":")
+    if len(parts) != 3:
+        await callback.answer(GENERIC_ERROR_TEXT, show_alert=True)
+        return
+    _, raw_user_id, raw_value = parts
+    target_id = int(raw_user_id)
+    can_post = raw_value == "1"
+
+    try:
+        await api_client.set_member_permission(
+            callback.from_user.id, target_id, can_post
+        )
+    except ApiError as error:
+        if error.status_code == 403:
+            await callback.answer(OWNER_ONLY_TEXT, show_alert=True)
+            return
+        logger.warning(
+            "Backend returned %s on set_member_permission: %s",
+            error.status_code,
+            error.detail,
+        )
+        await callback.answer("Не удалось изменить право", show_alert=True)
+        return
+    except (httpx.ConnectError, httpx.TimeoutException) as error:
+        logger.warning("Backend unavailable on set_member_permission: %s", error)
+        await callback.answer(SERVICE_UNAVAILABLE_TEXT, show_alert=True)
+        return
+
+    if can_post:
+        await _notify_permission_granted(callback, target_id)
+
+    await _refresh_settings(callback, PERMISSION_CHANGED_TEXT)
+
+
+@router.callback_query(F.data.startswith("spolicy:"))
+async def handle_settings_policy(callback: CallbackQuery) -> None:
+    """Сменить политику публикации для новых участников из настроек."""
+    policy = callback.data.split(":", 1)[1]
+
+    try:
+        await api_client.set_policy(callback.from_user.id, policy)
+    except ApiError as error:
+        if error.status_code == 403:
+            await callback.answer(OWNER_ONLY_TEXT, show_alert=True)
+            return
+        logger.warning(
+            "Backend returned %s on set_policy: %s", error.status_code, error.detail
+        )
+        await callback.answer("Не удалось изменить политику", show_alert=True)
+        return
+    except (httpx.ConnectError, httpx.TimeoutException) as error:
+        logger.warning("Backend unavailable on set_policy: %s", error)
+        await callback.answer(SERVICE_UNAVAILABLE_TEXT, show_alert=True)
+        return
+
+    await _refresh_settings(callback, POLICY_CHANGED_TEXT)
+
+
+@router.callback_query(F.data == "grp:leave")
+async def handle_group_leave_prompt(
+    callback: CallbackQuery, state: FSMContext
+) -> None:
+    """Спросить подтверждение выхода прямо с экрана группы."""
+    await state.clear()
+    try:
+        status = await api_client.get_my_group(callback.from_user.id)
+    except ApiError as error:
+        await callback.answer(_error_text(error), show_alert=True)
+        return
+    except (httpx.ConnectError, httpx.TimeoutException) as error:
+        logger.warning("Backend unavailable on grp:leave: %s", error)
+        await callback.answer(SERVICE_UNAVAILABLE_TEXT, show_alert=True)
+        return
+
+    if status is None:
+        await callback.answer(NOT_IN_GROUP_TEXT, show_alert=True)
+        return
+
+    await callback.message.answer(
+        f"Выйти из группы {status['invite_code']}?",
+        reply_markup=leave_confirmation_keyboard(),
     )
+    await callback.answer()
 
 
 @router.callback_query(F.data == "grp:qr")

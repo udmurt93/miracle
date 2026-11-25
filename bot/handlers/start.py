@@ -10,7 +10,7 @@ from __future__ import annotations
 from aiogram import F, Router
 from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.fsm.context import FSMContext
-from aiogram.types import CallbackQuery, Message
+from aiogram.types import CallbackQuery, Message, ReplyKeyboardRemove
 
 from bot import api_client
 from bot.api_client import ApiError
@@ -18,6 +18,7 @@ from bot.formatting import format_group_status
 from bot.keyboards import (
     group_keyboard,
     leave_confirmation_keyboard,
+    main_menu_keyboard,
     onboarding_keyboard,
 )
 from bot.states import OnboardingStates
@@ -37,11 +38,21 @@ def _parse_invite_arg(raw: str) -> str:
     return code.strip().upper()
 
 
+MENU_HINT_TEXT = "Меню с разделами — всегда внизу 👇"
+MENU_HIDDEN_TEXT = "Вы вышли из группы. Кнопки меню скрыты — /start начнёт заново."
+
+
 async def _show_status(message: Message, status: dict, bot_username: str) -> None:
+    """Статус группы + постоянное нижнее меню (Шаг 19).
+
+    В `/start`, после создания и после вступления inline-кнопки больше не
+    нужны: код, ссылка и QR доступны в разделе `👥 Группа`, а нижняя
+    клавиатура ведёт во все разделы без слэш-команд.
+    """
     await message.answer(
         format_group_status(status, bot_username),
         parse_mode="HTML",
-        reply_markup=group_keyboard(),
+        reply_markup=main_menu_keyboard(),
     )
 
 
@@ -113,6 +124,9 @@ async def handle_create_group(
                     + format_group_status(current, bot_username)
                 )
                 await callback.message.edit_text(text, parse_mode="HTML")
+                await callback.message.answer(
+                    MENU_HINT_TEXT, reply_markup=main_menu_keyboard()
+                )
                 await callback.answer()
                 return
         await callback.answer(str(error.detail), show_alert=True)
@@ -123,6 +137,9 @@ async def handle_create_group(
         parse_mode="HTML",
         reply_markup=group_keyboard(),
     )
+    # Инлайн-клавиатура к изменённому сообщению прикрепиться не может: нижнее
+    # меню отправляем отдельным сообщением, чтобы разделы были под рукой.
+    await callback.message.answer(MENU_HINT_TEXT, reply_markup=main_menu_keyboard())
     await callback.answer()
 
 
@@ -174,6 +191,11 @@ async def handle_leave_confirm(callback: CallbackQuery) -> None:
     left = await api_client.leave_group(callback.from_user.id)
     if left:
         await callback.message.edit_text("Вы вышли из группы.")
+        # Нижнее меню относится к разделу «в группе»: после выхода его надо
+        # убрать, иначе кнопки будут вести в пустоту до следующего /start.
+        await callback.message.answer(
+            MENU_HIDDEN_TEXT, reply_markup=ReplyKeyboardRemove()
+        )
     else:
         await callback.message.edit_text("Вы не в группе.")
     await callback.answer()

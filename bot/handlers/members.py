@@ -44,6 +44,13 @@ async def _render_members(
     if status is None:
         return None
 
+    # Бэкенд с Шага 19 отдаёт состав любому участнику (это нужно объединённому
+    # экрану «👥 Группа»), но `/members` остаётся экраном УПРАВЛЕНИЯ правами:
+    # участнику кнопки `perm:`/`policy:` недоступны, поэтому ему — тот же 403,
+    # что и раньше. Состав он видит в разделе «Группа».
+    if not status.get("is_owner"):
+        raise ApiError(403, "Only the group owner can do this")
+
     members = await api_client.list_members(telegram_user_id)
     if members is None:
         return None

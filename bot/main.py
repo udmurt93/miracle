@@ -11,6 +11,7 @@ from bot.handlers import errors as errors_handlers
 from bot.handlers import groups as groups_handlers
 from bot.handlers import homework as homework_handlers
 from bot.handlers import members as members_handlers
+from bot.handlers import menu as menu_handlers
 from bot.handlers import schedule as schedule_handlers
 from bot.handlers import start as start_handlers
 
@@ -27,6 +28,10 @@ dp = Dispatcher(storage=MemoryStorage())
 # конкурируют с обычными хендлерами за апдейты), но первым он идёт, чтобы его
 # обработчик рассматривался раньше прочих обработчиков ошибок.
 dp.include_router(errors_handlers.router)
+# Нижнее меню идёт первым среди текстовых хендлеров: нажатие его кнопки
+# сбрасывает любой FSM и открывает раздел, а не попадает в обработчик
+# состояния (например, в приём ДЗ).
+dp.include_router(menu_handlers.router)
 # Порядок важен: онбординг-команды перехватываются первыми, затем управление
 # группой, затем расписание, затем приём ДЗ (у него broad-хендлер свободного
 # текста).

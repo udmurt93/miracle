@@ -337,21 +337,29 @@ async def get_homework(telegram_user_id: int, homework_id: int) -> dict | None:
 
 
 async def list_homework(
-    telegram_user_id: int, include_archived: bool = False
+    telegram_user_id: int,
+    include_archived: bool = False,
+    sort_by: str | None = None,
 ) -> list[dict] | None:
     """GET /homework — список ДЗ группы; None, если юзер ещё не в группе.
 
     Без `include_archived` бэкенд сам скрывает архив (просрочка больше 7 дней),
     поэтому флаг передаётся всегда явно: так запрос читается однозначно и не
     зависит от значения по умолчанию на другой стороне.
+
+    `sort_by` (Шаг 19) — вид порядка: `deadline` (по срочности) или `subject`.
+    При None параметр не отправляется вовсе — запрос идентичен прежнему.
     """
+    params: dict = {
+        "telegram_user_id": telegram_user_id,
+        "include_archived": include_archived,
+    }
+    if sort_by is not None:
+        params["sort_by"] = sort_by
     response = await _request(
         "GET",
         "/homework",
-        params={
-            "telegram_user_id": telegram_user_id,
-            "include_archived": include_archived,
-        },
+        params=params,
         allowed_statuses=(404,),
     )
     if response.status_code == 404:
@@ -510,6 +518,7 @@ async def draft_schedule(
     file_base64: str | None = None,
     filename: str | None = None,
     mime_type: str | None = None,
+    fixed_weekday: int | None = None,
 ) -> dict:
     """POST /schedule/draft — распознать расписание из текста или файла.
 
@@ -517,6 +526,10 @@ async def draft_schedule(
     `{slots, new_subjects, schedule_mode}`, чтобы бот показал предпросмотр.
     Источник ровно один — либо `raw_text`, либо `file_base64` (+ `filename`,
     `mime_type`); не-None поля уходят в запросе, остальные не отправляются.
+
+    `fixed_weekday` (Шаг 19) — быстрое заполнение конкретного дня: бэкенд
+    принудительно выставляет этот день недели всем распознанным предметам.
+    При None поле не отправляется вовсе.
 
     Таймаут увеличен: мультимодальный разбор фото занимает до 30 секунд, и
     дефолтных 30 s клиента не хватает на границе.
@@ -533,6 +546,8 @@ async def draft_schedule(
         payload["filename"] = filename
     if mime_type is not None:
         payload["mime_type"] = mime_type
+    if fixed_weekday is not None:
+        payload["fixed_weekday"] = fixed_weekday
 
     response = await _request(
         "POST",

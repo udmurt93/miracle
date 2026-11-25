@@ -26,6 +26,7 @@ from bot.handlers.homework import (
     MAX_ATTACHMENT_SIZE,
     MAX_CLARIFICATION_ROUNDS,
 )
+from bot.keyboards import BTN_GROUP, BTN_HOMEWORK, BTN_SCHEDULE, BTN_SEARCH
 from bot.states import HomeworkStates, SearchStates
 from tests.unit.conftest import (
     document_object,
@@ -1275,16 +1276,19 @@ async def test_list_requests_actual_only_and_shows_archive_button(
 ) -> None:
     calls: list[tuple] = []
 
-    async def fake_list(user_id, include_archived=False):
-        calls.append((user_id, include_archived))
+    async def fake_list(user_id, include_archived=False, sort_by=None):
+        calls.append((user_id, include_archived, sort_by))
         return HOMEWORK_ITEMS
 
     _patch(monkeypatch, list_homework=fake_list)
 
     await feed_message(dp, bot, "/list", 2108)
 
-    assert calls == [(2108, False)]
-    assert _buttons(session_fake.sent[-1]["reply_markup"])[-1] == "list:archive:1"
+    # Шаг 19: по умолчанию — срочность; архив остаётся нижней кнопкой.
+    assert calls == [(2108, False, "deadline")]
+    buttons = _buttons(session_fake.sent[-1]["reply_markup"])
+    assert buttons[-1] == "list:archive:1:deadline"
+    assert "list:sort:subject:0" in buttons
 
 
 @pytest.mark.anyio
@@ -1293,20 +1297,46 @@ async def test_archive_toggle_loads_archive_and_switches_button(
 ) -> None:
     calls: list[tuple] = []
 
-    async def fake_list(user_id, include_archived=False):
-        calls.append((user_id, include_archived))
+    async def fake_list(user_id, include_archived=False, sort_by=None):
+        calls.append((user_id, include_archived, sort_by))
         return HOMEWORK_ITEMS
 
     _patch(monkeypatch, list_homework=fake_list)
 
-    await feed_callback(dp, bot, "list:archive:1", 2109)
+    # Callback несёт текущую сортировку: архив не сбрасывает вид списка.
+    await feed_callback(dp, bot, "list:archive:1:deadline", 2109)
 
-    assert calls == [(2109, True)]
+    assert calls == [(2109, True, "deadline")]
     assert session_fake.answered[-1]["text"] is None
     edit = session_fake.edits[-1]
     assert edit["parse_mode"] == "HTML"
     assert "<b>Математика</b>" in edit["text"]
-    assert _buttons(edit["reply_markup"])[-1] == "list:archive:0"
+    assert _buttons(edit["reply_markup"])[-1] == "list:archive:0:deadline"
+
+
+@pytest.mark.anyio
+async def test_sort_toggle_switches_to_subjects_and_back(
+    dp, bot, session_fake, monkeypatch
+) -> None:
+    calls: list[tuple] = []
+
+    async def fake_list(user_id, include_archived=False, sort_by=None):
+        calls.append((user_id, include_archived, sort_by))
+        return HOMEWORK_ITEMS
+
+    _patch(monkeypatch, list_homework=fake_list)
+
+    await feed_callback(dp, bot, "list:sort:subject:0", 2114)
+
+    assert calls == [(2114, False, "subject")]
+    edit = session_fake.edits[-1]
+    # Группировка по предметам: заголовок предмета отдельной строкой.
+    assert edit["text"].splitlines()[0] == "<b>Математика</b>"
+    assert "list:sort:deadline:0" in _buttons(edit["reply_markup"])
+
+    await feed_callback(dp, bot, "list:sort:deadline:0", 2114, update_id=6)
+    assert calls[-1] == (2114, False, "deadline")
+    assert "list:sort:subject:0" in _buttons(session_fake.edits[-1]["reply_markup"])
 
 
 @pytest.mark.anyio
@@ -1592,3 +1622,249 @@ async def test_toggle_unexpected_bad_request_goes_to_global_handler(
         session_fake.answered[-1]["text"] == "Что-то пошло не так, попробуйте позже"
     )
     assert session_fake.answered[-1]["show_alert"] is True
+
+
+# --- нижнее меню (Шаг 19) ---
+
+MENU_GROUP = {
+    "id": 1,
+    "invite_code": "ABC1234",
+    "invite_link": "https://t.me/miracle_bot?start=join_ABC1234",
+    "posting_policy": "owner_only",
+    "is_owner": True,
+    "can_post": True,
+    "schedule_mode": "weekly",
+    "current_week_parity": None,
+    "has_group_schedule": True,
+    "has_personal_schedule": False,
+}
+
+MENU_MEMBERS = [
+    {
+        "telegram_user_id": 2201,
+        "full_name": "Иван",
+        "is_owner": True,
+        "can_post": True,
+    },
+    {
+        "telegram_user_id": 2202,
+        "full_name": "Пётр",
+        "is_owner": False,
+        "can_post": False,
+    },
+]
+
+MENU_SCHEDULE = [
+    {"id": 3, "weekday": 0, "subject": "Математика", "week_type": "every"}
+]
+
+
+def _patch_menu(monkeypatch, list_homework_func) -> list[tuple]:
+    search_calls: list[tuple] = []
+
+    async def fake_group(*args, **kwargs):
+        return MENU_GROUP
+
+    async def fake_members(*args, **kwargs):
+        return MENU_MEMBERS
+
+    async def fake_schedule(*args, **kwargs):
+        return MENU_SCHEDULE
+
+    async def fake_search(user_id: int, query: str):
+        search_calls.append((user_id, query))
+        return SEARCH_ITEMS
+
+    _patch(
+        monkeypatch,
+        get_my_group=fake_group,
+        list_members=fake_members,
+        list_schedule=fake_schedule,
+        list_homework=list_homework_func,
+        search_homework=fake_search,
+    )
+    return search_calls
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "button, expected",
+    [
+        (BTN_HOMEWORK, "<b>Математика</b>"),
+        (BTN_SCHEDULE, "📅"),
+        (BTN_GROUP, "<b>Участники (2):</b>"),
+    ],
+)
+async def test_menu_buttons_reset_fsm_and_open_section(
+    dp, bot, session_fake, monkeypatch, draft_and_save, button, expected
+) -> None:
+    """Кнопка меню из активного FSM: состояние сброшено, экран открыт."""
+    draft_calls, save_calls = draft_and_save
+
+    async def fake_list(*args, **kwargs):
+        return HOMEWORK_ITEMS
+
+    _patch_menu(monkeypatch, fake_list)
+
+    await feed_message(dp, bot, "матан №5", 2200)
+    assert await _state(dp, bot, 2200) == HomeworkStates.confirming
+
+    await feed_message(dp, bot, button, 2200, update_id=5)
+
+    # Текст кнопки не стал новым заданием, FSM очищен.
+    assert draft_calls == [(2200, "матан №5", [])]
+    assert save_calls == []
+    assert await _state(dp, bot, 2200) is None
+    assert expected in session_fake.sent[-1]["text"]
+
+
+@pytest.mark.anyio
+async def test_menu_search_button_waits_for_query_and_searches(
+    dp, bot, session_fake, monkeypatch, draft_and_save
+) -> None:
+    draft_calls, _save_calls = draft_and_save
+
+    async def fake_list(*args, **kwargs):
+        return HOMEWORK_ITEMS
+
+    search_calls = _patch_menu(monkeypatch, fake_list)
+
+    await feed_message(dp, bot, "матан №5", 2201)
+    assert await _state(dp, bot, 2201) == HomeworkStates.confirming
+
+    await feed_message(dp, bot, BTN_SEARCH, 2201, update_id=5)
+
+    assert await _state(dp, bot, 2201) == SearchStates.waiting_for_query
+    assert "Введите слово или фразу для поиска" in session_fake.sent[-1]["text"]
+    assert draft_calls == [(2201, "матан №5", [])]
+
+    await feed_message(dp, bot, "параграф", 2201, update_id=6)
+
+    assert search_calls == [(2201, "параграф")]
+    assert await _state(dp, bot, 2201) is None
+    assert "Найдено по запросу «параграф»" in session_fake.sent[-1]["text"]
+    # Поиск не превратился в новое задание.
+    assert draft_calls == [(2201, "матан №5", [])]
+
+
+# --- нижнее меню (Шаг 19) ---
+
+MENU_GROUP = {
+    "id": 1,
+    "invite_code": "ABC1234",
+    "invite_link": "https://t.me/miracle_bot?start=join_ABC1234",
+    "posting_policy": "owner_only",
+    "is_owner": True,
+    "can_post": True,
+    "schedule_mode": "weekly",
+    "current_week_parity": None,
+    "has_group_schedule": True,
+    "has_personal_schedule": False,
+}
+
+MENU_MEMBERS = [
+    {
+        "telegram_user_id": 2201,
+        "full_name": "Иван",
+        "is_owner": True,
+        "can_post": True,
+    },
+    {
+        "telegram_user_id": 2202,
+        "full_name": "Пётр",
+        "is_owner": False,
+        "can_post": False,
+    },
+]
+
+MENU_SCHEDULE = [
+    {"id": 3, "weekday": 0, "subject": "Математика", "week_type": "every"}
+]
+
+
+def _patch_menu(monkeypatch, list_homework) -> list[tuple]:
+    search_calls: list[tuple] = []
+
+    async def fake_group(*args, **kwargs):
+        return MENU_GROUP
+
+    async def fake_members(*args, **kwargs):
+        return MENU_MEMBERS
+
+    async def fake_schedule(*args, **kwargs):
+        return MENU_SCHEDULE
+
+    async def fake_search(user_id: int, query: str):
+        search_calls.append((user_id, query))
+        return SEARCH_ITEMS
+
+    _patch(
+        monkeypatch,
+        get_my_group=fake_group,
+        list_members=fake_members,
+        list_schedule=fake_schedule,
+        list_homework=list_homework,
+        search_homework=fake_search,
+    )
+    return search_calls
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize(
+    "button, expected",
+    [
+        (BTN_HOMEWORK, "<b>Математика</b>"),
+        (BTN_SCHEDULE, "📅"),
+        (BTN_GROUP, "<b>Участники (2):</b>"),
+    ],
+)
+async def test_menu_buttons_reset_fsm_and_open_section(
+    dp, bot, session_fake, monkeypatch, draft_and_save, button, expected
+) -> None:
+    """Кнопка меню из активного FSM: состояние сброшено, экран открыт."""
+    draft_calls, save_calls = draft_and_save
+
+    async def fake_list(*args, **kwargs):
+        return HOMEWORK_ITEMS
+
+    _patch_menu(monkeypatch, fake_list)
+
+    await feed_message(dp, bot, "матан №5", 2200)
+    assert await _state(dp, bot, 2200) == HomeworkStates.confirming
+
+    await feed_message(dp, bot, button, 2200, update_id=5)
+
+    # Текст кнопки не стал новым заданием, FSM очищен.
+    assert draft_calls == [(2200, "матан №5", [])]
+    assert save_calls == []
+    assert await _state(dp, bot, 2200) is None
+    assert expected in session_fake.sent[-1]["text"]
+
+
+@pytest.mark.anyio
+async def test_menu_search_button_waits_for_query_and_searches(
+    dp, bot, session_fake, monkeypatch, draft_and_save
+) -> None:
+    draft_calls, _save_calls = draft_and_save
+
+    async def fake_list(*args, **kwargs):
+        return HOMEWORK_ITEMS
+
+    search_calls = _patch_menu(monkeypatch, fake_list)
+
+    await feed_message(dp, bot, "матан №5", 2201)
+    assert await _state(dp, bot, 2201) == HomeworkStates.confirming
+
+    await feed_message(dp, bot, BTN_SEARCH, 2201, update_id=5)
+
+    assert await _state(dp, bot, 2201) == SearchStates.waiting_for_query
+    assert "Введите слово или фразу для поиска" in session_fake.sent[-1]["text"]
+    assert draft_calls == [(2201, "матан №5", [])]
+
+    await feed_message(dp, bot, "параграф", 2201, update_id=6)
+
+    assert search_calls == [(2201, "параграф")]
+    assert await _state(dp, bot, 2201) is None
+    assert "Найдено по запросу «параграф»" in session_fake.sent[-1]["text"]
+    # Поиск не превратился в новое задание.
+    assert draft_calls == [(2201, "матан №5", [])]

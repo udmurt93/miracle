@@ -502,55 +502,85 @@ async def test_personal_edit_day_uses_personal_scope(
 
 
 @pytest.mark.anyio
-async def test_add_entry_full_cycle_for_group(
+async def test_add_entries_full_cycle_for_group(
     dp, bot, session_fake, monkeypatch
 ) -> None:
-    """«Добавить» → предмет → слот сохранён в общем расписании."""
-    added: list[tuple] = []
+    """«Добавить пары» → текст списком → draft(fixed_weekday) → bulk."""
+    drafted: list[tuple] = []
+    saved: list[tuple] = []
 
     async def fake_status(telegram_user_id: int) -> dict:
         return GROUP_STATUS
 
-    async def fake_add(
+    async def fake_draft(
         telegram_user_id: int,
-        weekday: int,
-        subject: str,
-        week_type: str = "every",
         scope: str = "group",
+        *,
+        raw_text=None,
+        file_base64=None,
+        filename=None,
+        mime_type=None,
+        fixed_weekday=None,
     ) -> dict:
-        added.append((telegram_user_id, weekday, subject, week_type, scope))
-        return {"id": 5, "weekday": weekday, "subject": subject, "week_type": week_type}
+        drafted.append((telegram_user_id, scope, raw_text, fixed_weekday))
+        return {
+            "slots": [
+                {"weekday": 2, "subject": "Математика", "week_type": "every"},
+                {"weekday": 2, "subject": "Физика", "week_type": "every"},
+            ],
+            "new_subjects": [],
+            "schedule_mode": "weekly",
+        }
+
+    async def fake_bulk(
+        telegram_user_id: int, slots: list[dict], *, scope: str = "group", replace=False
+    ) -> list[dict]:
+        saved.append((telegram_user_id, list(slots), scope, replace))
+        return []
 
     async def fake_schedule(telegram_user_id: int, scope: str = "effective"):
-        return [{**SCHEDULE[0], "id": 5, "weekday": 2, "subject": "Химия"}]
+        return [
+            {"id": 5, "weekday": 2, "subject": "Математика", "week_type": "every"},
+            {"id": 6, "weekday": 2, "subject": "Физика", "week_type": "every"},
+        ]
 
     _patch(
         monkeypatch,
         get_my_group=fake_status,
-        add_schedule_entry=fake_add,
+        draft_schedule=fake_draft,
+        bulk_save_schedule=fake_bulk,
         list_schedule=fake_schedule,
     )
 
     await feed_callback(dp, bot, "sched_add:group:2", 1001)
-    assert session_fake.edits[-1]["text"] == (
-        "День: Среда. Напишите название предмета:"
-    )
+    assert "все пары на <b>Среда</b>" in session_fake.edits[-1]["text"]
     assert _buttons(session_fake.edits[-1]["reply_markup"]) == ["sched_add:cancel"]
     assert await _state(dp, bot, 1001) == ScheduleStates.waiting_for_subject.state
     data = await _data(dp, bot, 1001)
     assert data["weekday"] == 2
     assert data["scope"] == "group"
-    assert data["week_type"] == "every"
 
-    await feed_message(dp, bot, "  Химия  ", 1001)
+    await feed_message(dp, bot, "  Математика, физика  ", 1001)
 
-    assert added == [(1001, 2, "Химия", "every", "group")]
+    assert drafted == [(1001, "group", "Математика, физика", 2)]
+    assert saved == [
+        (
+            1001,
+            [
+                {"weekday": 2, "subject": "Математика", "week_type": "every"},
+                {"weekday": 2, "subject": "Физика", "week_type": "every"},
+            ],
+            "group",
+            False,
+        )
+    ]
     sent = session_fake.sent[-1]
     assert sent["parse_mode"] == "HTML"
-    assert sent["text"].startswith("Предмет добавлен в расписание.")
-    assert "• Химия" in sent["text"]
+    assert "✅ Добавлено пар: 2" in sent["text"]
+    assert "• Математика" in sent["text"]
     assert _buttons(sent["reply_markup"]) == [
         "sched_del:group:5:2",
+        "sched_del:group:6:2",
         "sched_add:group:2",
         "sched_edit:group",
     ]
@@ -559,23 +589,37 @@ async def test_add_entry_full_cycle_for_group(
 
 
 @pytest.mark.anyio
-async def test_add_entry_full_cycle_for_personal(
+async def test_add_entries_full_cycle_for_personal(
     dp, bot, session_fake, monkeypatch
 ) -> None:
-    added: list[tuple] = []
+    drafted: list[tuple] = []
+    saved: list[tuple] = []
 
     async def fake_status(telegram_user_id: int) -> dict:
         return PERSONAL_STATUS
 
-    async def fake_add(
+    async def fake_draft(
         telegram_user_id: int,
-        weekday: int,
-        subject: str,
-        week_type: str = "every",
         scope: str = "group",
+        *,
+        raw_text=None,
+        file_base64=None,
+        filename=None,
+        mime_type=None,
+        fixed_weekday=None,
     ) -> dict:
-        added.append((telegram_user_id, weekday, subject, week_type, scope))
-        return {"id": 6, "weekday": weekday, "subject": subject, "week_type": week_type}
+        drafted.append((telegram_user_id, scope, raw_text, fixed_weekday))
+        return {
+            "slots": [{"weekday": 4, "subject": "История", "week_type": "every"}],
+            "new_subjects": [],
+            "schedule_mode": "weekly",
+        }
+
+    async def fake_bulk(
+        telegram_user_id: int, slots: list[dict], *, scope: str = "group", replace=False
+    ) -> list[dict]:
+        saved.append((telegram_user_id, list(slots), scope, replace))
+        return []
 
     async def fake_schedule(telegram_user_id: int, scope: str = "effective"):
         return [{"id": 6, "weekday": 4, "subject": "История", "week_type": "every"}]
@@ -583,37 +627,50 @@ async def test_add_entry_full_cycle_for_personal(
     _patch(
         monkeypatch,
         get_my_group=fake_status,
-        add_schedule_entry=fake_add,
+        draft_schedule=fake_draft,
+        bulk_save_schedule=fake_bulk,
         list_schedule=fake_schedule,
     )
 
     await feed_callback(dp, bot, "sched_add:personal:4", 1002)
     await feed_message(dp, bot, "История", 1002)
 
-    assert added == [(1002, 4, "История", "every", "personal")]
+    assert drafted == [(1002, "personal", "История", 4)]
+    assert saved == [
+        (
+            1002,
+            [{"weekday": 4, "subject": "История", "week_type": "every"}],
+            "personal",
+            False,
+        )
+    ]
     assert _buttons(session_fake.sent[-1]["reply_markup"])[0] == (
         "sched_del:personal:6:4"
     )
 
 
 @pytest.mark.anyio
-async def test_biweekly_add_asks_week_type_with_scope_and_day(
+async def test_biweekly_add_asks_fill_prompt_with_parity(
     dp, bot, session_fake, monkeypatch
 ) -> None:
-    added: list[tuple] = []
+    """В режиме двух недель сразу просим список пар с чётностью в тексте."""
+    saved: list[tuple] = []
 
     async def fake_status(telegram_user_id: int) -> dict:
         return BIWEEKLY_STATUS
 
-    async def fake_add(
-        telegram_user_id: int,
-        weekday: int,
-        subject: str,
-        week_type: str = "every",
-        scope: str = "group",
-    ) -> dict:
-        added.append((telegram_user_id, weekday, subject, week_type, scope))
-        return {"id": 5, "weekday": weekday, "subject": subject, "week_type": week_type}
+    async def fake_draft(*args, **kwargs) -> dict:
+        return {
+            "slots": [{"weekday": 1, "subject": "Физика", "week_type": "even"}],
+            "new_subjects": [],
+            "schedule_mode": "biweekly",
+        }
+
+    async def fake_bulk(
+        telegram_user_id: int, slots: list[dict], *, scope: str = "group", replace=False
+    ) -> list[dict]:
+        saved.append((telegram_user_id, list(slots), scope, replace))
+        return []
 
     async def fake_schedule(telegram_user_id: int, scope: str = "effective"):
         return [{"id": 5, "weekday": 1, "subject": "Физика", "week_type": "even"}]
@@ -621,30 +678,23 @@ async def test_biweekly_add_asks_week_type_with_scope_and_day(
     _patch(
         monkeypatch,
         get_my_group=fake_status,
-        add_schedule_entry=fake_add,
+        draft_schedule=fake_draft,
+        bulk_save_schedule=fake_bulk,
         list_schedule=fake_schedule,
     )
 
-    await feed_callback(dp, bot, "sched_add:personal:1", 1002)
-    assert session_fake.edits[-1]["text"] == (
-        "День: Вторник. На какой неделе проходит предмет?"
-    )
-    assert _buttons(session_fake.edits[-1]["reply_markup"]) == [
-        "sched_wtype:personal:1:every",
-        "sched_wtype:personal:1:odd",
-        "sched_wtype:personal:1:even",
-        "sched_add:cancel",
+    await feed_callback(dp, bot, "sched_add:group:1", 1002)
+
+    text = session_fake.edits[-1]["text"]
+    assert "можно указать чётность" in text
+    assert "<b>Вторник</b>" in text
+    assert await _state(dp, bot, 1002) == ScheduleStates.waiting_for_subject.state
+
+    await feed_message(dp, bot, "Физика (чёт)", 1002)
+
+    assert saved[0][1] == [
+        {"weekday": 1, "subject": "Физика", "week_type": "even"}
     ]
-    assert await _state(dp, bot, 1002) == ScheduleStates.waiting_for_week_type.state
-
-    await feed_callback(dp, bot, "sched_wtype:personal:1:even", 1002)
-    assert session_fake.edits[-1]["text"] == (
-        "День: Вторник (чётная). Напишите название предмета:"
-    )
-
-    await feed_message(dp, bot, "  Физика  ", 1002)
-
-    assert added == [(1002, 1, "Физика", "even", "personal")]
     assert await _state(dp, bot, 1002) is None
 
 
@@ -766,32 +816,40 @@ async def test_empty_subject_name_keeps_state(
 
 
 @pytest.mark.anyio
-async def test_text_on_week_type_step_does_not_start_homework_draft(
+async def test_text_on_subject_step_does_not_start_homework_draft(
     dp, bot, session_fake, monkeypatch
 ) -> None:
-    """Текст после выбора дня в biweekly просит выбрать тип недели, а не ДЗ."""
-    draft_calls: list[tuple] = []
+    """Текст на шаге заполнения дня идёт в разбор расписания, а не в ДЗ."""
+    homework_drafts: list[tuple] = []
+    schedule_drafts: list[tuple] = []
 
     async def fake_status(telegram_user_id: int) -> dict:
-        return BIWEEKLY_STATUS
+        return GROUP_STATUS
 
-    async def fake_draft(*args, **kwargs) -> dict:
-        draft_calls.append((args, kwargs))
+    async def fake_homework_draft(*args, **kwargs) -> dict:
+        homework_drafts.append((args, kwargs))
         return {}
 
-    _patch(monkeypatch, get_my_group=fake_status, draft_homework=fake_draft)
+    async def fake_schedule_draft(*args, **kwargs) -> dict:
+        schedule_drafts.append((args, kwargs))
+        return {"slots": [], "new_subjects": [], "schedule_mode": "weekly"}
+
+    _patch(
+        monkeypatch,
+        get_my_group=fake_status,
+        draft_homework=fake_homework_draft,
+        draft_schedule=fake_schedule_draft,
+    )
 
     await feed_callback(dp, bot, "sched_add:group:2", 1001)
     await feed_message(dp, bot, "Физика", 1001)
 
-    assert draft_calls == []
-    assert session_fake.sent[-1]["text"] == (
-        "День: Среда. На какой неделе проходит предмет?"
-    )
-    assert _buttons(session_fake.sent[-1]["reply_markup"])[0] == (
-        "sched_wtype:group:2:every"
-    )
-    assert await _state(dp, bot, 1001) == ScheduleStates.waiting_for_week_type.state
+    assert homework_drafts == []
+    assert len(schedule_drafts) == 1
+    assert schedule_drafts[0][1]["fixed_weekday"] == 2
+    # Слоты не распознались — остаёмся в том же состоянии и просим иначе.
+    assert "Не удалось распознать предметы" in session_fake.sent[-1]["text"]
+    assert await _state(dp, bot, 1001) == ScheduleStates.waiting_for_subject.state
 
 
 # --- режим расписания ---
@@ -1544,3 +1602,186 @@ async def test_import_cancel_clears_state_and_keyboard(
     edited = session_fake.edits[-1]
     assert edited["text"] == "Загрузка расписания отменена."
     assert edited["reply_markup"].inline_keyboard == []
+
+
+# --- Шаг 19: быстрое заполнение дня и задания в неделе ---
+
+
+@pytest.mark.anyio
+async def test_day_fill_falls_back_to_single_subject_on_503(
+    dp, bot, session_fake, monkeypatch
+) -> None:
+    """LLM недоступна, но одно название предмета сохраняется напрямую."""
+    added: list[tuple] = []
+
+    async def fake_status(telegram_user_id: int) -> dict:
+        return GROUP_STATUS
+
+    async def fake_draft(*args, **kwargs) -> dict:
+        raise ApiError(503, "LLM service is temporarily unavailable")
+
+    async def fake_add(
+        telegram_user_id: int,
+        weekday: int,
+        subject: str,
+        week_type: str = "every",
+        scope: str = "group",
+    ) -> dict:
+        added.append((telegram_user_id, weekday, subject, week_type, scope))
+        return {"id": 5, "weekday": weekday, "subject": subject, "week_type": week_type}
+
+    async def fake_schedule(telegram_user_id: int, scope: str = "effective"):
+        return [{"id": 5, "weekday": 2, "subject": "Химия", "week_type": "every"}]
+
+    _patch(
+        monkeypatch,
+        get_my_group=fake_status,
+        draft_schedule=fake_draft,
+        add_schedule_entry=fake_add,
+        list_schedule=fake_schedule,
+    )
+
+    await feed_callback(dp, bot, "sched_add:group:2", 1001)
+    await feed_message(dp, bot, "  Химия  ", 1001)
+
+    assert added == [(1001, 2, "Химия", "every", "group")]
+    sent = session_fake.sent[-1]
+    assert "✅ Добавлено пар: 1" in sent["text"]
+    assert "• Химия" in sent["text"]
+    assert await _state(dp, bot, 1001) is None
+
+
+@pytest.mark.anyio
+async def test_day_fill_multi_list_on_503_reports_unavailable(
+    dp, bot, session_fake, monkeypatch
+) -> None:
+    """Список пар без LLM не сохраняем: честно говорим о недоступности сервиса."""
+    added: list[tuple] = []
+
+    async def fake_status(telegram_user_id: int) -> dict:
+        return GROUP_STATUS
+
+    async def fake_draft(*args, **kwargs) -> dict:
+        raise ApiError(503, "LLM service is temporarily unavailable")
+
+    async def fake_add(*args, **kwargs) -> dict:
+        added.append((args, kwargs))
+        return {}
+
+    _patch(
+        monkeypatch,
+        get_my_group=fake_status,
+        draft_schedule=fake_draft,
+        add_schedule_entry=fake_add,
+    )
+
+    await feed_callback(dp, bot, "sched_add:group:2", 1001)
+    await feed_message(dp, bot, "Математика, физика (чёт)", 1001)
+
+    assert added == []
+    assert "Сервис распознавания временно недоступен" in session_fake.sent[-1]["text"]
+    # Состояние сохраняем: пользователь может повторить ввод.
+    assert await _state(dp, bot, 1001) == ScheduleStates.waiting_for_subject.state
+
+
+@pytest.mark.anyio
+async def test_day_fill_network_error_falls_back_to_single_subject(
+    dp, bot, session_fake, monkeypatch
+) -> None:
+    added: list[tuple] = []
+
+    async def fake_status(telegram_user_id: int) -> dict:
+        return GROUP_STATUS
+
+    async def fake_draft(*args, **kwargs) -> dict:
+        raise httpx.ConnectError("backend down")
+
+    async def fake_add(
+        telegram_user_id: int,
+        weekday: int,
+        subject: str,
+        week_type: str = "every",
+        scope: str = "group",
+    ) -> dict:
+        added.append((telegram_user_id, weekday, subject, week_type, scope))
+        return {"id": 5, "weekday": weekday, "subject": subject, "week_type": week_type}
+
+    async def fake_schedule(telegram_user_id: int, scope: str = "effective"):
+        return [{"id": 5, "weekday": 2, "subject": "История", "week_type": "every"}]
+
+    _patch(
+        monkeypatch,
+        get_my_group=fake_status,
+        draft_schedule=fake_draft,
+        add_schedule_entry=fake_add,
+        list_schedule=fake_schedule,
+    )
+
+    await feed_callback(dp, bot, "sched_add:group:2", 1001)
+    await feed_message(dp, bot, "История", 1001)
+
+    assert added == [(1001, 2, "История", "every", "group")]
+    assert await _state(dp, bot, 1001) is None
+
+
+@pytest.mark.anyio
+async def test_week_view_shows_homework_next_to_subjects(
+    dp, bot, session_fake, monkeypatch
+) -> None:
+    monday = TODAY - timedelta(days=TODAY.weekday())
+    wednesday = monday + timedelta(days=2)
+    entries = [
+        {"id": 1, "weekday": 0, "subject": "Математика", "week_type": "every"},
+        {"id": 2, "weekday": 2, "subject": "Физика", "week_type": "every"},
+    ]
+    items = [
+        {
+            "id": 10,
+            "subject": "Математика",
+            "description": "№5",
+            "deadline": monday.isoformat(),
+            "completed_by": [],
+        },
+        {
+            "id": 11,
+            "subject": "Физика",
+            "description": "лаб 2",
+            "deadline": wednesday.isoformat(),
+            "completed_by": [],
+        },
+        {
+            "id": 12,
+            "subject": "История",
+            "description": "викторина",
+            "deadline": None,
+            "completed_by": [],
+        },
+    ]
+
+    async def fake_status(telegram_user_id: int) -> dict:
+        return GROUP_STATUS
+
+    async def fake_schedule(telegram_user_id: int, scope: str = "effective"):
+        return entries
+
+    async def fake_list(telegram_user_id: int, include_archived: bool = False, sort_by=None):
+        assert include_archived is False
+        return items
+
+    _patch(
+        monkeypatch,
+        get_my_group=fake_status,
+        list_schedule=fake_schedule,
+        list_homework=fake_list,
+    )
+
+    await feed_message(dp, bot, "/schedule", 1001)
+    await feed_callback(dp, bot, "sched_view:week", 1001)
+
+    text = session_fake.edits[-1]["text"]
+    assert "<b>Понедельник</b>" in text and "└ №5" in text
+    assert "<b>Среда</b>" in text and "└ лаб 2" in text
+    # Задание без подходящего предмета в расписание не подставляется.
+    assert "викторина" not in text
+    # Одно задание не дублируется на нескольких днях.
+    assert text.count("№5") == 1

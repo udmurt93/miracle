@@ -56,12 +56,15 @@ from aiogram.types import (
 from bot import api_client
 from bot.api_client import ApiError
 from bot.formatting import (
+    SORT_BY_DEADLINE,
+    SORT_BY_SUBJECT,
     format_deadline,
     format_homework_draft,
     format_homework_list,
     format_search_results,
 )
 from bot.keyboards import (
+    MAIN_MENU_BUTTONS,
     empty_keyboard,
     homework_confirmation_keyboard,
     onboarding_keyboard,
@@ -149,8 +152,16 @@ ATTACHMENTS_NOT_FOUND_TEXT = "Вложения не найдены"
 
 
 async def _is_not_command(message: Message) -> bool:
-    """Пропустить дальше только свободный текст, а не команду (/list, /start)."""
-    text = (message.text or "").lstrip()
+    """Пропустить дальше только свободный текст, а не команду и не меню.
+
+    Тексты кнопок нижнего меню (`MAIN_MENU_BUTTONS`) — это не домашнее
+    задание: их обрабатывает отдельный роутер меню, а здесь стоит вторая
+    линия защиты — даже если порядок роутеров когда-то изменится, кнопка не
+    станет черновиком ДЗ.
+    """
+    text = (message.text or "").strip()
+    if text in MAIN_MENU_BUTTONS:
+        return False
     return not text.startswith("/")
 
 
@@ -545,11 +556,22 @@ async def _confirm_draft(
     await _edit_message(callback, _format_saved_result(result))
 
 
-async def _send_homework_list(message: Message, include_archived: bool) -> None:
-    """Показать список ДЗ (актуальные или с архивом) с кнопкой переключения."""
+async def _send_homework_list(
+    message: Message,
+    include_archived: bool,
+    sort_by: str = SORT_BY_DEADLINE,
+) -> None:
+    """Показать список ДЗ с кнопками архива и переключения сортировки.
+
+    По умолчанию порядок по срочности (`sort_by=deadline`): сверху то, что
+    нужно сделать раньше. Группировка по предметам остаётся в один тап через
+    кнопку `list:sort:subject`.
+    """
     user_id = message.from_user.id
     try:
-        items = await api_client.list_homework(user_id, include_archived)
+        items = await api_client.list_homework(
+            user_id, include_archived, sort_by=sort_by
+        )
     except ApiError as error:
         await _handle_api_error(message, error, "list_homework")
         return
@@ -570,28 +592,42 @@ async def _send_homework_list(message: Message, include_archived: bool) -> None:
         user_id,
         include_archived=include_archived,
         show_archive_toggle=True,
+        sort_by=sort_by,
+        show_sort_toggle=True,
     )
     await message.answer(text, parse_mode="HTML", reply_markup=keyboard)
 
 
 @router.message(Command("list"))
 async def handle_list(message: Message) -> None:
-    """Показать отсортированный список ДЗ группы (по предметам).
+    """Показать список заданий по срочности (архив — кнопкой внизу).
 
-    По умолчанию — только актуальные: архив открывается кнопкой внизу
-    (`list:archive:1`), а не смешивается со свежими заданиями.
+    По умолчанию — только актуальные и порядок по сроку: сверху просроченные,
+    затем ближайшие, внизу задания без срока. Группировка по предметам —
+    кнопкой `📚 По предметам`.
     """
     await _send_homework_list(message, include_archived=False)
 
 
 @router.callback_query(F.data.startswith("list:archive:"))
 async def handle_archive_toggle(callback: CallbackQuery) -> None:
-    """Переключить список между актуальными заданиями и архивом."""
-    include_archived = callback.data.rsplit(":", 1)[-1] == "1"
+    """Переключить список между актуальными заданиями и архивом.
+
+    Callback несёт и текущую сортировку (`list:archive:<0|1>:<sort>`), чтобы
+    архив и вид списка не сбрасывали друг друга. Старый формат без сортировки
+    тоже поддерживается: сработает дефолт «по срочности».
+    """
+    parts = callback.data.split(":")
+    include_archived = parts[2] == "1" if len(parts) > 2 else False
+    sort_by = parts[3] if len(parts) > 3 else SORT_BY_DEADLINE
+    if sort_by not in (SORT_BY_SUBJECT, SORT_BY_DEADLINE):
+        sort_by = SORT_BY_DEADLINE
     user_id = callback.from_user.id
 
     try:
-        items = await api_client.list_homework(user_id, include_archived)
+        items = await api_client.list_homework(
+            user_id, include_archived, sort_by=sort_by
+        )
     except ApiError as error:
         await _handle_callback_api_error(callback, error, "list_homework")
         return
@@ -612,6 +648,8 @@ async def handle_archive_toggle(callback: CallbackQuery) -> None:
         user_id,
         include_archived=include_archived,
         show_archive_toggle=True,
+        sort_by=sort_by,
+        show_sort_toggle=True,
     )
     await callback.answer()
     try:
@@ -620,6 +658,56 @@ async def handle_archive_toggle(callback: CallbackQuery) -> None:
         )
     except TelegramBadRequest as error:
         # Повторное нажатие на ту же кнопку даёт идентичный текст — не ошибка.
+        if "message is not modified" not in str(error):
+            raise
+
+
+@router.callback_query(F.data.startswith("list:sort:"))
+async def handle_sort_toggle(callback: CallbackQuery) -> None:
+    """Переключить вид списка: по срочности ↔ по предметам (1 тап).
+
+    Callback `list:sort:<sort>:<archive_flag>` несёт и фильтр архива, поэтому
+    переключение вида не раскрывает и не прячет архив само по себе.
+    """
+    parts = callback.data.split(":")
+    sort_by = parts[2] if len(parts) > 2 else SORT_BY_DEADLINE
+    if sort_by not in (SORT_BY_SUBJECT, SORT_BY_DEADLINE):
+        sort_by = SORT_BY_DEADLINE
+    include_archived = parts[3] == "1" if len(parts) > 3 else False
+    user_id = callback.from_user.id
+
+    try:
+        items = await api_client.list_homework(
+            user_id, include_archived, sort_by=sort_by
+        )
+    except ApiError as error:
+        await _handle_callback_api_error(callback, error, "list_homework")
+        return
+    except (httpx.ConnectError, httpx.TimeoutException) as error:
+        logger.warning("Backend unavailable on list_homework: %s", error)
+        await _answer_callback_error(callback, SERVICE_UNAVAILABLE_TEXT)
+        return
+
+    if items is None:
+        await _answer_callback_error(
+            callback, "Вы ещё не в группе.", onboarding_keyboard()
+        )
+        return
+
+    text, keyboard = format_homework_list(
+        items,
+        user_id,
+        include_archived=include_archived,
+        show_archive_toggle=True,
+        sort_by=sort_by,
+        show_sort_toggle=True,
+    )
+    await callback.answer()
+    try:
+        await callback.message.edit_text(
+            text, parse_mode="HTML", reply_markup=keyboard
+        )
+    except TelegramBadRequest as error:
         if "message is not modified" not in str(error):
             raise
 
@@ -670,6 +758,15 @@ async def handle_search_command(
         await _send_search_results(message, query)
         return
 
+    await start_search_prompt(message, state)
+
+
+async def start_search_prompt(message: Message, state: FSMContext) -> None:
+    """Включить ожидание поискового запроса и попросить слово для поиска.
+
+    Общая точка для `/search` без аргумента и кнопки нижнего меню `🔍 Поиск`:
+    два входа должны вести себя одинаково. FSM уже очищен вызывающим кодом.
+    """
     try:
         group = await api_client.get_my_group(message.from_user.id)
     except ApiError as error:
@@ -980,10 +1077,18 @@ async def handle_toggle(callback: CallbackQuery) -> None:
     completed = bool(result.get("completed"))
     await callback.answer("Отмечено ✅" if completed else "Отметка снята")
 
-    items = await api_client.list_homework(callback.from_user.id)
+    items = await api_client.list_homework(
+        callback.from_user.id, sort_by=SORT_BY_DEADLINE
+    )
     if items is None:
         return
-    text, keyboard = format_homework_list(items, callback.from_user.id)
+    text, keyboard = format_homework_list(
+        items,
+        callback.from_user.id,
+        show_archive_toggle=True,
+        sort_by=SORT_BY_DEADLINE,
+        show_sort_toggle=True,
+    )
     try:
         await callback.message.edit_text(
             text, parse_mode="HTML", reply_markup=keyboard

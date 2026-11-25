@@ -29,11 +29,22 @@ EMPTY_ACTUAL_LIST_TEXT = "Актуальных заданий нет."
 # Пометка просроченного задания: срок уже прошёл, а пользователь его не сдал.
 OVERDUE_MARK = " ⚠️ (просрочено)"
 
-# Переключатель архива внизу списка (Шаг 11.2).
+# Переключатель архива и сортировки внизу списка (Шаг 11.2 / 19).
 ARCHIVE_SHOW_BUTTON_TEXT = "📦 Показать архив"
 ARCHIVE_HIDE_BUTTON_TEXT = "📋 Только актуальные"
 ARCHIVE_SHOW_CALLBACK = "list:archive:1"
 ARCHIVE_HIDE_CALLBACK = "list:archive:0"
+
+# Сортировка списка заданий: по срочности (дефолт в боте) или по предметам.
+SORT_BY_SUBJECT = "subject"
+SORT_BY_DEADLINE = "deadline"
+SORT_TO_SUBJECT_BUTTON_TEXT = "📚 По предметам"
+SORT_TO_DEADLINE_BUTTON_TEXT = "🔥 По срочности"
+SORT_SWITCH_CALLBACK_PREFIX = "list:sort:"
+
+# Пометка просроченного задания в списке по срочности: красный маркер виднее
+# мягкого «⚠️» из группировки по предметам.
+OVERDUE_URGENT_MARK = " 🔴 просрочено"
 
 # Поиск по заданиям (Шаг 11.2).
 SEARCH_EMPTY_TEMPLATE = "По запросу «{query}» ничего не найдено."
@@ -52,6 +63,17 @@ POSTING_POLICY_EVERYONE = "everyone"
 # Список участников: заголовок и лимит длины имени в подписи кнопки.
 MEMBER_LIST_HEADER = "Участники группы"
 MEMBER_NAME_BUTTON_LIMIT = 30
+
+# Объединённый экран «👥 Группа» и отдельные настройки (Шаг 19).
+GROUP_SCREEN_HEADER = "👥 <b>Группа</b>"
+GROUP_MEMBERS_HEADER_TEMPLATE = "<b>Участники ({count}):</b>"
+GROUP_ROLE_OWNER = "👑 владелец"
+GROUP_ROLE_CAN_POST = "✏️ может добавлять ДЗ"
+GROUP_ROLE_MEMBER = "участник"
+GROUP_SETTINGS_HEADER = "⚙️ <b>Настройки группы</b>"
+GROUP_SETTINGS_HINT = (
+    "Право публикации участников и политика для новых участников."
+)
 
 # Предпросмотр черновика ДЗ.
 DRAFT_HEADER = "Понял так:"
@@ -87,8 +109,24 @@ SCHEDULE_EMPTY_HINT_TEXT = (
     "Задания можно вести и без расписания — список всегда доступен по /list."
 )
 SCHEDULE_SUBJECT_BUTTON_LIMIT = 25
-SCHEDULE_ADD_BUTTON_TEXT = "➕ Добавить предмет"
+SCHEDULE_ADD_BUTTON_TEXT = "➕ Добавить пары"
 SCHEDULE_ADD_CALLBACK = "sched_add:start"
+
+# Быстрое заполнение одного дня одним сообщением (Шаг 19): день уже выбран,
+# поэтому просим сразу предметы — перечислением, с чётностью в режиме 2 недель.
+SCHEDULE_DAY_FILL_PROMPT_WEEKLY = (
+    "Напишите один предмет или сразу все пары на <b>{day}</b> одним "
+    "сообщением (например: «Математика, физика, английский»):"
+)
+SCHEDULE_DAY_FILL_PROMPT_BIWEEKLY = (
+    "Напишите один предмет или сразу все пары на <b>{day}</b> одним "
+    "сообщением — можно указать чётность (например: «Математика, физика "
+    "(чёт), история (нечёт)»):"
+)
+SCHEDULE_DAY_FILL_EMPTY_TEXT = (
+    "Не удалось распознать предметы, попробуйте написать иначе"
+)
+SCHEDULE_DAY_FILL_ADDED_TEMPLATE = "✅ Добавлено пар: {count}"
 
 # Просмотр по дням (Шаг 14.3а): подписи источника, пустой день и блок «Вне пар».
 SCHEDULE_SOURCE_PERSONAL = "своё расписание"
@@ -226,6 +264,37 @@ def _group_by_subject(
     return [(subject, groups[subject]) for subject in order]
 
 
+def _item_buttons(
+    number: int, item: dict, completed: bool, attachments_count: int
+) -> list[InlineKeyboardButton]:
+    """Ряд кнопок одного задания: отметка выполнения и (если есть) файлы.
+
+    Общий для обоих видов списка (по предметам и по срочности), чтобы нумерация
+    и действия не разъезжались между ними.
+    """
+    raw_description = item.get("description") or ""
+    marker = "↩️" if completed else "✅"
+    # В подписи кнопки HTML не экранируем: Telegram не разбирает разметку в
+    # тексте инлайн-кнопок, поэтому «&amp;» показался бы пользователю буквально.
+    button_label = _truncate(raw_description, DESCRIPTION_BUTTON_LIMIT)
+    row = [
+        InlineKeyboardButton(
+            text=f"{marker} {number}. {button_label}",
+            callback_data=f"toggle:{item['id']}",
+        )
+    ]
+    if attachments_count:
+        # Вторая кнопка в ТОМ ЖЕ ряду: иначе список с вложениями растягивается
+        # вдвое по высоте и кнопки-переключатели соседних заданий разъезжаются.
+        row.append(
+            InlineKeyboardButton(
+                text=ATTACHMENT_BUTTON_TEMPLATE.format(count=attachments_count),
+                callback_data=f"{ATTACHMENT_FILES_CALLBACK_PREFIX}{item['id']}",
+            )
+        )
+    return row
+
+
 def _render(
     items: list[dict],
     telegram_user_id: int,
@@ -268,31 +337,7 @@ def _render(
             if attachments_count:
                 line += ATTACHMENT_MARK_TEMPLATE.format(count=attachments_count)
             lines.append(line)
-
-            marker = "↩️" if completed else "✅"
-            # В подписи кнопки HTML не экранируем: Telegram не разбирает
-            # разметку в тексте инлайн-кнопок, поэтому «&amp;» показался бы
-            # пользователю буквально.
-            button_label = _truncate(raw_description, DESCRIPTION_BUTTON_LIMIT)
-            row = [
-                InlineKeyboardButton(
-                    text=f"{marker} {number}. {button_label}",
-                    callback_data=f"toggle:{item['id']}",
-                )
-            ]
-            if attachments_count:
-                # Вторая кнопка в ТОМ ЖЕ ряду: иначе список с вложениями
-                # растягивается вдвое по высоте и кнопки-переключатели
-                # соседних заданий разъезжаются.
-                row.append(
-                    InlineKeyboardButton(
-                        text=ATTACHMENT_BUTTON_TEMPLATE.format(
-                            count=attachments_count
-                        ),
-                        callback_data=f"{ATTACHMENT_FILES_CALLBACK_PREFIX}{item['id']}",
-                    )
-                )
-            rows.append(row)
+            rows.append(_item_buttons(number, item, completed, attachments_count))
 
     if shown < total:
         lines.append("")
@@ -302,21 +347,92 @@ def _render(
     return "\n".join(lines), keyboard
 
 
-def _archive_toggle_row(include_archived: bool) -> list[InlineKeyboardButton]:
-    """Одна кнопка-переключатель архива (всегда нижней строкой списка)."""
-    if include_archived:
-        return [
-            InlineKeyboardButton(
-                text=ARCHIVE_HIDE_BUTTON_TEXT,
-                callback_data=ARCHIVE_HIDE_CALLBACK,
-            )
-        ]
+def _render_urgent(
+    items: list[dict],
+    telegram_user_id: int,
+    shown: int,
+    total: int,
+    reference_date: date,
+) -> tuple[str, InlineKeyboardMarkup | None]:
+    """Список в порядке необходимости (по сроку) + кнопки действий.
+
+    Задания идут в порядке ответа бэкенда (`sort_by=deadline`: сначала
+    ближайшие сроки, просроченные — самыми первыми, без срока — в конце),
+    без группировки по предмету: пользователю важен один порядок «что делать
+    раньше». Предмет виден в каждой карточке, иначе строки неотличимы.
+    """
+    lines: list[str] = []
+    rows: list[list[InlineKeyboardButton]] = []
+    number = 0
+
+    for item in items[:shown]:
+        number += 1
+        raw_description = item.get("description") or ""
+        description = _escape(_truncate(raw_description, DESCRIPTION_TEXT_LIMIT))
+        subject = item.get("subject")
+        if subject:
+            line = f"{number}. <b>{_escape(subject)}</b> — {description}"
+        else:
+            line = f"{number}. {description}"
+
+        deadline_date = _deadline_as_date(item.get("deadline"))
+        deadline = format_deadline(deadline_date)
+        if deadline is not None:
+            line += f" до {deadline}"
+        completed = telegram_user_id in (item.get("completed_by") or [])
+        if completed:
+            line += " ✅"
+        elif deadline_date is not None and deadline_date < reference_date:
+            line += OVERDUE_URGENT_MARK
+        attachments_count = len(item.get("attachments") or [])
+        if attachments_count:
+            line += ATTACHMENT_MARK_TEMPLATE.format(count=attachments_count)
+        lines.append(line)
+        rows.append(_item_buttons(number, item, completed, attachments_count))
+
+    if shown < total:
+        lines.append("")
+        lines.append(f"Показаны первые {shown} из {total}")
+
+    keyboard = InlineKeyboardMarkup(inline_keyboard=rows) if rows else None
+    return "\n".join(lines), keyboard
+
+
+def _sort_toggle_row(
+    sort_by: str, include_archived: bool
+) -> list[InlineKeyboardButton]:
+    """Одна кнопка-переключатель сортировки (1 тап: срочность ↔ предметы)."""
+    archive_flag = 1 if include_archived else 0
+    if sort_by == SORT_BY_DEADLINE:
+        text = SORT_TO_SUBJECT_BUTTON_TEXT
+        target = SORT_BY_SUBJECT
+    else:
+        text = SORT_TO_DEADLINE_BUTTON_TEXT
+        target = SORT_BY_DEADLINE
     return [
         InlineKeyboardButton(
-            text=ARCHIVE_SHOW_BUTTON_TEXT,
-            callback_data=ARCHIVE_SHOW_CALLBACK,
+            text=text,
+            callback_data=f"{SORT_SWITCH_CALLBACK_PREFIX}{target}:{archive_flag}",
         )
     ]
+
+
+def _archive_toggle_row(
+    include_archived: bool, sort_by: str | None = None
+) -> list[InlineKeyboardButton]:
+    """Одна кнопка-переключатель архива (нижней строкой списка).
+
+    С `sort_by` в callback добавляется текущая сортировка: иначе переключение
+    архива сбрасывало бы выбранный вид списка.
+    """
+    if include_archived:
+        text = ARCHIVE_HIDE_BUTTON_TEXT
+        base = ARCHIVE_HIDE_CALLBACK
+    else:
+        text = ARCHIVE_SHOW_BUTTON_TEXT
+        base = ARCHIVE_SHOW_CALLBACK
+    callback = base if sort_by is None else f"{base}:{sort_by}"
+    return [InlineKeyboardButton(text=text, callback_data=callback)]
 
 
 def format_homework_list(
@@ -326,6 +442,8 @@ def format_homework_list(
     today: date | None = None,
     include_archived: bool = False,
     show_archive_toggle: bool = False,
+    sort_by: str = SORT_BY_SUBJECT,
+    show_sort_toggle: bool = False,
 ) -> tuple[str, InlineKeyboardMarkup | None]:
     """Отформатировать список ДЗ: текст (HTML) и клавиатуру отметок.
 
@@ -341,31 +459,51 @@ def format_homework_list(
     при `show_archive_toggle=True` внизу клавиатуры появляется кнопка
     переключения архива, и она остаётся даже на пустом списке — иначе из
     группы, где все задания старше 7 дней, архив было бы не открыть.
+
+    `sort_by` (Шаг 19) — вид списка: `deadline` (по срочности, дефолт бота) или
+    `subject` (группировка по предметам, прежнее поведение форматтера).
+    `show_sort_toggle=True` добавляет компактную кнопку переключения вида рядом
+    с фильтром архива. По умолчанию выключено: старые вызовы (поиск, тесты)
+    получают прежний контракт.
     """
     reference_date = today or date.today()
+    render = _render_urgent if sort_by == SORT_BY_DEADLINE else _render
 
     if not items:
         if not show_archive_toggle:
             return EMPTY_LIST_TEXT, None
         # Архив показан, но и он пуст — «Заданий пока нет» честнее.
         text = EMPTY_LIST_TEXT if include_archived else EMPTY_ACTUAL_LIST_TEXT
-        return text, InlineKeyboardMarkup(
-            inline_keyboard=[_archive_toggle_row(include_archived)]
+        rows = []
+        if show_sort_toggle:
+            rows.append(_sort_toggle_row(sort_by, include_archived))
+        rows.append(
+            _archive_toggle_row(
+                include_archived, sort_by if show_sort_toggle else None
+            )
         )
+        return text, InlineKeyboardMarkup(inline_keyboard=rows)
 
     total = len(items)
     shown = max(1, min(total, limit))
     while True:
-        text, keyboard = _render(
+        text, keyboard = render(
             items, telegram_user_id, shown, total, reference_date
         )
         if len(text) <= TEXT_LIMIT or shown <= 1:
             break
         shown -= 1
 
-    if show_archive_toggle:
+    if show_archive_toggle or show_sort_toggle:
         rows = list(keyboard.inline_keyboard) if keyboard is not None else []
-        rows.append(_archive_toggle_row(include_archived))
+        if show_sort_toggle:
+            rows.append(_sort_toggle_row(sort_by, include_archived))
+        if show_archive_toggle:
+            rows.append(
+                _archive_toggle_row(
+                    include_archived, sort_by if show_sort_toggle else None
+                )
+            )
         keyboard = InlineKeyboardMarkup(inline_keyboard=rows)
 
     return text, keyboard
@@ -469,14 +607,17 @@ def group_invite_link(status: dict, bot_username: str = "") -> str:
     return f"https://t.me/{username}?start=join_{code}"
 
 
+def _posting_policy_text(posting_policy: str) -> str:
+    """Человеческое описание политики публикации (общее для всех экранов)."""
+    if posting_policy == POSTING_POLICY_EVERYONE:
+        return "публиковать могут все участники"
+    return "публикует только владелец"
+
+
 def format_group_status(status: dict, bot_username: str = "") -> str:
     """Статус группы: роль, политика, код и ссылка-приглашение."""
     role = "владелец" if status["is_owner"] else "участник"
-    policy = (
-        "публиковать могут все участники"
-        if status["posting_policy"] == POSTING_POLICY_EVERYONE
-        else "публикует только владелец"
-    )
+    policy = _posting_policy_text(status["posting_policy"])
     can_post = "да" if status["can_post"] else "нет"
     link = group_invite_link(status, bot_username)
 
@@ -567,6 +708,136 @@ def format_members(
             InlineKeyboardButton(
                 text=policy_text,
                 callback_data=f"policy:{policy_value}",
+            )
+        ]
+    )
+
+    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def _member_display_name(member: dict) -> str:
+    """Имя участника или заглушка по telegram_user_id (как в format_members)."""
+    return member.get("full_name") or f"Участник {member['telegram_user_id']}"
+
+
+def _member_role_mark(member: dict) -> str:
+    """Пометка роли в объединённом экране группы (Шаг 19)."""
+    if member.get("is_owner"):
+        return GROUP_ROLE_OWNER
+    if member.get("can_post"):
+        return GROUP_ROLE_CAN_POST
+    return GROUP_ROLE_MEMBER
+
+
+def format_group_screen(
+    status: dict,
+    members: list[dict],
+    bot_username: str = "",
+    limit: int = 30,
+) -> tuple[str, InlineKeyboardMarkup]:
+    """Объединённый экран «👥 Группа»: инвайт + состав + кнопки (Шаг 19).
+
+    Блок один, чтобы основное действие — пригласить участника — не терялось
+    за списком членов: код, ссылка и политика сверху, состав ниже. Управление
+    правами переехало в `grp:settings`, поэтому здесь только информационные
+    кнопки и выход.
+    """
+    from bot.keyboards import group_screen_keyboard
+
+    link = group_invite_link(status, bot_username)
+    lines = [
+        GROUP_SCREEN_HEADER,
+        f"Код приглашения: <code>{_escape(str(status.get('invite_code', '')))}</code>",
+        f"Политика публикации: {_posting_policy_text(status.get('posting_policy', ''))}",
+    ]
+    if link:
+        lines.append(f"Ссылка-приглашение: {link}")
+
+    total = len(members)
+    shown = max(0, min(total, limit))
+    lines.append("")
+    lines.append(GROUP_MEMBERS_HEADER_TEMPLATE.format(count=total))
+    for number, member in enumerate(members[:shown], start=1):
+        name = _escape(_member_display_name(member))
+        lines.append(f"{number}. {name} — {_member_role_mark(member)}")
+    if shown < total:
+        lines.append(f"Показаны первые {shown} из {total}")
+
+    return "\n".join(lines), group_screen_keyboard(
+        is_owner=bool(status.get("is_owner"))
+    )
+
+
+def format_group_settings(
+    members: list[dict],
+    posting_policy: str,
+    limit: int = 30,
+) -> tuple[str, InlineKeyboardMarkup]:
+    """Экран «⚙️ Настройки группы»: права участников и политика (Шаг 19).
+
+    Сделан расширяемым меню: заголовок и описание политики, затем текущее
+    управление публикацией. Состав показываем целиком, чтобы владелец видел
+    эффект выдачи права без прыжков между экранами. Callback-префиксы `sperm:`
+    и `spolicy:` отделены от `/members` (`perm:`/`policy:`), чтобы каждая
+    механика обновляла именно свой экран.
+    """
+    total = len(members)
+    shown = max(0, min(total, limit))
+    can_add = "да" if posting_policy == POSTING_POLICY_EVERYONE else "нет"
+
+    lines = [
+        GROUP_SETTINGS_HEADER,
+        GROUP_SETTINGS_HINT,
+        "",
+        f"Политика публикации: {_posting_policy_text(posting_policy)}",
+        f"Новые участники сразу могут добавлять задания: {can_add}",
+        "",
+        GROUP_MEMBERS_HEADER_TEMPLATE.format(count=total),
+    ]
+    rows: list[list[InlineKeyboardButton]] = []
+
+    for number, member in enumerate(members[:shown], start=1):
+        name = _escape(_member_display_name(member))
+        lines.append(f"{number}. {name} — {_member_role_mark(member)}")
+        if member.get("is_owner"):
+            # Право владельца снять нельзя — кнопки для него нет.
+            continue
+        can_post = bool(member.get("can_post"))
+        marker = "✅" if can_post else "🚫"
+        button_name = _truncate(_member_display_name(member), MEMBER_NAME_BUTTON_LIMIT)
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=f"{marker} {button_name}",
+                    callback_data=(
+                        f"sperm:{member['telegram_user_id']}:{0 if can_post else 1}"
+                    ),
+                )
+            ]
+        )
+
+    if shown < total:
+        lines.append(f"Показаны первые {shown} из {total}")
+
+    if posting_policy == POSTING_POLICY_EVERYONE:
+        policy_text = "Новым участникам: запретить"
+        policy_value = POSTING_POLICY_OWNER_ONLY
+    else:
+        policy_text = "Новым участникам: разрешить добавлять"
+        policy_value = POSTING_POLICY_EVERYONE
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text=policy_text,
+                callback_data=f"spolicy:{policy_value}",
+            )
+        ]
+    )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text="◀️ К группе",
+                callback_data="grp:back",
             )
         ]
     )
@@ -922,14 +1193,93 @@ def format_schedule_draft(
     return text, schedule_import_confirm_keyboard(has_existing=has_existing)
 
 
+def _group_by_weekday_indexed(
+    entries: list[dict],
+) -> list[tuple[object, list[tuple[int, dict]]]]:
+    """Сгруппировать слоты по дню недели, сохранив их индекс в списке.
+
+    Индекс нужен недельному просмотру с заданиями: привязка задания считается
+    по полному списку слотов (а не по урезанному), и по индексу её легко
+    сопоставить с отрисованным слотом.
+    """
+    groups: dict[object, list[tuple[int, dict]]] = {}
+    for index, entry in enumerate(entries):
+        groups.setdefault(entry.get("weekday"), []).append((index, entry))
+
+    def sort_key(weekday: object) -> tuple[int, str]:
+        if isinstance(weekday, int) and 0 <= weekday <= 6:
+            return (0, f"{weekday:02d}")
+        return (1, str(weekday))
+
+    return [
+        (weekday, groups[weekday]) for weekday in sorted(groups, key=sort_key)
+    ]
+
+
+def _attach_week_homework(
+    entries: list[dict], homework_items: list[dict] | None
+) -> dict[int, list[dict]]:
+    """Привязать задания недели к слотам расписания без дублирования.
+
+    Шаги (Шаг 19):
+    1. задание со сроком идёт к паре своего предмета в день недели срока;
+    2. если в этот день пары этого предмета нет (или срока нет вовсе) — к
+       первой паре предмета за неделю;
+    3. задание показывается не более одного раза, а задания без подходящего
+       предмета не показываются вовсе (они остаются в `/list`).
+
+    Возвращает `{индекс слота: [задания]}` в порядке следования заданий.
+    """
+    if not homework_items:
+        return {}
+
+    attached: dict[int, list[dict]] = {}
+    shown_items: set[int] = set()
+
+    for position, item in enumerate(homework_items):
+        if position in shown_items:
+            continue
+        subject_key = (item.get("subject") or "").strip().casefold()
+        if not subject_key:
+            continue
+
+        deadline = _deadline_as_date(item.get("deadline"))
+        target_weekday = deadline.weekday() if deadline is not None else None
+        same_subject = [
+            index
+            for index, entry in enumerate(entries)
+            if (entry.get("subject") or "").strip().casefold() == subject_key
+        ]
+        if not same_subject:
+            continue
+
+        matching = [
+            index
+            for index in same_subject
+            if target_weekday is None or entries[index].get("weekday") == target_weekday
+        ]
+        target_index = matching[0] if matching else same_subject[0]
+        attached.setdefault(target_index, []).append(item)
+        shown_items.add(position)
+
+    return attached
+
+
 def _render_schedule_text(
     entries: list[dict],
     shown: int,
     schedule_mode: str,
     current_week_parity: str | None,
     is_personal: bool,
+    homework_items: list[dict] | None = None,
+    telegram_user_id: int = 0,
 ) -> str:
-    """Текст недельного просмотра для первых `shown` слотов."""
+    """Текст недельного просмотра для первых `shown` слотов.
+
+    `homework_items` (Шаг 19) — активные задания группы: привязанные к парам
+    задания печатаются строкой `└ ...` прямо под предметом. `telegram_user_id`
+    нужен для отметки выполнения `✅`; ноль — задания не показываем.
+    """
     lines: list[str] = ["📅 <b>Расписание</b>"]
     lines.append(
         SCHEDULE_SOURCE_PERSONAL if is_personal else SCHEDULE_SOURCE_GROUP
@@ -940,20 +1290,28 @@ def _render_schedule_text(
             + SCHEDULE_PARITY_SUFFIXES.get(current_week_parity or "", "")
         )
 
+    attached = _attach_week_homework(entries, homework_items)
+
     if not entries:
         lines.append("")
         lines.append(SCHEDULE_EMPTY_TEXT)
     else:
-        for weekday, day_entries in _group_by_weekday(entries[:shown]):
+        for weekday, day_entries in _group_by_weekday_indexed(entries[:shown]):
             lines.append("")
             lines.append(f"<b>{_weekday_name(weekday)}</b>")
-            for entry in day_entries:
+            for index, entry in day_entries:
                 # Предмет приходит из ответа бэкенда, но фактически его вводил
                 # пользователь — экранируем.
                 lines.append(
                     f"• {_escape(entry.get('subject') or '')}"
                     f"{_week_type_suffix(entry)}"
                 )
+                for item in attached.get(index, []):
+                    lines.append(
+                        _homework_day_line(
+                            item, telegram_user_id, "└ ", with_subject=False
+                        )
+                    )
 
         if shown < len(entries):
             lines.append("")
@@ -974,12 +1332,15 @@ def format_schedule_week(
     schedule_mode: str = SCHEDULE_MODE_WEEKLY,
     current_week_parity: str | None = None,
     active: str = SCHEDULE_NAV_WEEK,
+    homework_items: list[dict] | None = None,
+    telegram_user_id: int = 0,
 ) -> tuple[str, InlineKeyboardMarkup]:
-    """Недельный просмотр: чистый список Пн..Вс без кнопок удаления.
+    """Недельный просмотр: слоты Пн..Вс, у своих предметов — задания.
 
     Правка живёт в отдельном меню (`⚙️ Настроить`), поэтому здесь остаются
     только навигация по дням и вход в настройку. Урезание по `limit` и лимиту
-    Telegram (4096) — как в прежнем `format_schedule`.
+    Telegram (4096) учитывает и строки заданий: при переполнении показываем
+    меньше слотов, а не теряем конец сообщения.
     """
     from bot.keyboards import schedule_nav_keyboard
 
@@ -988,7 +1349,13 @@ def format_schedule_week(
 
     while True:
         text = _render_schedule_text(
-            entries, shown, schedule_mode, current_week_parity, is_personal
+            entries,
+            shown,
+            schedule_mode,
+            current_week_parity,
+            is_personal,
+            homework_items=homework_items,
+            telegram_user_id=telegram_user_id,
         )
         if len(text) <= TEXT_LIMIT or shown <= 0:
             break
@@ -1006,12 +1373,15 @@ def format_schedule(
     *,
     is_personal: bool = False,
     active: str = SCHEDULE_NAV_WEEK,
+    homework_items: list[dict] | None = None,
+    telegram_user_id: int = 0,
 ) -> tuple[str, InlineKeyboardMarkup]:
     """Совместимая обёртка над `format_schedule_week`.
 
     `is_owner` больше не влияет на клавиатуру: удаление слотов переехало в
     экран правки дня, а навигация нужна всем. Параметр оставлен, чтобы старые
-    вызовы не падали.
+    вызовы не падали. `homework_items`/`telegram_user_id` — задания рядом с
+    парами (Шаг 19).
     """
     return format_schedule_week(
         entries,
@@ -1020,6 +1390,8 @@ def format_schedule(
         schedule_mode=schedule_mode,
         current_week_parity=current_week_parity,
         active=active,
+        homework_items=homework_items,
+        telegram_user_id=telegram_user_id,
     )
 
 

@@ -439,6 +439,28 @@ async def test_list_homework_passes_include_archived(fake_http: _Recorder) -> No
 
 
 @pytest.mark.anyio
+async def test_list_homework_passes_sort_by_only_when_given(
+    fake_http: _Recorder,
+) -> None:
+    """Шаг 19: sort_by добавляется в query только когда задан."""
+    fake_http.queue(_json_response(200, []))
+    fake_http.queue(_json_response(200, []))
+
+    await api_client.list_homework(555)
+    await api_client.list_homework(555, sort_by="deadline")
+
+    assert fake_http.calls[0]["kwargs"]["params"] == {
+        "telegram_user_id": 555,
+        "include_archived": False,
+    }
+    assert fake_http.calls[1]["kwargs"]["params"] == {
+        "telegram_user_id": 555,
+        "include_archived": False,
+        "sort_by": "deadline",
+    }
+
+
+@pytest.mark.anyio
 async def test_search_homework_none_on_404_and_list_on_200(
     fake_http: _Recorder,
 ) -> None:
@@ -837,6 +859,28 @@ async def test_draft_schedule_sends_base64_file_payload(fake_http: _Recorder) ->
         "file_base64": "ZmFrZQ==",
         "filename": "schedule.jpg",
         "mime_type": "image/jpeg",
+    }
+
+
+@pytest.mark.anyio
+async def test_draft_schedule_sends_fixed_weekday_only_when_given(
+    fake_http: _Recorder,
+) -> None:
+    """Шаг 19: день быстрого заполнения уходит в JSON только если задан."""
+    fake_http.queue(_json_response(200, {"slots": []}))
+    fake_http.queue(_json_response(200, {"slots": []}))
+
+    await api_client.draft_schedule(555, raw_text="Химия")
+    await api_client.draft_schedule(
+        555, raw_text="Математика, физика", fixed_weekday=0
+    )
+
+    assert "fixed_weekday" not in fake_http.calls[0]["kwargs"]["json"]
+    assert fake_http.calls[1]["kwargs"]["json"] == {
+        "telegram_user_id": 555,
+        "scope": "group",
+        "raw_text": "Математика, физика",
+        "fixed_weekday": 0,
     }
 
 
