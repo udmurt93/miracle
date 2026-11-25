@@ -36,7 +36,7 @@ function groupHeader(ctx) {
       type: 'button',
       'aria-label': 'Настройки группы',
       html: icons.settings(21),
-      onClick: () => ctx.goTab('group'),
+      onClick: () => ctx.openGroupSettings(),
     }),
   );
 }

@@ -131,3 +131,50 @@ def test_dev_auth_issues_working_bearer_token(client, webapp_env, monkeypatch) -
     me = client.get("/groups/me", headers=headers)
     assert me.status_code == 200
     assert me.json()["invite_code"] == created.json()["invite_code"]
+
+
+def test_schedule_and_group_views_are_served(client, webapp_env) -> None:
+    """Экраны Шага 20.2 отдаются как ES-модули, а не 404."""
+    schedule = client.get("/app/js/views/schedule.js")
+    assert schedule.status_code == 200
+    assert "renderSchedule" in schedule.text
+    assert "openSettingsSheet" in schedule.text
+
+    group = client.get("/app/js/views/group.js")
+    assert group.status_code == 200
+    assert "renderGroup" in group.text
+    assert "renderGroupSettings" in group.text
+
+
+def test_dev_bearer_reads_members_and_qr(client, webapp_env, monkeypatch) -> None:
+    """Сквозной dev-сценарий: Bearer без telegram_user_id читает состав и QR.
+
+    Mini App не передаёт `telegram_user_id`: личность определяется только
+    токеном. QR приходит PNG-байтами, а не JSON.
+    """
+    monkeypatch.setenv("WEBAPP_DEV_MODE", "true")
+    get_settings.cache_clear()
+
+    auth = client.post(
+        "/auth/dev", json={"telegram_user_id": 2002, "username": "qr-dev"}
+    )
+    assert auth.status_code == 200, auth.text
+    headers = {"Authorization": f"Bearer {auth.json()['access_token']}"}
+
+    created = client.post(
+        "/groups", headers=headers, json={"full_name": "Dev Owner"}
+    )
+    assert created.status_code == 200, created.text
+
+    members = client.get("/groups/members", headers=headers)
+    assert members.status_code == 200, members.text
+    payload = members.json()
+    assert len(payload) == 1
+    assert payload[0]["telegram_user_id"] == 2002
+    assert payload[0]["is_owner"] is True
+    assert payload[0]["can_post"] is True
+
+    qr = client.get("/groups/me/qr", headers=headers)
+    assert qr.status_code == 200, qr.text
+    assert qr.headers["content-type"] == "image/png"
+    assert qr.content[:8] == b"\x89PNG\r\n\x1a\n"

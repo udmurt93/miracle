@@ -124,6 +124,43 @@ export function joinGroup(inviteCode, fullName = null) {
   });
 }
 
+/** Политика публикации: "owner_only" | "everyone" (только владелец). */
+export function updatePublishPolicy(policy) {
+  return request('/groups/policy', { method: 'POST', body: { policy } });
+}
+
+/** Выдать/отозвать право публикации у участника (только владелец). */
+export function setMemberPermission(targetTelegramUserId, canPost) {
+  return request('/groups/members/permission', {
+    method: 'POST',
+    body: {
+      target_telegram_user_id: targetTelegramUserId,
+      can_post: Boolean(canPost),
+    },
+  });
+}
+
+export function leaveGroup() {
+  return request('/groups/leave', { method: 'POST', body: {} });
+}
+
+/**
+ * PNG QR-кода приглашения. `GET /groups/me/qr` отдаёт картинку, а не JSON,
+ * поэтому скачиваем с Bearer-заголовком и возвращаем локальный blob URL.
+ */
+export async function fetchGroupQrBlob() {
+  const headers = accessToken ? { Authorization: `Bearer ${accessToken}` } : {};
+  const response = await fetch('/groups/me/qr', { headers });
+  if (!response.ok) {
+    throw new ApiError(response.status, await errorDetail(response));
+  }
+  const blob = await response.blob();
+  return {
+    blobUrl: URL.createObjectURL(blob),
+    mimeType: response.headers.get('content-type') || blob.type || '',
+  };
+}
+
 /* --- Задания --- */
 
 export function listHomework({ includeArchived = false, sortBy = 'deadline' } = {}) {
@@ -188,4 +225,73 @@ export async function fetchAttachmentBlob(downloadUrl) {
 
 export function listSchedule(scope = 'effective') {
   return request(`/schedule${query({ scope })}`);
+}
+
+/** Добавить/обновить одну пару. scope: "group" | "personal". */
+export function addScheduleEntry({ weekday, subject, weekType = 'every', scope = 'group' }) {
+  return request('/schedule', {
+    method: 'POST',
+    body: { weekday, subject, week_type: weekType, scope },
+  });
+}
+
+export function deleteScheduleEntry({ entryId, scope = 'group' }) {
+  return request('/schedule/delete', {
+    method: 'POST',
+    body: { entry_id: entryId, scope },
+  });
+}
+
+/** Режим расписания группы: "weekly" | "biweekly" (+ чётность текущей недели). */
+export function updateScheduleMode({ scheduleMode, currentWeekParity = null }) {
+  return request('/schedule/mode', {
+    method: 'POST',
+    body: {
+      schedule_mode: scheduleMode,
+      current_week_parity: currentWeekParity,
+    },
+  });
+}
+
+/** Скопировать общее расписание группы в своё личное. */
+export function copyPersonalSchedule() {
+  return request('/schedule/personal/copy', { method: 'POST', body: {} });
+}
+
+/** Сбросить личное расписание и снова жить по общему. */
+export function clearPersonalSchedule() {
+  return request('/schedule/personal/clear', { method: 'POST', body: {} });
+}
+
+/**
+ * Черновой разбор расписания из текста или файла. В БД ничего не пишет.
+ * Файл едет JSON+base64 (multipart в проекте не подключён).
+ */
+export function draftSchedule({
+  scope = 'group',
+  rawText = null,
+  fileBase64 = null,
+  filename = null,
+  mimeType = null,
+  fixedWeekday = null,
+}) {
+  return request('/schedule/draft', {
+    method: 'POST',
+    body: {
+      scope,
+      raw_text: rawText,
+      file_base64: fileBase64,
+      filename,
+      mime_type: mimeType,
+      fixed_weekday: fixedWeekday,
+    },
+  });
+}
+
+/** Массовое сохранение пачек слотов; replace=true заменяет выбранную область. */
+export function bulkSaveSchedule({ scope = 'group', replace = false, slots = [] }) {
+  return request('/schedule/bulk', {
+    method: 'POST',
+    body: { scope, replace: Boolean(replace), slots },
+  });
 }

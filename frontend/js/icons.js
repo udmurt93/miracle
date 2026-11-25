@@ -104,6 +104,35 @@ export const spark = (size = 22) => svg(
   size,
 );
 
+export const info = (size = 18) => svg(
+  '<circle cx="12" cy="12" r="8.5"/><path d="M12 11.2v5.3M12 7.9h.01"/>',
+  size,
+);
+
+export const crown = (size = 14) => svg(
+  '<path d="M4 17.5h16l-1.4-8.6-4.1 3.5L12 5.8 8.5 12.4 4.4 8.9z"/>',
+  size,
+);
+
+export const qr = (size = 20) => svg(
+  '<rect x="4" y="4" width="6" height="6" rx="1.2"/>' +
+  '<rect x="14" y="4" width="6" height="6" rx="1.2"/>' +
+  '<rect x="4" y="14" width="6" height="6" rx="1.2"/>' +
+  '<path d="M14 14h3v3h-3zM19.5 14h.5M14 19.5h.5M17.5 19.5h3"/>',
+  size,
+);
+
+export const link = (size = 20) => svg(
+  '<path d="M10.2 14.1a3.6 3.6 0 0 0 5.1 0l2.1-2.1a3.6 3.6 0 0 0-5.1-5.1l-1.1 1.1"/>' +
+  '<path d="M13.8 9.9a3.6 3.6 0 0 0-5.1 0l-2.1 2.1a3.6 3.6 0 0 0 5.1 5.1l1.1-1.1"/>',
+  size,
+);
+
+export const upload = (size = 20) => svg(
+  '<path d="M12 15.5V4M7.5 8 12 3.5 16.5 8M4.5 19.5h15"/>',
+  size,
+);
+
 /* --- Иллюстрации (линейный монохром по мотивам референса) --- */
 
 export function logoMark(size = 64) {

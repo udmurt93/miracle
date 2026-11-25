@@ -33,6 +33,11 @@ const state = {
   homeFilter: 'active',
   searchQuery: '',
   searchFilter: 'all',
+  // Под-экран «Настройки группы» живёт внутри вкладки «Группа».
+  groupScreen: 'main',
+  // Выбранная область и период расписания переживают переключение вкладок.
+  scheduleScope: 'group',
+  schedulePeriod: 'today',
   authError: null,
   inviteError: null,
 };
@@ -114,6 +119,9 @@ async function goTab(tabId) {
   if (tabId === 'home') {
     state.homeMode = 'home';
   }
+  if (tabId === 'group') {
+    state.groupScreen = 'main';
+  }
   updateTabbar();
   platform.haptic('selection');
 
@@ -125,6 +133,45 @@ async function goTab(tabId) {
     }
   }
   await renderCurrent();
+}
+
+/** Шестерёнка «Главной»: владельцу — настройки группы, остальным — группа. */
+async function openGroupSettings() {
+  state.tab = 'group';
+  state.groupScreen = state.group?.is_owner ? 'settings' : 'main';
+  updateTabbar();
+  platform.haptic('selection');
+  try {
+    state.members = await api.getGroupMembers();
+  } catch {
+    // Экран нарисуется и с прежним списком.
+  }
+  await renderCurrent();
+}
+
+/** Свежие флаги группы и состав участников после мутаций. */
+async function refreshGroup() {
+  try {
+    state.group = await api.getMyGroup();
+  } catch {
+    // Сеть могла отвалиться — оставляем прежний статус.
+  }
+  try {
+    state.members = await api.getGroupMembers();
+  } catch {
+    // Состав не критичен для отрисовки.
+  }
+}
+
+/** Выход из группы: API → чистый онбординг. */
+async function leaveGroup() {
+  await api.leaveGroup();
+  state.group = null;
+  state.members = [];
+  state.groupScreen = 'main';
+  authStatus = 'onboarding';
+  showTabbar(false);
+  onboarding.renderWelcome(screen, ctx);
 }
 
 function openArchive() {
@@ -221,6 +268,9 @@ const ctx = {
   goTab,
   openArchive,
   openHome,
+  openGroupSettings,
+  refreshGroup,
+  leaveGroup,
   renderCurrent,
   refreshCurrent: renderCurrent,
   retryAuth: bootstrap,
