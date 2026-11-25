@@ -14,9 +14,29 @@ from backend.app.auth import (
 )
 from backend.app.config import get_settings
 from backend.app.db import get_db
-from backend.app.schemas import TelegramAuthOut, TelegramAuthRequest
+from backend.app.schemas import (
+    TelegramAuthOut,
+    TelegramAuthRequest,
+    TelegramDevAuthRequest,
+)
 
 router = APIRouter(prefix="/auth", tags=["auth"])
+
+
+def _auth_response(user, username: str | None, access_token: str) -> TelegramAuthOut:
+    """Единый ответ для Telegram- и dev-входа.
+
+    Клиент Mini App ожидает одинаковый контракт: Bearer-токен + текущая
+    группа (None — пользователь ещё не вступил ни в одну).
+    """
+    settings = get_settings()
+    return TelegramAuthOut(
+        access_token=access_token,
+        expires_in=settings.auth_token_ttl_seconds,
+        telegram_user_id=user.telegram_user_id,
+        username=username,
+        group_id=user.group_id,
+    )
 
 
 @router.post("/telegram", response_model=TelegramAuthOut)
@@ -59,10 +79,42 @@ def telegram_auth_endpoint(
     session.commit()
     session.refresh(user)
 
-    return TelegramAuthOut(
-        access_token=access_token,
-        expires_in=settings.auth_token_ttl_seconds,
-        telegram_user_id=user_data["telegram_user_id"],
-        username=user_data["username"],
-        group_id=user.group_id,
+    return _auth_response(user, user_data["username"], access_token)
+
+
+@router.post("/dev", response_model=TelegramAuthOut)
+def dev_auth_endpoint(
+    payload: TelegramDevAuthRequest,
+    session: Session = Depends(get_db),
+) -> TelegramAuthOut:
+    """Локальный вход для браузера. Строго за флагом WEBAPP_DEV_MODE.
+
+    404 (а не 403) — чтобы в продакшене эндпоинт был неотличим от
+    несуществующего: никакой информации о конфигурации наружу.
+    """
+    settings = get_settings()
+    if not settings.webapp_dev_mode:
+        raise HTTPException(status_code=404, detail="Not Found")
+
+    try:
+        secret = get_token_secret(settings)
+        access_token = create_access_token(
+            payload.telegram_user_id,
+            secret,
+            ttl_seconds=settings.auth_token_ttl_seconds,
+        )
+    except AuthError as exc:
+        raise HTTPException(
+            status_code=503,
+            detail="Auth is not configured: TELEGRAM_BOT_TOKEN/AUTH_SECRET is empty",
+        ) from exc
+
+    user = crud.get_or_create_bare_user(
+        session,
+        payload.telegram_user_id,
+        payload.username,
     )
+    session.commit()
+    session.refresh(user)
+
+    return _auth_response(user, payload.username, access_token)

@@ -5,7 +5,10 @@ from aiogram.types import (
     InlineKeyboardMarkup,
     KeyboardButton,
     ReplyKeyboardMarkup,
+    WebAppInfo,
 )
+
+from bot.config import settings as bot_settings
 
 from bot.formatting import (
     SCHEDULE_ENABLE_BIWEEKLY_BUTTON_TEXT,
@@ -52,6 +55,29 @@ def main_menu_keyboard() -> ReplyKeyboardMarkup:
         resize_keyboard=True,
         is_persistent=True,
     )
+
+
+def webapp_keyboard() -> InlineKeyboardMarkup | None:
+    """Inline-кнопка открытия Mini App.
+
+    Только при настроенном WEBAPP_URL, начинающемся с https:// — Telegram
+    отклоняет http-адреса. Пустой URL возвращает None: вызывающий код не
+    добавляет ни строки, и старые тесты/поведение бота не меняются.
+    """
+    url = (bot_settings.webapp_url or "").strip()
+    if not url.startswith("https://"):
+        return None
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text="📱 Открыть приложение",
+                    web_app=WebAppInfo(url=url),
+                )
+            ]
+        ]
+    )
+
 
 def onboarding_keyboard() -> InlineKeyboardMarkup:
     """Клавиатура онбординга: создать группу или присоединиться по коду."""

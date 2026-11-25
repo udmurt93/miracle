@@ -20,6 +20,7 @@ from bot.keyboards import (
     leave_confirmation_keyboard,
     main_menu_keyboard,
     onboarding_keyboard,
+    webapp_keyboard,
 )
 from bot.states import OnboardingStates
 
@@ -54,6 +55,15 @@ async def _show_status(message: Message, status: dict, bot_username: str) -> Non
         parse_mode="HTML",
         reply_markup=main_menu_keyboard(),
     )
+    # Кнопка Mini App — отдельным сообщением: в одном сообщении Telegram
+    # нельзя совместить reply-клавиатуру и inline-кнопку. URL не задан →
+    # дополнительного сообщения нет, поведение бота прежнее.
+    webapp_markup = webapp_keyboard()
+    if webapp_markup is not None:
+        await message.answer(
+            "📱 Задания, расписание и группа — в приложении Miracle.",
+            reply_markup=webapp_markup,
+        )
 
 
 async def _send_onboarding(message: Message) -> None:

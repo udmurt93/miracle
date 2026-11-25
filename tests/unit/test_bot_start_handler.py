@@ -15,6 +15,7 @@ from aiogram.types import ReplyKeyboardMarkup, ReplyKeyboardRemove
 
 from bot import api_client
 from bot.api_client import ApiError
+from bot.config import settings as bot_settings
 from bot.keyboards import MAIN_MENU_BUTTONS
 from tests.unit.conftest import feed_callback, feed_message
 
@@ -408,3 +409,62 @@ async def test_leave_confirm_removes_main_menu_keyboard(
     await feed_callback(dp, bot, "leave:confirm", 1023)
 
     assert isinstance(session_fake.sent[-1]["reply_markup"], ReplyKeyboardRemove)
+
+
+# --- кнопка Mini App (Шаг 20.1) ---
+
+
+def _webapp_buttons(messages: list[dict]) -> list:
+    """Все inline-кнопки WebApp по отправленным сообщениям."""
+    buttons = []
+    for message in messages:
+        markup = message.get("reply_markup")
+        inline = getattr(markup, "inline_keyboard", None)
+        if not inline:
+            continue
+        for row in inline:
+            for button in row:
+                if getattr(button, "web_app", None) is not None:
+                    buttons.append(button)
+    return buttons
+
+
+@pytest.mark.anyio
+async def test_start_with_webapp_url_adds_webapp_button(
+    dp, bot, session_fake, monkeypatch
+) -> None:
+    monkeypatch.setattr(bot_settings, "webapp_url", "https://example.com/app")
+
+    async def fake_register(*args, **kwargs) -> dict:
+        return {}
+
+    async def fake_get(*args, **kwargs) -> dict:
+        return STATUS
+
+    _patch(monkeypatch, register_user=fake_register, get_my_group=fake_get)
+
+    await feed_message(dp, bot, "/start", 1030)
+
+    buttons = _webapp_buttons(session_fake.sent)
+    assert len(buttons) == 1
+    assert buttons[0].text == "📱 Открыть приложение"
+    assert buttons[0].web_app.url == "https://example.com/app"
+
+
+@pytest.mark.anyio
+async def test_start_without_webapp_url_has_no_webapp_button(
+    dp, bot, session_fake, monkeypatch
+) -> None:
+    monkeypatch.setattr(bot_settings, "webapp_url", "")
+
+    async def fake_register(*args, **kwargs) -> dict:
+        return {}
+
+    async def fake_get(*args, **kwargs) -> dict:
+        return STATUS
+
+    _patch(monkeypatch, register_user=fake_register, get_my_group=fake_get)
+
+    await feed_message(dp, bot, "/start", 1031)
+
+    assert _webapp_buttons(session_fake.sent) == []

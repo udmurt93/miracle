@@ -35,6 +35,12 @@ class Settings(BaseSettings):
     # Потолок размера одного файла. Совпадает с лимитом импорта расписания:
     # 10 МБ — разумный компромисс для JSON+base64 и Telegram Bot API.
     max_attachment_bytes: int = 10 * 1024 * 1024
+    # URL Telegram Mini App (кнопка в боте). Пусто — кнопка не показывается,
+    # пока приложение не развёрнуто на https-домене.
+    webapp_url: str = ""
+    # Локальный dev-вход по telegram_user_id без подписи Telegram. Строго
+    # выключен по умолчанию: включает только явный WEBAPP_DEV_MODE=true.
+    webapp_dev_mode: bool = False
 
 
 @lru_cache

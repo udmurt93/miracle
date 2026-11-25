@@ -28,6 +28,17 @@ class TelegramAuthOut(BaseModel):
     group_id: int | None = None
 
 
+class TelegramDevAuthRequest(BaseModel):
+    """Локальный вход без Telegram: только когда WEBAPP_DEV_MODE=true.
+
+    Нужен, чтобы открывать Mini App в обычном браузере (`/app?dev_user_id=1001`)
+    без VPN и живой подписи initData. В продакшене эндпоинт отвечает 404.
+    """
+
+    telegram_user_id: int
+    username: str | None = None
+
+
 class GroupStatusOut(BaseModel):
     """Статус группы глазами конкретного пользователя (для онбординга бота).
 
