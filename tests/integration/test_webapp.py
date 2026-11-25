@@ -7,9 +7,19 @@
 
 from __future__ import annotations
 
+import re
+from pathlib import Path
+
 import pytest
 
 from backend.app.config import get_settings
+
+FRONTEND_DIR = Path(__file__).resolve().parents[2] / "frontend"
+
+# Локальный ES-импорт: только относительные пути с расширением .js. Глобальная
+# регулярка нужна, чтобы проверка автоматически подхватывала новые вьюхи
+# (например, Шага 20.2), а не список, поддерживаемый руками.
+LOCAL_ES_IMPORT_RE = re.compile(r"from\s+['\"](\.[^'\"]+)['\"]")
 
 
 @pytest.fixture
@@ -53,6 +63,36 @@ def test_app_static_assets_are_served(client, webapp_env) -> None:
     platform = client.get("/app/js/platform.js")
     assert platform.status_code == 200
     assert "waitForPlatform" in platform.text
+
+
+def test_all_local_es_imports_exist_and_are_served(client, webapp_env) -> None:
+    """Все относительные import в frontend/js должны резолвиться и отдаваться.
+
+    Белый экран из-за `./icons.js` внутри `views/` ловится здесь до браузера:
+    проверяется реальный файл на диске и URL, по которому его запросит браузер
+    (`/app/js/...`).
+    """
+    js_files = sorted((FRONTEND_DIR / "js").rglob("*.js"))
+    assert js_files, "frontend/js не содержит ES-модулей"
+
+    checked: list[str] = []
+    for source in js_files:
+        text = source.read_text(encoding="utf-8")
+        for specifier in LOCAL_ES_IMPORT_RE.findall(text):
+            target = (source.parent / specifier).resolve()
+            where = source.relative_to(FRONTEND_DIR).as_posix()
+            assert target.is_file(), f"{where}: import '{specifier}' ведёт в несуществующий файл"
+
+            relative = target.relative_to(FRONTEND_DIR.resolve()).as_posix()
+            response = client.get(f"/app/{relative}")
+            assert response.status_code == 200, (
+                f"{where}: import '{specifier}' отдаёт {response.status_code} "
+                f"по /app/{relative}"
+            )
+            checked.append(f"{where} -> {specifier}")
+
+    # Санити-чек: регулярка действительно что-то нашла, а не прошла вхолостую.
+    assert checked, "не найдено ни одного локального ES-импорта"
 
 
 # --- dev-вход ---

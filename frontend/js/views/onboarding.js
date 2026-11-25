@@ -6,9 +6,9 @@
  * Инвайт из start_param применяется автоматически до запроса группы.
  */
 
-import * as icons from './icons.js';
-import { getDevUserId, getInitData, getStartParam, haptic } from './platform.js';
-import { el, icon } from './ui.js';
+import * as icons from '../icons.js';
+import { getDevUserId, getInitData, getStartParam, haptic } from '../platform.js';
+import { el, icon } from '../ui.js';
 
 function normalizeInvite(raw) {
   const value = String(raw || '').trim();
