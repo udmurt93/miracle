@@ -11,4 +11,6 @@ python-dotenv
 httpx
 PyJWT
 qrcode[pil]
+Pillow
+openpyxl
 pytest

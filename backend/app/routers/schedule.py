@@ -2,9 +2,12 @@ from __future__ import annotations
 
 import base64
 import binascii
+import io
+import logging
 from datetime import date
 
 from fastapi import APIRouter, Depends, HTTPException
+from PIL import Image
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -38,6 +41,8 @@ from backend.app.schemas import (
 
 router = APIRouter(prefix="/schedule", tags=["schedule"])
 
+logger = logging.getLogger("miracle.schedule")
+
 # Файл расписания (CSV/XLSX/фото) целиком едет в JSON как base64: 10 МБ —
 # разумный потолок для фото доски и таблицы, а не для произвольного архива.
 MAX_SCHEDULE_FILE_BYTES = 10 * 1024 * 1024
@@ -49,6 +54,22 @@ IMAGE_EXTENSION_MIME_TYPES = {
     ".png": "image/png",
     ".webp": "image/webp",
 }
+
+# Telegram присылает CSV с разными mime: text/csv, text/comma-separated-values,
+# application/vnd.ms-excel (так Excel регистрирует CSV в Windows) и
+# application/octet-stream. Определять тип только по расширению нельзя:
+# у документа в Telegram имя файла может быть без расширения.
+CSV_MIME_TYPES = (
+    "text/csv",
+    "text/comma-separated-values",
+    "application/csv",
+    "application/vnd.ms-excel",
+    "application/msexcel",
+)
+XLSX_MIME_TYPES = (
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    "application/vnd.ms-excel.sheet.macroenabled.12",
+)
 
 
 def _resolve_member(session: Session, telegram_user_id: int) -> tuple[User, Group]:
@@ -149,14 +170,29 @@ def _call_llm(func, *args, **kwargs):
     503 — модель недоступна (после ретраев 503/429 или сетевого обрыва);
     502 — ответ пришёл, но не разобрался. Те же коды, что в homework.py:
     клиент не должен различать «расписание» и «задание» по типу ошибки.
+
+    Причина пишется в лог `miracle.schedule` (WARNING/ERROR): HTTP-код для
+    клиента один, а причины разные — неверная модель, огромный промпт,
+    битая картинка. Без лога их не различить.
     """
     try:
         return func(*args, **kwargs)
     except LLMUnavailableError as exc:
+        logger.error(
+            "LLM unavailable on %s: %s",
+            getattr(func, "__name__", func),
+            exc.reason,
+        )
         raise HTTPException(
             status_code=503, detail="LLM service is temporarily unavailable"
         ) from exc
     except LLMParsingError as exc:
+        logger.error(
+            "LLM response is not parsable on %s: %s | response=%r",
+            getattr(func, "__name__", func),
+            exc.reason,
+            (exc.raw_response or "")[:300],
+        )
         raise HTTPException(
             status_code=502, detail="Failed to parse LLM response"
         ) from exc
@@ -175,6 +211,36 @@ def _image_mime_type(mime_type: str | None, filename: str | None) -> str | None:
     if normalized in SUPPORTED_IMAGE_MIME_TYPES:
         return normalized
     return IMAGE_EXTENSION_MIME_TYPES.get(_filename_extension(filename))
+
+
+def _table_extension(mime_type: str | None, filename: str | None) -> str:
+    """Решение, чем читать таблицу: ('.csv', '.xlsx', '.xls') или ''.
+
+    Сначала расширение имени, затем mime. `.xls` возвращается отдельно:
+    роутер отдаёт для него понятный 400 («пересохраните в .xlsx»), а не
+    общее «неизвестный формат».
+    """
+    extension = _filename_extension(filename)
+    if extension in SUPPORTED_TABLE_EXTENSIONS or extension == ".xls":
+        return extension
+
+    normalized = (mime_type or "").strip().lower()
+    # application/vnd.ms-excel — это и CSV, и старый .xls; расширение уже
+    # проверено выше, поэтому здесь трактуем как CSV (частая подача от Telegram).
+    if normalized in CSV_MIME_TYPES:
+        return ".csv"
+    if normalized in XLSX_MIME_TYPES:
+        return ".xlsx"
+    return ""
+
+
+def _image_dimensions(data: bytes) -> tuple[int, int] | None:
+    """Габариты фото для INFO-лога: без них непонятно, что именно прислали."""
+    try:
+        with Image.open(io.BytesIO(data)) as image:
+            return image.size
+    except Exception:  # noqa: BLE001 — только для лога, разбор всё равно ниже
+        return None
 
 
 def _decode_file_base64(payload: ScheduleDraftRequest) -> bytes:
@@ -201,7 +267,12 @@ def _parse_schedule_source(
     payload: ScheduleDraftRequest,
     known_subjects: list[str],
 ):
-    """Разобрать ровно один источник черновика: текст или файл."""
+    """Разобрать ровно один источник черновика: текст или файл.
+
+    Любая ошибка пользовательского ввода (битый файл, старый .xls, битая
+    картинка, неподдерживаемый mime) — ValueError → HTTP 400. Запрос с
+    нечитаемым файлом не должен выглядеть как внутренний сбой сервера.
+    """
     has_text = bool((payload.raw_text or "").strip())
     has_file = bool((payload.file_base64 or "").strip())
     if has_text == has_file:
@@ -212,6 +283,12 @@ def _parse_schedule_source(
         )
 
     if has_text:
+        logger.info(
+            "Schedule draft from text: group_id=%s length=%s schedule_mode=%s",
+            group.id,
+            len(payload.raw_text or ""),
+            group.schedule_mode,
+        )
         return _call_llm(
             parse_schedule_text,
             payload.raw_text,
@@ -222,22 +299,73 @@ def _parse_schedule_source(
     data = _decode_file_base64(payload)
     filename = (payload.filename or "").strip()
     extension = _filename_extension(filename)
+    mime_type = (payload.mime_type or "").strip().lower()
+
+    logger.info(
+        "Schedule draft from file: group_id=%s filename=%r mime_type=%r "
+        "size=%s bytes schedule_mode=%s",
+        group.id,
+        filename,
+        mime_type,
+        len(data),
+        group.schedule_mode,
+    )
 
     image_mime = _image_mime_type(payload.mime_type, filename)
     if image_mime is not None:
-        return _call_llm(
-            parse_schedule_image,
-            data,
+        dimensions = _image_dimensions(data)
+        logger.info(
+            "Schedule draft image: filename=%r mime=%s dimensions=%s size=%s",
+            filename,
             image_mime,
-            known_subjects=known_subjects,
-            schedule_mode=group.schedule_mode,
+            dimensions,
+            len(data),
         )
-
-    if extension in SUPPORTED_TABLE_EXTENSIONS:
         try:
-            text = extract_text_from_table(data, filename)
+            return _call_llm(
+                parse_schedule_image,
+                data,
+                image_mime,
+                known_subjects=known_subjects,
+                schedule_mode=group.schedule_mode,
+            )
         except ValueError as exc:
+            # Битая картинка (Pillow не открыл) — ошибка входа, не 500.
+            logger.warning(
+                "Schedule draft image rejected: filename=%r mime=%s error=%s",
+                filename,
+                image_mime,
+                exc,
+            )
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    table_extension = _table_extension(payload.mime_type, filename)
+    if table_extension in SUPPORTED_TABLE_EXTENSIONS:
+        # Расширение приводим к решённому: у документа без имени в Telegram
+        # тип определяется по mime, а читалке нужно расширение.
+        table_filename = (
+            filename
+            if _table_extension(None, filename) == table_extension
+            else f"schedule{table_extension}"
+        )
+        try:
+            text = extract_text_from_table(data, table_filename)
+        except ValueError as exc:
+            logger.warning(
+                "Schedule draft table rejected: filename=%r mime=%r size=%s "
+                "error=%s",
+                filename,
+                mime_type,
+                len(data),
+                exc,
+            )
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        logger.info(
+            "Schedule draft table extracted: filename=%r text_length=%s",
+            filename,
+            len(text),
+        )
         return _call_llm(
             parse_schedule_text,
             text,
@@ -245,6 +373,23 @@ def _parse_schedule_source(
             schedule_mode=group.schedule_mode,
         )
 
+    if table_extension == ".xls":
+        detail = (
+            "Формат .xls не поддерживается, пересохраните файл в .xlsx или .csv"
+        )
+        logger.warning(
+            "Schedule draft rejected .xls: filename=%r mime=%r",
+            filename,
+            mime_type,
+        )
+        raise HTTPException(status_code=400, detail=detail)
+
+    logger.warning(
+        "Schedule draft unsupported file: filename=%r mime=%r extension=%r",
+        filename,
+        mime_type,
+        extension,
+    )
     raise HTTPException(
         status_code=400,
         detail=(

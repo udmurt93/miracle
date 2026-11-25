@@ -134,6 +134,9 @@ MAX_SCHEDULE_FILE_BYTES = 10 * 1024 * 1024
 SUPPORTED_SCHEDULE_EXTENSIONS = {
     ".csv",
     ".xlsx",
+    # .xls пропускаем до бэкенда: он вернёт понятный 400 «пересохраните в .xlsx»,
+    # и бот покажет эту подсказку. Отказом в боте мы бы потеряли причину.
+    ".xls",
     ".jpg",
     ".jpeg",
     ".png",
@@ -143,6 +146,7 @@ SUPPORTED_SCHEDULE_EXTENSIONS = {
 SCHEDULE_DOCUMENT_MIME_TYPES = {
     ".csv": "text/csv",
     ".xlsx": "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+    ".xls": "application/vnd.ms-excel",
     ".jpg": "image/jpeg",
     ".jpeg": "image/jpeg",
     ".png": "image/png",
@@ -156,6 +160,10 @@ SCHEDULE_IMPORT_PROMPT_TEXT = (
 )
 SCHEDULE_IMPORT_PARSE_ERROR_TEXT = (
     "Не удалось разобрать файл или текст. Проверьте формат и попробуйте ещё раз."
+)
+SCHEDULE_XLS_FORMAT_TEXT = (
+    "Формат .xls не поддерживается. Пересохраните файл в .xlsx или .csv "
+    "и отправьте снова."
 )
 SCHEDULE_FILE_TOO_LARGE_TEXT = "Файл слишком большой (максимум 10 МБ)."
 SCHEDULE_UNSUPPORTED_FORMAT_TEXT = (
@@ -1098,6 +1106,11 @@ def _filename_extension(filename: str | None) -> str:
     return "." + name.rsplit(".", 1)[1]
 
 
+def _is_xls_format_error(detail: str | None) -> bool:
+    """Бэкенд объяснил, что дело в старом формате .xls."""
+    return ".xls" in (detail or "").lower()
+
+
 async def _current_import_scope(message: Message, state: FSMContext) -> str | None:
     """Область импорта из FSM; без неё просим открыть настройку заново."""
     data = await state.get_data()
@@ -1131,8 +1144,20 @@ async def _parse_import_source(
         )
     except ApiError as error:
         if error.status_code == 400:
+            # Причина 400 важна пользователю: битый файл и старый .xls —
+            # разные советы, поэтому подсказку про .xls берём из detail.
+            text = (
+                SCHEDULE_XLS_FORMAT_TEXT
+                if _is_xls_format_error(error.detail)
+                else SCHEDULE_IMPORT_PARSE_ERROR_TEXT
+            )
+            logger.warning(
+                "Schedule draft rejected with 400: filename=%r detail=%s",
+                source.get("filename"),
+                error.detail,
+            )
             await message.answer(
-                SCHEDULE_IMPORT_PARSE_ERROR_TEXT,
+                text,
                 reply_markup=schedule_import_cancel_keyboard(),
             )
             return

@@ -129,10 +129,21 @@ def _call_llm(func, *args, **kwargs):
     try:
         return func(*args, **kwargs)
     except LLMUnavailableError as exc:
+        logger.error(
+            "LLM unavailable on %s: %s",
+            getattr(func, "__name__", func),
+            exc.reason,
+        )
         raise HTTPException(
             status_code=503, detail="LLM service is temporarily unavailable"
         ) from exc
     except LLMParsingError as exc:
+        logger.error(
+            "LLM response is not parsable on %s: %s | response=%r",
+            getattr(func, "__name__", func),
+            exc.reason,
+            (exc.raw_response or "")[:300],
+        )
         raise HTTPException(
             status_code=502, detail="Failed to parse LLM response"
         ) from exc

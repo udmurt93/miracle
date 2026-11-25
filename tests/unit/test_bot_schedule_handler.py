@@ -1314,6 +1314,49 @@ async def test_import_parse_error_keeps_waiting(
 
 
 @pytest.mark.anyio
+async def test_import_xls_document_reaches_backend_and_shows_hint(
+    dp, bot, session_fake, monkeypatch
+) -> None:
+    """.xls пропускаем до бэкенда: его cause (400 detail) превращается в подсказку."""
+    calls: list[dict] = []
+
+    async def fake_status(telegram_user_id: int) -> dict:
+        return GROUP_STATUS
+
+    async def fake_draft(telegram_user_id: int, scope: str, **kwargs) -> dict:
+        calls.append(kwargs)
+        raise ApiError(
+            400, "Формат .xls не поддерживается, пересохраните файл в .xlsx или .csv"
+        )
+
+    _patch(monkeypatch, get_my_group=fake_status, draft_schedule=fake_draft)
+    _patch_download(monkeypatch, b"old-excel-bytes")
+
+    await feed_callback(dp, bot, "sched_imp:start:group", 1001)
+    await feed_message(
+        dp,
+        bot,
+        None,
+        1001,
+        update_id=6,
+        document=_document(
+            "schedule.xls",
+            file_size=2048,
+            mime_type="application/vnd.ms-excel",
+        ),
+    )
+
+    assert calls[0]["filename"] == "schedule.xls"
+    assert calls[0]["mime_type"] == "application/vnd.ms-excel"
+    assert session_fake.sent[-1]["text"] == (
+        "Формат .xls не поддерживается. Пересохраните файл в .xlsx или .csv "
+        "и отправьте снова."
+    )
+    # Пользователь может сразу прислать правильный файл.
+    assert await _state(dp, bot, 1001) == ScheduleStates.waiting_for_import.state
+
+
+@pytest.mark.anyio
 async def test_import_service_unavailable_clears_state(
     dp, bot, session_fake, monkeypatch
 ) -> None:

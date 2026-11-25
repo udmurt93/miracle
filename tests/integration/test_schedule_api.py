@@ -375,7 +375,6 @@ def test_unknown_week_type_returns_422(client) -> None:
 
 import base64
 import io
-import zipfile
 
 from sqlalchemy import func, select
 
@@ -460,28 +459,21 @@ def _parsed(*slots: tuple[int, str, str]) -> ParsedSchedule:
     )
 
 
-def _make_xlsx(rows: list[list[str]]) -> bytes:
-    """Минимальный валидный XLSX с inlineStr-ячейками (без sharedStrings)."""
-    from xml.sax.saxutils import escape
+def _make_xlsx(
+    rows: list[list], merges: list[str] | None = None
+) -> bytes:
+    """Настоящий XLSX через openpyxl: с объединёнными ячейками и пустыми строками."""
+    import openpyxl
 
-    row_xml = []
-    for row_index, row in enumerate(rows, start=1):
-        cells = []
-        for column_index, value in enumerate(row):
-            reference = f"{chr(ord('A') + column_index)}{row_index}"
-            cells.append(
-                f'<c r="{reference}" t="inlineStr"><is><t>{escape(value)}</t></is></c>'
-            )
-        row_xml.append(f'<row r="{row_index}">{"".join(cells)}</row>')
-
-    sheet = (
-        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-        '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
-        f'<sheetData>{"".join(row_xml)}</sheetData></worksheet>'
-    )
+    workbook = openpyxl.Workbook()
+    worksheet = workbook.active
+    worksheet.title = "Расписание"
+    for row in rows:
+        worksheet.append(row)
+    for cell_range in merges or []:
+        worksheet.merge_cells(cell_range)
     buffer = io.BytesIO()
-    with zipfile.ZipFile(buffer, "w") as archive:
-        archive.writestr("xl/worksheets/sheet1.xml", sheet)
+    workbook.save(buffer)
     return buffer.getvalue()
 
 
@@ -787,6 +779,134 @@ def test_draft_rejects_broken_base64_oversized_and_unsupported_files(client) -> 
         filename="schedule.xlsx",
     )
     assert broken_xlsx.status_code == 400, broken_xlsx.text
+
+
+def test_draft_accepts_cp1251_csv_with_semicolons_and_uneven_rows(
+    client, monkeypatch
+) -> None:
+    """РЕГРЕССИЯ из `текст ошибок.txt`: реальный русский Excel-CSV давал 500.
+
+    cp1251, разделитель ';', неравномерные строки и одна колонка без заголовка:
+    `csv.Sniffer` и `csv.Error` больше не должны превращаться в HTTP 500.
+    """
+    _create_group(client, 1001)
+    seen: list[str] = []
+
+    def fake(raw_text, known_subjects=None, schedule_mode="weekly", client=None):
+        seen.append(raw_text)
+        return _parsed((0, "Математика", "every"))
+
+    monkeypatch.setattr(schedule_router, "parse_schedule_text", fake)
+
+    csv_text = (
+        "День;Время;Предмет;Аудитория\n"
+        "Понедельник;09:00;Математика\n"
+        ";10:40;Физика;201\n"
+        "Вторник;12:20;История;ауд. 5\n202"
+    )
+    response = _draft(
+        client,
+        1001,
+        file_base64=base64.b64encode(csv_text.encode("cp1251")).decode(),
+        filename="расписание.csv",
+        # Telegram присылает CSV и так тоже.
+        mime_type="application/vnd.ms-excel",
+    )
+
+    assert response.status_code == 200, response.text
+    assert "Понедельник | 09:00 | Математика" in seen[-1]
+
+
+def test_draft_detects_csv_by_mime_when_filename_has_no_extension(
+    client, monkeypatch
+) -> None:
+    _create_group(client, 1001)
+    seen: list[str] = []
+
+    def fake(raw_text, known_subjects=None, schedule_mode="weekly", client=None):
+        seen.append(raw_text)
+        return _parsed((1, "Физика", "every"))
+
+    monkeypatch.setattr(schedule_router, "parse_schedule_text", fake)
+
+    response = _draft(
+        client,
+        1001,
+        file_base64=base64.b64encode("a;b\n1;2\n".encode("utf-8")).decode(),
+        filename="schedule",
+        mime_type="text/csv",
+    )
+
+    assert response.status_code == 200, response.text
+    assert "a | b" in seen[-1]
+
+
+def test_draft_from_xlsx_with_merged_cells(client, monkeypatch) -> None:
+    """День недели, объединённый по вертикали, доходит до LLM в каждой строке."""
+    _create_group(client, 1001)
+    seen: list[str] = []
+
+    def fake(raw_text, known_subjects=None, schedule_mode="weekly", client=None):
+        seen.append(raw_text)
+        return _parsed((0, "Математика", "every"))
+
+    monkeypatch.setattr(schedule_router, "parse_schedule_text", fake)
+
+    data = _make_xlsx(
+        [
+            ["Понедельник", "09:00", "Математика"],
+            [None, "10:40", "Физика"],
+            ["Вторник", "09:00", "История"],
+        ],
+        merges=["A1:A2"],
+    )
+    response = _draft(
+        client,
+        1001,
+        file_base64=base64.b64encode(data).decode(),
+        filename="schedule.xlsx",
+        mime_type=(
+            "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        ),
+    )
+
+    assert response.status_code == 200, response.text
+    lines = seen[-1].splitlines()
+    assert lines[0] == "Понедельник | 09:00 | Математика"
+    assert lines[1] == "Понедельник | 10:40 | Физика"
+    assert lines[2] == "Вторник | 09:00 | История"
+
+
+def test_draft_rejects_xls_and_broken_photo_with_400(client) -> None:
+    """Старый .xls и битое фото — ошибки ввода (400), а не 500."""
+    _create_group(client, 1001)
+
+    xls = _draft(
+        client,
+        1001,
+        file_base64=base64.b64encode(b"a,b\n1,2").decode(),
+        filename="schedule.xls",
+        mime_type="application/vnd.ms-excel",
+    )
+    assert xls.status_code == 400, xls.text
+    assert ".xls" in xls.json()["detail"]
+
+    broken_photo = _draft(
+        client,
+        1001,
+        file_base64=base64.b64encode(b"definitely not a jpeg").decode(),
+        filename="photo.jpg",
+        mime_type="image/jpeg",
+    )
+    assert broken_photo.status_code == 400, broken_photo.text
+
+    broken_png = _draft(
+        client,
+        1001,
+        file_base64=base64.b64encode(b"\x89PNG\r\n\x1a\n broken").decode(),
+        filename="photo.png",
+    )
+    assert broken_png.status_code == 400, broken_png.text
 
 
 def test_draft_group_scope_is_owner_only_and_llm_errors_map_to_5xx(

@@ -15,6 +15,11 @@ class Settings(BaseSettings):
     # Имя модели Gemini для всех вызовов llm-слоя: смена модели — правка .env,
     # а не кода. Дефолт должен совпадать с `.env.example` и parser.DEFAULT_MODEL.
     gemini_model: str = "gemini-3.5-flash-lite"
+    # Резервная модель: используется, если основная исчерпала повторы
+    # (503 UNAVAILABLE «high demand») или ответила фатально (404 NOT_FOUND
+    # после вывода модели из эксплуатации). Пустая строка или та же модель —
+    # резерва нет.
+    gemini_fallback_model: str = "gemini-3.5-flash"
     # Токен бота нужен бэкенду для проверки подписи initData Mini App.
     telegram_bot_token: str = ""
     # Username бота — из него собирается deep-link приглашения. Без "@".

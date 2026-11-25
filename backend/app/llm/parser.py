@@ -2,15 +2,19 @@ from __future__ import annotations
 
 import csv
 import io
+import logging
 import zipfile
-from datetime import date
+from datetime import date, datetime, time as time_type
 from typing import Iterable
 from xml.etree import ElementTree
 
 import httpx
+import openpyxl
 from google import genai
 from google.genai import errors as genai_errors
 from google.genai import types
+from openpyxl.utils.exceptions import InvalidFileException
+from PIL import Image, ImageOps, UnidentifiedImageError
 from pydantic import ValidationError
 from tenacity import (
     retry,
@@ -27,6 +31,11 @@ from backend.app.llm.schemas import (
     ParsedSchedule,
     ParsedScheduleSlot,
 )
+
+# Логгер llm-слоя: сбои Gemini и разбора ответа видны в консоли uvicorn сразу,
+# без похода в трейсбек. Причина ошибки (код, статус, текст Google) — здесь,
+# а HTTP-код для клиента остаётся прежним (503/502).
+logger = logging.getLogger("miracle.llm")
 
 # Дефолтное имя модели. Оставлено константой для обратной совместимости
 # импортов; фактическое значение берётся из настроек (GEMINI_MODEL), а сама
@@ -57,6 +66,14 @@ SUPPORTED_IMAGE_MIME_TYPES = ("image/jpeg", "image/png", "image/webp")
 
 SUPPORTED_TABLE_EXTENSIONS = (".csv", ".xlsx")
 
+# Пределы для подготовки входа: реальные фото с телефона — 4000×3000, а в
+# Excel-расписаниях часто тысячи пустых отформатированных строк. Без обрезки
+# промпт раздувается и Gemini отвечает 400 INVALID_ARGUMENT / таймаутом.
+MAX_IMAGE_SIDE = 1800
+IMAGE_JPEG_QUALITY = 85
+IMAGE_REENCODE_THRESHOLD_BYTES = 1024 * 1024
+MAX_TABLE_TEXT_LENGTH = 30_000
+
 
 def _is_transient_error(exc: BaseException) -> bool:
     """True для ошибок, которые имеет смысл повторить.
@@ -77,6 +94,37 @@ def _is_transient_error(exc: BaseException) -> bool:
     )
 
 
+def _describe_exception(exc: BaseException | None) -> str:
+    """Короткое описание ошибки для лога: класс, HTTP-код, статус, текст.
+
+    genai APIError несёт и числовой `code`, и строковый `status`, и `message`
+    от Google: без них 400 INVALID_ARGUMENT и 503 UNAVAILABLE в консоли
+    выглядели одинаково («сервис недоступен»), и настоящая причина терялась.
+    """
+    if exc is None:
+        return "unknown error"
+    if isinstance(exc, genai_errors.APIError):
+        return (
+            f"{type(exc).__name__} code={exc.code} status={exc.status!r} "
+            f"message={exc.message!r}"
+        )
+    return f"{type(exc).__name__}: {exc}"
+
+
+def _log_retry(retry_state) -> None:
+    """WARNING на каждую неудачную попытку перед повтором (tenacity hook)."""
+    exc = retry_state.outcome.exception() if retry_state.outcome else None
+    model = _resolve_model(retry_state.kwargs.get("model"))
+    logger.warning(
+        "Gemini attempt %s/%s failed: model=%s error=%s elapsed=%.2fs; retrying",
+        retry_state.attempt_number,
+        MAX_TRANSIENT_ATTEMPTS,
+        model,
+        _describe_exception(exc),
+        retry_state.seconds_since_start,
+    )
+
+
 _transient_retry = retry(
     # reraise=True — после последней попытки поднимаем исходную ошибку,
     # а не tenacity.RetryError, чтобы отличить её причину.
@@ -85,6 +133,7 @@ _transient_retry = retry(
     # Экспоненциальная задержка: 1s, 2s (и 4s, если попыток станет больше).
     wait=wait_exponential(multiplier=1, min=1, max=4),
     retry=retry_if_exception(_is_transient_error),
+    before_sleep=_log_retry,
 )
 
 
@@ -224,6 +273,27 @@ def _resolve_model(model: str | None) -> str:
     return get_settings().gemini_model or DEFAULT_MODEL
 
 
+def _fallback_model(primary: str) -> str | None:
+    """Резервная модель, если она задана и отличается от основной.
+
+    Живая проверка Шага 17 показала: основная `gemini-3.5-flash-lite` отвечает
+    503 UNAVAILABLE («This model is currently experiencing high demand»), из-за
+    чего пользователь видел «сервис временно недоступен». Резервная модель
+    даёт шанс разобрать расписание, пока основная перегружена.
+    """
+    fallback = (get_settings().gemini_fallback_model or "").strip()
+    if not fallback or fallback == primary:
+        return None
+    return fallback
+
+
+def _models_to_try(model: str | None) -> list[str]:
+    """Порядок моделей: основная, затем резервная (если настроена)."""
+    primary = _resolve_model(model)
+    fallback = _fallback_model(primary)
+    return [primary] if fallback is None else [primary, fallback]
+
+
 @_retry_transient
 def _generate_with_retry(
     client: genai.Client,
@@ -255,24 +325,49 @@ def _generate_with_retry(
             ),
         )
     except genai_errors.APIError as exc:
-        if _is_transient_error(exc):
-            raise
-        raise _unavailable_from_exception(exc) from exc
+        if not _is_transient_error(exc):
+            # Клиентская/фатальная ошибка (400 INVALID_ARGUMENT,
+            # 400 FAILED_PRECONDITION, 403, 404): повторять бессмысленно, но
+            # именно здесь лежит настоящая причина (неверная модель, слишком
+            # большой запрос, битая картинка). Пишем её в ERROR до проброса,
+            # иначе в консоли остаётся только «сервис временно недоступен».
+            logger.error(
+                "Gemini rejected the request (fatal, not retried): model=%s "
+                "schema=%s error=%s",
+                _resolve_model(model),
+                getattr(response_schema, "__name__", response_schema),
+                _describe_exception(exc),
+            )
+        raise
 
 
 def _parse_structured_response(response, response_schema):
     """Разобрать structured output Gemini в pydantic-схему.
 
     Пустой ответ и невалидный JSON/форма — LLMParsingError с сырым текстом:
-    это не недоступность сервиса, а мусор в ответе.
+    это не недоступность сервиса, а мусор в ответе. Фрагмент ответа пишется в
+    ERROR-лог: по нему видно, что именно вернула модель (обрезка по лимиту,
+    отказ, текст вместо JSON).
     """
     raw_response = response.text or ""
+    schema_name = getattr(response_schema, "__name__", str(response_schema))
     if not raw_response:
+        logger.error(
+            "Gemini returned an empty response: schema=%s candidates=%s",
+            schema_name,
+            len(getattr(response, "candidates", None) or []),
+        )
         raise LLMParsingError(raw_response, "LLM returned an empty response")
 
     try:
         return response_schema.model_validate_json(raw_response)
     except ValidationError as exc:
+        logger.error(
+            "Gemini response failed validation: schema=%s error=%s response=%r",
+            schema_name,
+            exc,
+            raw_response[:500],
+        )
         raise LLMParsingError(
             raw_response, f"LLM response failed validation: {exc}"
         ) from exc
@@ -286,25 +381,47 @@ def _call_llm_and_parse(
     response_schema,
     model: str | None = None,
 ):
-    """Один вызов Gemini + разбор ответа с общей обработкой ошибок.
+    """Вызвать Gemini (с резервной моделью при сбое) и разобрать ответ.
 
-    Сетевой обрыв и исчерпанные 503/429 превращаются в LLMUnavailableError
-    здесь, а не в каждом из четырёх публичных парсеров.
+    Сетевой обрыв, исчерпанные 503/429 и фатальные ответы API превращаются в
+    LLMUnavailableError здесь, а не в каждом из публичных парсеров. Если
+    настроена `GEMINI_FALLBACK_MODEL`, после сбоя основной модели делается
+    одна серия попыток с резервной: перегруженная или выведенная из
+    эксплуатации модель иначе валит весь импорт расписания.
     """
-    try:
-        response = _generate_with_retry(
-            client,
-            contents=contents,
-            system_instruction=system_instruction,
-            response_schema=response_schema,
-            model=model,
-        )
-    except (genai_errors.APIError, httpx.TransportError) as exc:
-        # Сюда попадают только ошибки, исчерпавшие все попытки: постоянные
-        # уже превращены в LLMUnavailableError внутри _generate_with_retry.
-        raise _unavailable_from_exception(exc) from exc
+    models = _models_to_try(model)
+    schema_name = getattr(response_schema, "__name__", response_schema)
+    last_exc: BaseException | None = None
 
-    return _parse_structured_response(response, response_schema)
+    for index, attempt_model in enumerate(models):
+        try:
+            response = _generate_with_retry(
+                client,
+                contents=contents,
+                system_instruction=system_instruction,
+                response_schema=response_schema,
+                model=attempt_model,
+            )
+        except (genai_errors.APIError, httpx.TransportError) as exc:
+            last_exc = exc
+            logger.error(
+                "Gemini unavailable: model=%s schema=%s error=%s",
+                attempt_model,
+                schema_name,
+                _describe_exception(exc),
+            )
+            if index + 1 < len(models):
+                logger.warning(
+                    "Falling back to Gemini model=%s after %s failed",
+                    models[index + 1],
+                    attempt_model,
+                )
+            continue
+
+        return _parse_structured_response(response, response_schema)
+
+    assert last_exc is not None
+    raise _unavailable_from_exception(last_exc) from last_exc
 
 
 def parse_homework_text(
@@ -522,6 +639,77 @@ def parse_schedule_text(
     return _normalize_parsed_schedule(parsed, schedule_mode)
 
 
+def _prepare_image_for_llm(image_bytes: bytes, mime_type: str) -> tuple[bytes, str]:
+    """Подготовить фото к отправке в Gemini.
+
+    Зачем это нужно (живые сбои):
+    - телефонные фото содержат EXIF-ориентацию — без `exif_transpose` Gemini
+      читает повёрнутое на 90° изображение и «не видит» таблицу;
+    - кадры 4000×3000 весят мегабайты и рискуют таймаутом/413 на стороне API —
+      большая сторона ужимается до `MAX_IMAGE_SIDE`;
+    - PNG с палитрой/прозрачностью (скриншоты) и CMYK-фото плохо читаются —
+      такие режимы конвертируются в RGB на белом фоне и сохраняются в JPEG.
+
+    Возвращает (байты, mime). Битой картинке — `ValueError` → HTTP 400 до
+    вызова LLM: платный запрос на нечитаемый файл не нужен.
+    """
+    try:
+        image = Image.open(io.BytesIO(image_bytes))
+        image.load()
+    except (UnidentifiedImageError, OSError) as exc:
+        logger.warning(
+            "Cannot open image for LLM: mime=%s size=%s error=%s",
+            mime_type,
+            len(image_bytes),
+            exc,
+        )
+        raise ValueError(f"Broken image file: {exc}") from exc
+
+    original_size = image.size
+    image = ImageOps.exif_transpose(image)
+    changed = image.size != original_size
+
+    if max(image.size) > MAX_IMAGE_SIDE:
+        image.thumbnail((MAX_IMAGE_SIDE, MAX_IMAGE_SIDE))
+        changed = True
+
+    if image.mode not in ("RGB", "L"):
+        # Прозрачность кладём на белый фон: иначе после конвертации в RGB
+        # прозрачные области станут чёрными и текст пропадёт.
+        if image.mode in ("RGBA", "LA", "P"):
+            rgba = image.convert("RGBA")
+            background = Image.new("RGB", rgba.size, (255, 255, 255))
+            background.paste(rgba, mask=rgba.split()[-1])
+            image = background
+        else:
+            image = image.convert("RGB")
+        changed = True
+
+    needs_reencode = (
+        changed
+        or len(image_bytes) > IMAGE_REENCODE_THRESHOLD_BYTES
+        or mime_type != "image/jpeg"
+    )
+    if not needs_reencode:
+        return image_bytes, mime_type
+
+    buffer = io.BytesIO()
+    if image.mode == "L":
+        image = image.convert("RGB")
+    image.save(buffer, format="JPEG", quality=IMAGE_JPEG_QUALITY, optimize=True)
+    prepared = buffer.getvalue()
+    logger.info(
+        "Image prepared for LLM: %sx%s -> %sx%s pixels, %s -> %s bytes, mime=image/jpeg",
+        original_size[0],
+        original_size[1],
+        image.size[0],
+        image.size[1],
+        len(image_bytes),
+        len(prepared),
+    )
+    return prepared, "image/jpeg"
+
+
 def parse_schedule_image(
     image_bytes: bytes,
     mime_type: str,
@@ -535,18 +723,26 @@ def parse_schedule_image(
     Байты и mime_type приходят снаружи (бот в 14.3 сам скачает файл из
     Telegram): llm-слой не знает про Telegram file_id. Всё, что не является
     картинкой поддерживаемого формата, отклоняется сразу — без вызова LLM.
+
+    Перед отправкой изображение нормализуется (`_prepare_image_for_llm`):
+    ориентация по EXIF, уменьшение до 1800 px, RGB-JPEG для PNG/CMYK.
     """
-    if mime_type not in SUPPORTED_IMAGE_MIME_TYPES:
+    normalized_mime = (mime_type or "").strip().lower()
+    if normalized_mime not in SUPPORTED_IMAGE_MIME_TYPES:
         raise ValueError(f"Unsupported image mime type: {mime_type!r}")
     if not image_bytes:
         raise ValueError("Image data is empty")
+
+    image_bytes, normalized_mime = _prepare_image_for_llm(
+        image_bytes, normalized_mime
+    )
 
     if client is None:
         client = get_llm_client()
 
     contents = [
         SCHEDULE_IMAGE_INSTRUCTION,
-        types.Part.from_bytes(data=image_bytes, mime_type=mime_type),
+        types.Part.from_bytes(data=image_bytes, mime_type=normalized_mime),
     ]
     parsed = _call_llm_and_parse(
         client,
@@ -560,16 +756,7 @@ def parse_schedule_image(
     return _normalize_parsed_schedule(parsed, schedule_mode)
 
 
-# --- Чтение таблиц без внешних зависимостей -------------------------------
-
-# Основной namespace OOXML: без него ElementTree ищет теги вида
-# '{http://...}row' и не находит ни одного литерального 'row'.
-_XLSX_NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
-
-
-def _xlsx_tag(name: str) -> str:
-    return f"{{{_XLSX_NS}}}{name}"
-
+# --- Чтение таблиц: CSV и XLSX --------------------------------------------
 
 def _table_extension(filename: str) -> str:
     name = (filename or "").strip().lower()
@@ -590,162 +777,246 @@ def _join_table_rows(rows: Iterable[Iterable[str]]) -> str:
     return "\n".join(lines)
 
 
-def _decode_csv(file_bytes: bytes) -> str:
-    """utf-8-sig, затем cp1251 — так выглядят реальные Excel-CSV на Windows.
+# Порядок проб кодировок для CSV: Excel на Windows сохраняет либо UTF-8 с BOM,
+# либо cp1251, а «Юникод-текст» из Excel — UTF-16 с BOM (0xFF 0xFE).
+CSV_ENCODINGS = ("utf-8-sig", "cp1251")
+UNICODE_BOMS = (b"\xff\xfe", b"\xfe\xff")
 
-    Если не подошла ни одна кодировка, декодируем utf-8 с заменой битых байтов:
-    показать расписание с «�» в одном слове лучше, чем отклонить весь файл
-    (и получить необработанный ValueError при подключении импорта).
+
+def _has_utf16_bom(file_bytes: bytes) -> bool:
+    return file_bytes.startswith(UNICODE_BOMS)
+
+
+def _decode_csv(file_bytes: bytes) -> str:
+    """Декодировать CSV, никогда не поднимая `UnicodeDecodeError` наружу.
+
+    Порядок: UTF-16 (только если есть BOM — иначе utf-16 «успешно» декодирует
+    любой чётный набор байтов в мусор), UTF-8 с BOM, cp1251. Если не подошла
+    ни одна кодировка, декодируем utf-8 с заменой битых байтов: показать
+    расписание с заменённым символом в одном слове лучше, чем отклонить
+    весь файл.
     """
-    for encoding in ("utf-8-sig", "cp1251"):
+    encodings = CSV_ENCODINGS
+    if _has_utf16_bom(file_bytes):
+        encodings = ("utf-16", *CSV_ENCODINGS)
+
+    for encoding in encodings:
         try:
             return file_bytes.decode(encoding)
         except UnicodeDecodeError:
             continue
+
+    logger.warning(
+        "CSV decoded with utf-8/replace: none of %s fit (%s bytes)",
+        encodings,
+        len(file_bytes),
+    )
     return file_bytes.decode("utf-8", errors="replace")
 
 
 def _detect_csv_delimiter(text: str) -> str:
-    sample = "\n".join(text.splitlines()[:5])
+    """Разделитель CSV: Sniffer, а при его отказе — подсчёт частот.
+
+    `csv.Sniffer` бросает `csv.Error` (НЕ наследник `ValueError`) на
+    одностолбцовых таблицах, неравномерных строках и русских Excel-файлах с
+    кавычками. Раньше это исключение уходило наружу и давало HTTP 500 на
+    реальных файлах — теперь откат на подсчёт `;`, `,`, `\t`.
+    """
+    sample_lines = [line for line in text.splitlines() if line.strip()][:10]
+    sample = "\n".join(sample_lines)
+    if sample:
+        try:
+            return csv.Sniffer().sniff(sample, delimiters=",;\t").delimiter
+        except csv.Error as exc:
+            logger.warning(
+                "CSV Sniffer failed (%s), falling back to delimiter counting",
+                exc,
+            )
+
+    counts = {delimiter: sample.count(delimiter) for delimiter in (";", ",", "\t")}
+    # При равенстве предпочитаем ";": так выглядят русские Excel-выгрузки.
+    best = max(counts, key=lambda delimiter: (counts[delimiter], delimiter == ";"))
+    return best if counts[best] else ","
+
+
+def _read_csv_rows(text: str, delimiter: str) -> list[list[str]]:
+    """Прочитать все строки CSV; при сбое парсера — построчный fallback.
+
+    `csv.reader` тоже бросает `csv.Error` (например, «new-line character seen
+    in unquoted field» на файлах, где перенос строки внутри значения без
+    кавычек). Это не ошибка пользователя, а особенность реальных выгрузок:
+    откатываемся на простое деление строк по разделителю.
+    """
     try:
-        return csv.Sniffer().sniff(sample, delimiters=",;\t").delimiter
-    except csv.Error:
-        return ","
+        return list(csv.reader(io.StringIO(text), delimiter=delimiter))
+    except csv.Error as exc:
+        logger.warning(
+            "CSV parser failed (%s), falling back to line splitting by %r",
+            exc,
+            delimiter,
+        )
+        return [line.split(delimiter) for line in text.splitlines()]
 
 
 def _extract_csv_text(file_bytes: bytes) -> str:
     text = _decode_csv(file_bytes)
-    reader = csv.reader(io.StringIO(text), delimiter=_detect_csv_delimiter(text))
-    return _join_table_rows(reader)
+    rows = _read_csv_rows(text, _detect_csv_delimiter(text))
+    return _join_table_rows(rows)
 
 
-def _xlsx_shared_strings(archive: zipfile.ZipFile) -> list[str]:
-    """Строки из xl/sharedStrings.xml: в ячейках лежат только их индексы."""
-    try:
-        data = archive.read("xl/sharedStrings.xml")
-    except KeyError:
-        return []
+def _format_cell_value(value) -> str:
+    """Значение ячейки Excel в текст для промпта.
 
-    root = ElementTree.fromstring(data)
-    strings: list[str] = []
-    for item in root.iter(_xlsx_tag("si")):
-        strings.append("".join(t.text or "" for t in item.iter(_xlsx_tag("t"))))
-    return strings
-
-
-def _column_index(reference: str | None) -> int | None:
-    """Номер колонки (0-based) из ссылки вида 'C12'. None, если ссылки нет."""
-    if not reference:
-        return None
-
-    letters = ""
-    for char in reference:
-        if not char.isalpha():
-            break
-        letters += char.upper()
-    if not letters:
-        return None
-
-    index = 0
-    for char in letters:
-        index = index * 26 + (ord(char) - ord("A") + 1)
-    return index - 1
-
-
-def _xlsx_cell_text(cell: ElementTree.Element, shared_strings: list[str]) -> str:
-    cell_type = cell.get("t")
-
-    if cell_type == "inlineStr":
-        return "".join(
-            t.text or "" for t in cell.iter(_xlsx_tag("t"))
-        ).strip()
-
-    value = cell.find(_xlsx_tag("v"))
-    if value is None or value.text is None:
+    Без этого числа выглядели как «3.0», а даты — как порядковый номер дня
+    (45000), и Gemini не понимал ни время пары, ни день.
+    """
+    if value is None:
         return ""
+    if isinstance(value, bool):
+        return "TRUE" if value else "FALSE"
+    if isinstance(value, datetime):
+        if value.hour == 0 and value.minute == 0 and value.second == 0:
+            return value.strftime("%d.%m.%Y")
+        return value.strftime("%d.%m.%Y %H:%M")
+    if isinstance(value, time_type):
+        return value.strftime("%H:%M")
+    if isinstance(value, date):
+        return value.strftime("%d.%m.%Y")
+    if isinstance(value, float):
+        if value.is_integer():
+            return str(int(value))
+        return f"{value:g}"
+    # Переносы внутри ячейки склеиваем в пробел: иначе одна пара со списком
+    # кабинетов ломает построчный формат таблицы.
+    return " ".join(str(value).split())
 
-    raw = value.text.strip()
-    if cell_type == "s":
-        try:
-            return shared_strings[int(raw)]
-        except (ValueError, IndexError):
-            return ""
-    return raw
+
+def _merged_cell_values(worksheet) -> dict[tuple[int, int], tuple[object, bool]]:
+    """Значение верхней левой ячейки для каждой ячейки объединённого диапазона.
+
+    Второй элемент значения — «это продолжение горизонтального объединения».
+    Вертикальные объединения (день недели на 4–6 пар) повторяем в каждой
+    строке: без этого модель теряет дни целиком. Горизонтальные (предмет на
+    две подгруппы) внутри одной строки не дублируем — иначе текст выглядит
+    как «Математика | Математика».
+    """
+    values: dict[tuple[int, int], tuple[object, bool]] = {}
+    for cell_range in worksheet.merged_cells.ranges:
+        anchor = worksheet.cell(
+            row=cell_range.min_row, column=cell_range.min_col
+        ).value
+        for row in range(cell_range.min_row, cell_range.max_row + 1):
+            for column in range(cell_range.min_col, cell_range.max_col + 1):
+                is_horizontal_continuation = (
+                    cell_range.max_col > cell_range.min_col
+                    and column > cell_range.min_col
+                )
+                values[(row, column)] = (anchor, is_horizontal_continuation)
+    return values
 
 
-def _xlsx_sheet_rows(
-    data: bytes, shared_strings: list[str]
-) -> list[list[str]]:
-    root = ElementTree.fromstring(data)
+def _worksheet_rows(worksheet) -> list[list[str]]:
+    """Все непустые строки листа с раскрытыми объединёнными ячейками.
+
+    Хвостовые пустые строки/столбцы отбрасываются: реальные файлы Excel
+    содержат тысячи пустых отформатированных строк, которые раздувают промпт
+    и валят Gemini. Полностью пустые строки пропускаются.
+    """
+    merged_values = _merged_cell_values(worksheet)
     rows: list[list[str]] = []
 
-    for row in root.iter(_xlsx_tag("row")):
-        cells: dict[int, str] = {}
-        next_index = 0
-        for cell in row.iter(_xlsx_tag("c")):
-            index = _column_index(cell.get("r"))
-            if index is None:
-                index = next_index
-            cells[index] = _xlsx_cell_text(cell, shared_strings)
-            next_index = index + 1
+    for row_index in range(1, worksheet.max_row + 1):
+        cells: list[str] = []
+        for column_index in range(1, worksheet.max_column + 1):
+            value = worksheet.cell(row=row_index, column=column_index).value
+            if value is None:
+                merged = merged_values.get((row_index, column_index))
+                if merged is not None:
+                    value, is_horizontal_continuation = merged
+                    if is_horizontal_continuation:
+                        # Правая часть горизонтального объединения: повтор
+                        # верхней левой ячейки в той же строке не нужен.
+                        value = None
+            cells.append(_format_cell_value(value))
 
-        if not cells:
-            continue
-        width = max(cells) + 1
-        # Пустые ячейки сохраняют позиции: иначе «Понедельник | | Физика»
-        # превратилось бы в «Понедельник | Физика» и колонки бы съехали.
-        rows.append([cells.get(position, "") for position in range(width)])
+        # Обрезаем только хвостовые пустые ячейки: позиции колонок внутри
+        # строки сохраняются, пустые значения отбросит `_join_table_rows`.
+        while cells and not cells[-1]:
+            cells.pop()
+        if any(cells):
+            rows.append(cells)
 
     return rows
 
 
-def _xlsx_sheet_names(archive: zipfile.ZipFile) -> list[str]:
-    """Листы в порядке номеров (sheet2.xml раньше sheet10.xml)."""
-    names = [
-        name
-        for name in archive.namelist()
-        if name.startswith("xl/worksheets/sheet") and name.endswith(".xml")
-    ]
-
-    def sort_key(name: str) -> tuple[int, str]:
-        digits = "".join(char for char in name if char.isdigit())
-        return (int(digits) if digits else 0, name)
-
-    return sorted(names, key=sort_key)
-
-
 def _extract_xlsx_text(file_bytes: bytes) -> str:
+    """Прочитать XLSX через openpyxl: объединённые ячейки, даты, все листы."""
     try:
-        with zipfile.ZipFile(io.BytesIO(file_bytes)) as archive:
-            shared_strings = _xlsx_shared_strings(archive)
-            sheets = _xlsx_sheet_names(archive)
-            if not sheets:
-                raise ValueError("XLSX file contains no worksheets")
+        workbook = openpyxl.load_workbook(io.BytesIO(file_bytes), data_only=True)
+    except (
+        zipfile.BadZipFile,
+        ElementTree.ParseError,
+        KeyError,
+        InvalidFileException,
+        OSError,
+        ValueError,
+        TypeError,
+        IndexError,
+    ) as exc:
+        logger.warning(
+            "Cannot open XLSX workbook: %s: %s (request will be 400, not 500)",
+            type(exc).__name__,
+            exc,
+        )
+        raise ValueError(
+            "Broken XLSX file: cannot read workbook; resave it in .xlsx or .csv"
+        ) from exc
 
-            parts: list[str] = []
-            for sheet in sheets:
-                text = _join_table_rows(
-                    _xlsx_sheet_rows(archive.read(sheet), shared_strings)
-                )
-                if text:
-                    parts.append(text)
-    except zipfile.BadZipFile as exc:
-        raise ValueError("Broken XLSX file: not a zip archive") from exc
-    except ElementTree.ParseError as exc:
-        raise ValueError("Broken XLSX file: invalid XML") from exc
+    try:
+        sheets: list[tuple[str, str]] = []
+        for worksheet in workbook.worksheets:
+            text = _join_table_rows(_worksheet_rows(worksheet))
+            if text:
+                sheets.append((worksheet.title, text))
+    except (ElementTree.ParseError, KeyError, ValueError) as exc:
+        logger.warning(
+            "Cannot read XLSX sheets: %s: %s", type(exc).__name__, exc
+        )
+        raise ValueError("Broken XLSX file: invalid sheet data") from exc
+    finally:
+        workbook.close()
 
-    return "\n".join(parts)
+    if not sheets:
+        raise ValueError("XLSX file contains no data")
+
+    if len(sheets) == 1:
+        return sheets[0][1]
+    # Заголовок листа нужен только когда листов несколько: иначе модель
+    # может склеить два разных расписания подряд в одно.
+    return "\n".join(f"--- Лист: {title} ---\n{text}" for title, text in sheets)
+
+
+def _limit_table_text(text: str) -> str:
+    """Ограничить текст таблицы разумным пределом для промпта."""
+    if len(text) <= MAX_TABLE_TEXT_LENGTH:
+        return text
+    logger.warning(
+        "Table text truncated: %s -> %s characters",
+        len(text),
+        MAX_TABLE_TEXT_LENGTH,
+    )
+    return text[:MAX_TABLE_TEXT_LENGTH]
 
 
 def extract_text_from_table(file_bytes: bytes, filename: str) -> str:
     """Вытащить текст из CSV/XLSX программно, без обращения к LLM.
 
     Таблица — детерминированный формат, поэтому она читается кодом (как
-    автоделайн 10.2), а модель получает уже готовый текст: так результат не
+    автодедлайн 10.2), а модель получает уже готовый текст: так результат не
     зависит от того, «увидела» ли модель строки и колонки.
 
-    XLSX читается стандартной библиотекой (`zipfile` + `xml.etree`): XLSX — это
-    zip с XML внутри, и ради двух файлов тянуть в venv openpyxl не нужно.
+    Любая проблема формата — `ValueError` (роутер переводит её в HTTP 400):
+    500 на битом или старом файле — это баг сервера, а не пользователя.
     """
     if not file_bytes:
         raise ValueError("Table file is empty")
@@ -755,9 +1026,13 @@ def extract_text_from_table(file_bytes: bytes, filename: str) -> str:
         text = _extract_csv_text(file_bytes)
     elif extension == ".xlsx":
         text = _extract_xlsx_text(file_bytes)
+    elif (filename or "").strip().lower().endswith(".xls"):
+        raise ValueError(
+            "Формат .xls не поддерживается, пересохраните файл в .xlsx или .csv"
+        )
     else:
         raise ValueError(f"Unsupported table format: {filename!r}")
 
     if not text.strip():
         raise ValueError("Table contains no text")
-    return text
+    return _limit_table_text(text)

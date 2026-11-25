@@ -46,6 +46,15 @@ def _clean_settings_cache():
     get_settings.cache_clear()
 
 
+@pytest.fixture(autouse=True)
+def _no_fallback_model(monkeypatch) -> None:
+    """По умолчанию резервной модели нет: поведение одного вызова под тестом.
+
+    Тесты резерва сами подменяют `_fallback_model`.
+    """
+    monkeypatch.setattr(parser, "_fallback_model", lambda primary: None)
+
+
 def _server_error_503() -> genai_errors.ServerError:
     """503 UNAVAILABLE — временная ошибка (google-genai отдаёт ServerError)."""
     return genai_errors.ServerError(
@@ -935,14 +944,30 @@ def test_schedule_text_retries_transport_error() -> None:
     assert len(client.models.calls) == 2
 
 
+def _image_bytes(
+    size: tuple[int, int] = (40, 30),
+    mode: str = "RGB",
+    color=(255, 255, 255),
+    fmt: str = "JPEG",
+) -> bytes:
+    """Настоящая картинка через Pillow: gemini-слой ждёт валидный файл."""
+    from PIL import Image
+
+    buffer = io.BytesIO()
+    if mode == "RGBA":
+        color = (255, 0, 0, 0)
+    Image.new(mode, size, color).save(buffer, format=fmt)
+    return buffer.getvalue()
+
+
 def test_schedule_image_passes_bytes_and_mime_type() -> None:
     payload = json.dumps({"slots": [{"weekday": 4, "subject": "физика"}]})
     client = _FakeClient(payload)
-    image_bytes = b"\x89PNG\r\n\x1a\n fake image bytes"
+    image_bytes = _image_bytes(fmt="JPEG")
 
     result = parse_schedule_image(
         image_bytes,
-        "image/png",
+        "image/jpeg",
         known_subjects=["Физика"],
         client=client,
     )
@@ -954,9 +979,58 @@ def test_schedule_image_passes_bytes_and_mime_type() -> None:
     assert isinstance(contents, list) and len(contents) == 2
     assert "расписани" in contents[0].lower()
     part = contents[1]
+    # Мелкий JPEG не пережимается: байты уходят как есть.
     assert part.inline_data.data == image_bytes
-    assert part.inline_data.mime_type == "image/png"
+    assert part.inline_data.mime_type == "image/jpeg"
     assert client.models.calls[0]["config"].response_schema is ParsedSchedule
+
+
+# --- Шаг 17: подготовка фото для Gemini -----------------------------------
+
+
+def test_large_phone_photo_is_shrunk_to_limit() -> None:
+    """3000×2000 с телефона уменьшается до <= 1800 px по большей стороне."""
+    from PIL import Image
+
+    image_bytes = _image_bytes(size=(3000, 2000))
+
+    prepared, mime = parser._prepare_image_for_llm(image_bytes, "image/jpeg")
+
+    assert mime == "image/jpeg"
+    with Image.open(io.BytesIO(prepared)) as image:
+        assert max(image.size) <= parser.MAX_IMAGE_SIDE
+        assert image.size == (1800, 1200)
+
+
+def test_rgba_png_is_flattened_to_rgb_jpeg() -> None:
+    """PNG с прозрачностью (скриншот) конвертируется в RGB на белом фоне."""
+    from PIL import Image
+
+    image_bytes = _image_bytes(size=(200, 100), mode="RGBA", fmt="PNG")
+
+    prepared, mime = parser._prepare_image_for_llm(image_bytes, "image/png")
+
+    assert mime == "image/jpeg"
+    with Image.open(io.BytesIO(prepared)) as image:
+        assert image.mode == "RGB"
+        # Прозрачный пиксель стал белым, а не чёрным.
+        assert image.getpixel((0, 0)) == (255, 255, 255)
+
+
+def test_broken_image_is_rejected_before_llm_call() -> None:
+    class _ExplodingClient:
+        @property
+        def models(self):
+            raise AssertionError("LLM must not be called for a broken image")
+
+    with pytest.raises(ValueError):
+        parse_schedule_image(b"not an image at all", "image/jpeg")
+    with pytest.raises(ValueError):
+        parse_schedule_image(
+            b"\x89PNG\r\n\x1a\n truncated",
+            "image/png",
+            client=_ExplodingClient(),
+        )
 
 
 def test_schedule_image_rejects_bad_input_without_llm_call() -> None:
@@ -973,38 +1047,30 @@ def test_schedule_image_rejects_bad_input_without_llm_call() -> None:
         parse_schedule_image(b"", "image/jpeg", client=_ExplodingClient())
 
 
-# --- Шаг 14.1: чтение таблиц ----------------------------------------------
+# --- Шаг 14.1 / 17: чтение таблиц (CSV и XLSX) ---------------------------
 
 
-def _zip_bytes(entries: dict[str, str]) -> bytes:
+def _xlsx_bytes(rows: list[list], sheet_title: str = "Расписание", merges=None,
+                extra_sheet: tuple[str, list[list]] | None = None) -> bytes:
+    """Собрать настоящий XLSX через openpyxl (как Excel сохраняет файл)."""
+    import openpyxl
+
+    workbook = openpyxl.Workbook()
+    worksheet = workbook.active
+    worksheet.title = sheet_title
+    for row in rows:
+        worksheet.append(row)
+    for cell_range in merges or []:
+        worksheet.merge_cells(cell_range)
+    if extra_sheet is not None:
+        title, extra_rows = extra_sheet
+        extra = workbook.create_sheet(title=title)
+        for row in extra_rows:
+            extra.append(row)
+
     buffer = io.BytesIO()
-    with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
-        for name, content in entries.items():
-            archive.writestr(name, content)
+    workbook.save(buffer)
     return buffer.getvalue()
-
-
-def _xlsx_bytes(
-    rows_xml: str,
-    shared_strings: list[str],
-    sheet_name: str = "xl/worksheets/sheet1.xml",
-) -> bytes:
-    shared_items = "".join(f"<si><t>{item}</t></si>" for item in shared_strings)
-    return _zip_bytes(
-        {
-            "xl/sharedStrings.xml": (
-                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-                '<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
-                f"{shared_items}</sst>"
-            ),
-            sheet_name: (
-                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-                '<worksheet xmlns="http://schemas.openxmlformats.org/'
-                'spreadsheetml/2006/main">'
-                f"<sheetData>{rows_xml}</sheetData></worksheet>"
-            ),
-        }
-    )
 
 
 def test_extract_csv_utf8_with_bom_and_semicolon() -> None:
@@ -1015,11 +1081,28 @@ def test_extract_csv_utf8_with_bom_and_semicolon() -> None:
     assert table == "День | Предмет\nПонедельник | Математика\nСреда | Физика"
 
 
+def test_extract_csv_utf8_with_comma() -> None:
+    content = "day,subject\nMonday,Math\n"
+    assert extract_text_from_table(
+        content.encode("utf-8"), "schedule.csv"
+    ) == "day | subject\nMonday | Math"
+
+
 def test_extract_csv_cp1251() -> None:
     content = "День;Предмет\nВторник;История\n"
     table = extract_text_from_table(content.encode("cp1251"), "schedule.CSV")
 
     assert table == "День | Предмет\nВторник | История"
+
+
+def test_extract_csv_utf16_with_tabs() -> None:
+    """«Юникод-текст» из Excel — UTF-16 с BOM и табами как разделителями."""
+    content = "День\tПредмет\nПонедельник\tМатематика\n"
+    table = extract_text_from_table(
+        content.encode("utf-16"), "schedule.csv"
+    )
+
+    assert table == "День | Предмет\nПонедельник | Математика"
 
 
 def test_extract_csv_unknown_encoding_does_not_crash() -> None:
@@ -1028,85 +1111,301 @@ def test_extract_csv_unknown_encoding_does_not_crash() -> None:
     table = extract_text_from_table(b"\x98 abc", "schedule.csv")
 
     assert "abc" in table
-    assert "�" in table
+    assert "\ufffd" in table
 
 
-def test_extract_xlsx_reads_shared_strings_inline_and_numbers() -> None:
-    rows_xml = (
-        '<row r="1">'
-        '<c r="A1" t="s"><v>0</v></c>'
-        '<c r="B1" t="s"><v>1</v></c>'
-        "</row>"
-        '<row r="2">'
-        '<c r="A2" t="s"><v>0</v></c>'
-        '<c r="B2" t="s"><v>2</v></c>'
-        '<c r="C2"><v>3</v></c>'
-        "</row>"
-        '<row r="3">'
-        '<c r="A3" t="inlineStr"><is><t>Вторник</t></is></c>'
-        "</row>"
+def test_extract_csv_single_column_sniffer_failure_is_handled() -> None:
+    """РЕГРЕССИЯ из `текст ошибок.txt`: csv.Sniffer бросает csv.Error.
+
+    Одностолбцовый файл не имеет разделителя — Sniffer падал `csv.Error`,
+    который не наследник ValueError, и запрос уходил в HTTP 500.
+    """
+    content = "Понедельник\nВторник\nСреда\n"
+    table = extract_text_from_table(content.encode("utf-8"), "schedule.csv")
+
+    assert table == "Понедельник\nВторник\nСреда"
+
+
+def test_extract_csv_uneven_rows_and_quotes_do_not_raise() -> None:
+    """РЕГРЕССИЯ: неравномерные строки и перенос внутри значения."""
+    # Sniffer спотыкается о разные длины строк, а csv.reader — о перенос строки
+    # внутри значения без кавычек. Раньше оба случая давали 500.
+    content = (
+        "День;Предмет;Аудитория\n"
+        "Понедельник;Математика\n"
+        "Вторник;Физика;201\n"
+        "Среда;История;ауд. 5\n202"
     )
-    data = _xlsx_bytes(rows_xml, ["День", "Предмет", "Математика"])
+    table = extract_text_from_table(content.encode("cp1251"), "schedule.csv")
+
+    lines = table.splitlines()
+    assert lines[0] == "День | Предмет | Аудитория"
+    assert "Понедельник | Математика" in lines
+    assert "Вторник | Физика | 201" in lines
+
+
+def test_extract_csv_empty_file_raises_value_error() -> None:
+    with pytest.raises(ValueError):
+        extract_text_from_table(b"", "schedule.csv")
+    with pytest.raises(ValueError):
+        extract_text_from_table(b"\n\n", "schedule.csv")
+
+
+def test_extract_xlsx_expands_merged_cells_and_drops_empty_tail() -> None:
+    """Главный баг реальных вузовских XLSX: объединённые дни недели.
+
+    День объединён по вертикали на 4 пары, предмет — по горизонтали на 2
+    подгруппы, снизу — 500 пустых отформатированных строк. День должен
+    оказаться в каждой строке блока, пустые хвосты — отброшены.
+    """
+    rows: list[list] = [
+        ["День", "Время", "Предмет", None],
+        ["Понедельник", "09:00", "Математика", None],
+        [None, "10:40", "Физика", None],
+        [None, "12:20", "История", None],
+        [None, "14:00", "Химия", None],
+    ]
+    # 500 пустых «отформатированных» строк в Excel всё равно не сохраняют
+    # значения, но max_row остаётся большим — проверим это явно.
+    empty_tail = [[None] * 4 for _ in range(500)]
+    data = _xlsx_bytes(
+        rows + empty_tail,
+        merges=["A2:A5", "C1:D1"],
+    )
 
     table = extract_text_from_table(data, "schedule.xlsx")
+    lines = table.splitlines()
 
-    assert table.splitlines() == [
-        "День | Предмет",
-        "День | Математика | 3",
-        "Вторник",
+    assert lines[0] == "День | Время | Предмет"
+    assert lines[1] == "Понедельник | 09:00 | Математика"
+    # День недели раскрыт в каждую строку объединённого диапазона.
+    assert lines[2] == "Понедельник | 10:40 | Физика"
+    assert lines[3] == "Понедельник | 12:20 | История"
+    assert lines[4] == "Понедельник | 14:00 | Химия"
+    assert len(lines) == 5
+
+
+def test_extract_xlsx_formats_dates_times_and_numbers() -> None:
+    from datetime import datetime, time
+
+    rows = [
+        ["День", "Начало", "Дата", "Часов"],
+        ["Вторник", time(10, 40), datetime(2026, 9, 25), 3.0],
+    ]
+    table = extract_text_from_table(_xlsx_bytes(rows), "schedule.xlsx")
+
+    assert table.splitlines()[1] == "Вторник | 10:40 | 25.09.2026 | 3"
+
+
+def test_extract_xlsx_multiple_sheets_are_labelled() -> None:
+    data = _xlsx_bytes(
+        [["Первая", "Пара"]],
+        sheet_title="1 курс",
+        extra_sheet=("2 курс", [["Вторая", "Пара"]]),
+    )
+
+    lines = extract_text_from_table(data, "schedule.xlsx").splitlines()
+
+    assert lines == [
+        "--- Лист: 1 курс ---",
+        "Первая | Пара",
+        "--- Лист: 2 курс ---",
+        "Вторая | Пара",
     ]
 
 
-def test_extract_xlsx_without_shared_strings_still_reads_numbers() -> None:
-    rows_xml = '<row r="1"><c r="A1"><v>1</v></c><c r="B1"><v>2</v></c></row>'
-    data = _zip_bytes(
-        {
-            "xl/worksheets/sheet1.xml": (
-                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-                '<worksheet xmlns="http://schemas.openxmlformats.org/'
-                'spreadsheetml/2006/main">'
-                f"<sheetData>{rows_xml}</sheetData></worksheet>"
-            )
-        }
-    )
+def test_extract_xlsx_truncates_huge_table_text(monkeypatch, caplog) -> None:
+    monkeypatch.setattr(parser, "MAX_TABLE_TEXT_LENGTH", 20)
+    data = _xlsx_bytes([["очень длинная строка таблицы", "ещё одна"]])
 
-    assert extract_text_from_table(data, "schedule.xlsx") == "1 | 2"
+    with caplog.at_level("WARNING", logger="miracle.llm"):
+        table = extract_text_from_table(data, "schedule.xlsx")
 
-
-def test_extract_xlsx_reads_all_sheets_in_numeric_order() -> None:
-    def sheet(rows: str) -> str:
-        return (
-            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
-            '<worksheet xmlns="http://schemas.openxmlformats.org/'
-            'spreadsheetml/2006/main">'
-            f"<sheetData>{rows}</sheetData></worksheet>"
-        )
-
-    data = _zip_bytes(
-        {
-            "xl/worksheets/sheet10.xml": sheet(
-                '<row r="1"><c r="A1" t="inlineStr"><is><t>Десятый</t></is></c></row>'
-            ),
-            "xl/worksheets/sheet2.xml": sheet(
-                '<row r="1"><c r="A1" t="inlineStr"><is><t>Второй</t></is></c></row>'
-            ),
-        }
-    )
-
-    assert extract_text_from_table(data, "schedule.xlsx").splitlines() == [
-        "Второй",
-        "Десятый",
-    ]
+    assert len(table) == 20
+    assert "truncated" in caplog.text
 
 
 def test_extract_table_rejects_broken_and_unsupported_files() -> None:
     with pytest.raises(ValueError):
         extract_text_from_table(b"not a zip", "schedule.xlsx")
     with pytest.raises(ValueError):
+        extract_text_from_table(b"\x00\x01\x02\x03", "schedule.xlsx")
+    with pytest.raises(ValueError):
         extract_text_from_table(b"", "schedule.csv")
     with pytest.raises(ValueError):
-        extract_text_from_table(b"a,b", "schedule.xls")
-    with pytest.raises(ValueError):
         extract_text_from_table(b"a,b", "schedule.pdf")
-    with pytest.raises(ValueError):
-        extract_text_from_table(b"\n\n", "schedule.csv")
+
+
+def test_extract_xls_gives_resave_hint() -> None:
+    """Старый .xls — понятный ValueError с подсказкой, а не 500."""
+    with pytest.raises(ValueError, match="\\.xls"):
+        extract_text_from_table(b"a,b\n1,2", "schedule.xls")
+
+
+# --- Шаг 17: причину сбоя LLM видно в логах -------------------------------
+
+
+def test_fatal_api_error_is_logged_with_code_and_message(caplog) -> None:
+    """РЕГРЕССИЯ из `текст ошибок.txt`: 503 для клиента скрывал 400 Gemini."""
+    client = _ScriptedClient([_client_error_400()])
+
+    with caplog.at_level("ERROR", logger="miracle.llm"):
+        with pytest.raises(LLMUnavailableError):
+            parse_homework_text(
+                "англ стр 5",
+                known_subjects=["Английский язык"],
+                today=TODAY,
+                client=client,
+            )
+
+    text = caplog.text
+    assert "miracle.llm" in text
+    assert "code=400" in text
+    assert "INVALID_ARGUMENT" in text
+    assert "bad request" in text
+    # Модель тоже должна быть в логе: без неё непонятно, что чинить.
+    assert parser.DEFAULT_MODEL in text
+
+
+def test_each_failed_retry_is_logged_as_warning(caplog) -> None:
+    client = _ScriptedClient([_server_error_503(), _server_error_503(), _homework_json()])
+
+    with caplog.at_level("WARNING", logger="miracle.llm"):
+        parse_homework_text(
+            "математика 124-126",
+            known_subjects=["Математика"],
+            today=TODAY,
+            client=client,
+        )
+
+    warnings = [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "miracle.llm" and record.levelname == "WARNING"
+    ]
+    assert len(warnings) == 2
+    assert "attempt 1/3" in warnings[0]
+    assert "attempt 2/3" in warnings[1]
+    assert "code=503" in warnings[0]
+    assert "UNAVAILABLE" in warnings[0]
+    assert "elapsed=" in warnings[0]
+
+
+def test_exhausted_retries_are_logged_as_error(caplog) -> None:
+    client = _ScriptedClient([_server_error_503()] * 3)
+
+    with caplog.at_level("ERROR", logger="miracle.llm"):
+        with pytest.raises(LLMUnavailableError):
+            parse_homework_text(
+                "математика",
+                known_subjects=["Математика"],
+                today=TODAY,
+                client=client,
+            )
+
+    errors = [
+        record.getMessage()
+        for record in caplog.records
+        if record.name == "miracle.llm" and record.levelname == "ERROR"
+    ]
+    assert any("Gemini unavailable" in message for message in errors)
+    assert any("code=503" in message for message in errors)
+
+
+def test_falls_back_to_second_model_after_exhausted_503(monkeypatch) -> None:
+    """Резервная модель подхватывает, когда основная перегружена.
+
+    Именно это случилось в живой проверке: gemini-3.5-flash-lite отвечал
+    503 UNAVAILABLE, и весь импорт расписания падал в 503.
+    """
+    monkeypatch.setattr(
+        parser, "_fallback_model", lambda primary: "gemini-3.5-flash"
+    )
+    client = _ScriptedClient(
+        [_server_error_503(), _server_error_503(), _server_error_503(), _homework_json()]
+    )
+
+    result = parse_homework_text(
+        "математика 124-126",
+        known_subjects=["Математика"],
+        today=TODAY,
+        client=client,
+    )
+
+    assert result.subject == "Математика"
+    models = [call["model"] for call in client.models.calls]
+    assert models == [DEFAULT_MODEL] * 3 + ["gemini-3.5-flash"]
+
+
+def test_fatal_404_on_primary_model_uses_fallback(monkeypatch, caplog) -> None:
+    """Выведенная из эксплуатации модель (404) не должна блокировать импорт."""
+    monkeypatch.setattr(
+        parser, "_fallback_model", lambda primary: "gemini-3.5-flash"
+    )
+    not_found = genai_errors.ClientError(
+        404,
+        {
+            "error": {
+                "code": 404,
+                "status": "NOT_FOUND",
+                "message": "models/gemini-2.5-flash is not found",
+            }
+        },
+    )
+    client = _ScriptedClient([not_found, _homework_json()])
+
+    with caplog.at_level("ERROR", logger="miracle.llm"):
+        result = parse_homework_text(
+            "математика 124-126",
+            known_subjects=["Математика"],
+            today=TODAY,
+            client=client,
+        )
+
+    assert result.subject == "Математика"
+    assert len(client.models.calls) == 2
+    assert "code=404" in caplog.text
+    assert "NOT_FOUND" in caplog.text
+
+
+def test_all_models_failing_still_raise_unavailable(monkeypatch) -> None:
+    monkeypatch.setattr(
+        parser, "_fallback_model", lambda primary: "gemini-3.5-flash"
+    )
+    client = _ScriptedClient([_server_error_503()] * 6)
+
+    with pytest.raises(LLMUnavailableError):
+        parse_homework_text(
+            "математика",
+            known_subjects=["Математика"],
+            today=TODAY,
+            client=client,
+        )
+
+    assert len(client.models.calls) == 6
+
+
+def test_invalid_llm_response_is_logged_with_fragment(caplog) -> None:
+    client = _FakeClient("not json at all")
+
+    with caplog.at_level("ERROR", logger="miracle.llm"):
+        with pytest.raises(LLMParsingError):
+            parse_homework_text(
+                "математика",
+                known_subjects=["Математика"],
+                today=TODAY,
+                client=client,
+            )
+
+    assert "failed validation" in caplog.text
+    assert "not json at all" in caplog.text
+
+
+def test_empty_llm_response_is_logged(caplog) -> None:
+    client = _FakeClient("")
+
+    with caplog.at_level("ERROR", logger="miracle.llm"):
+        with pytest.raises(LLMParsingError):
+            parse_schedule_text("пн математика", client=client)
+
+    assert "empty response" in caplog.text
