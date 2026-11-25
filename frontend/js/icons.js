@@ -1,0 +1,152 @@
+/**
+ * Контурные inline SVG: stroke-width 1.75, currentColor, без внешних иконок.
+ */
+
+function svg(paths, size = 22, viewBox = '0 0 24 24') {
+  return (
+    `<svg class="svg-icon" width="${size}" height="${size}" viewBox="${viewBox}" ` +
+    'fill="none" stroke="currentColor" stroke-width="1.75" ' +
+    `stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${paths}</svg>`
+  );
+}
+
+export const home = (size = 22) => svg(
+  '<path d="M3.5 10.5 12 3.5l8.5 7"/><path d="M5.5 9.5V20h13V9.5"/>',
+  size,
+);
+
+export const calendar = (size = 22) => svg(
+  '<rect x="3.5" y="5" width="17" height="15.5" rx="3"/>' +
+  '<path d="M8 3v4M16 3v4M3.5 9.5h17"/>',
+  size,
+);
+
+export const search = (size = 22) => svg(
+  '<circle cx="11" cy="11" r="6.5"/><path d="m16 16 4.5 4.5"/>',
+  size,
+);
+
+export const users = (size = 22) => svg(
+  '<circle cx="9" cy="8" r="3.25"/>' +
+  '<path d="M3.5 20c.5-3.6 2.6-5.5 5.5-5.5s5 1.9 5.5 5.5"/>' +
+  '<path d="M16 5.2a3 3 0 0 1 0 5.6M17.5 14.8c1.8.6 2.8 2.4 3 5.2"/>',
+  size,
+);
+
+export const settings = (size = 22) => svg(
+  '<circle cx="12" cy="12" r="3"/>' +
+  '<path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1 1.56V21a2 2 0 1 1-4 0v-.09a1.7 1.7 0 0 0-1.11-1.56 1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06A1.7 1.7 0 0 0 4.6 15a1.7 1.7 0 0 0-1.56-1H3a2 2 0 1 1 0-4h.09A1.7 1.7 0 0 0 4.6 8.9a1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06A1.7 1.7 0 0 0 8.96 4.6a1.7 1.7 0 0 0 1-1.56V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1 1.56 1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.7 1.7 0 0 0-.34 1.87V8.9a1.7 1.7 0 0 0 1.56 1H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.51 1.1Z"/>',
+  size,
+);
+
+export const plus = (size = 22) => svg('<path d="M12 5v14M5 12h14"/>', size);
+
+export const check = (size = 22) => svg('<path d="m4.5 12.5 5 5 10-11"/>', size);
+
+export const clock = (size = 22) => svg(
+  '<circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3.2 2"/>',
+  size,
+);
+
+export const archive = (size = 22) => svg(
+  '<rect x="3.5" y="4" width="17" height="5" rx="1.5"/>' +
+  '<path d="M5 9v9.5A1.5 1.5 0 0 0 6.5 20h11a1.5 1.5 0 0 0 1.5-1.5V9M10 13h4"/>',
+  size,
+);
+
+export const paperclip = (size = 18) => svg(
+  '<path d="m20 11.5-8.6 8.6a5 5 0 0 1-7.1-7.1l9-9a3.4 3.4 0 0 1 4.8 4.8l-9 9a1.7 1.7 0 0 1-2.4-2.4l8.2-8.2"/>',
+  size,
+);
+
+export const file = (size = 22) => svg(
+  '<path d="M13.5 3.5H7A2 2 0 0 0 5 5.5v13A2 2 0 0 0 7 20.5h10a2 2 0 0 0 2-2V9z"/>' +
+  '<path d="M13.5 3.5V9H19M8.5 13.5h7M8.5 17h5"/>',
+  size,
+);
+
+export const image = (size = 22) => svg(
+  '<rect x="3.5" y="4.5" width="17" height="15" rx="2.5"/>' +
+  '<circle cx="9" cy="9.5" r="1.6"/><path d="m4.5 17 5-5 3.5 3.5 2.5-2.5 4 4"/>',
+  size,
+);
+
+export const download = (size = 22) => svg(
+  '<path d="M12 3.5v11M7.5 10 12 14.5 16.5 10M4.5 19.5h15"/>',
+  size,
+);
+
+export const close = (size = 22) => svg('<path d="M6 6l12 12M18 6 6 18"/>', size);
+
+export const back = (size = 22) => svg(
+  '<path d="M14.5 5 7.5 12l7 7"/>',
+  size,
+);
+
+export const chevron = (size = 20) => svg('<path d="m9 5 7 7-7 7"/>', size);
+
+export const copy = (size = 20) => svg(
+  '<rect x="9" y="9" width="11" height="11" rx="2"/>' +
+  '<path d="M15 5.5H6A1.5 1.5 0 0 0 4.5 7v9"/>',
+  size,
+);
+
+export const trash = (size = 20) => svg(
+  '<path d="M4.5 7h15M9 7V4.5h6V7M6.5 7l.8 12.5h9.4L17.5 7M10 10.5v6M14 10.5v6"/>',
+  size,
+);
+
+export const arrowRight = (size = 18) => svg('<path d="M4 12h15M13 6l6 6-6 6"/>', size);
+
+export const spark = (size = 22) => svg(
+  '<path d="m12 3 1.7 5.3L19 10l-5.3 1.7L12 17l-1.7-5.3L5 10l5.3-1.7z"/>' +
+  '<path d="M18.5 15.5l.7 2.3 2.3.7-2.3.7-.7 2.3-.7-2.3-2.3-.7 2.3-.7z"/>',
+  size,
+);
+
+/* --- Иллюстрации (линейный монохром по мотивам референса) --- */
+
+export function logoMark(size = 64) {
+  return (
+    `<svg class="illustration logo-mark" width="${size}" height="${size}" ` +
+    'viewBox="0 0 64 64" fill="none" stroke="currentColor" ' +
+    'stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" ' +
+    'aria-hidden="true">' +
+    '<rect x="7" y="7" width="50" height="50" rx="14"/>' +
+    '<path d="m21 32.5 8.5 8.5L45 24"/>' +
+    '</svg>'
+  );
+}
+
+export function onboardingCalendar(size = 176) {
+  return (
+    `<svg class="illustration onboarding-calendar" width="${size}" height="${size}" ` +
+    'viewBox="0 0 176 176" fill="none" stroke="currentColor" ' +
+    'stroke-width="2" stroke-linecap="round" stroke-linejoin="round" ' +
+    'aria-hidden="true">' +
+    '<rect x="25" y="35" width="104" height="104" rx="16"/>' +
+    '<path d="M25 61h104M51 25v20M103 25v20"/>' +
+    '<path d="m46 80 7 7 13-14M46 103l7 7 13-14M46 126l7 7 13-14"/>' +
+    '<circle cx="126" cy="122" r="31" fill="var(--bg)"/>' +
+    '<circle cx="126" cy="122" r="25"/>' +
+    '<path d="M126 109v13l9 6"/>' +
+    '</svg>'
+  );
+}
+
+export function emptyCat(size = 156) {
+  return (
+    `<svg class="illustration empty-cat" width="${size}" height="${size}" ` +
+    'viewBox="0 0 176 176" fill="none" stroke="currentColor" ' +
+    'stroke-width="2" stroke-linecap="round" stroke-linejoin="round" ' +
+    'aria-hidden="true">' +
+    '<path d="M38 137h104M45 137v11h89v-11"/>' +
+    '<path d="M52 125c0-17 10-28 28-28h34c15 0 24 8 24 21 0 14-11 22-29 22H72c-12 0-20-6-20-15Z"/>' +
+    '<path d="m62 100 4-18 14 10M114 100l-4-18-14 10"/>' +
+    '<path d="M78 113c2 2 5 2 7 0M103 113c2 2 5 2 7 0M93 120h3"/>' +
+    '<path d="M128 116c9-4 14-11 14-19 7 0 10 5 10 10s-5 9-11 9"/>' +
+    '<path d="M134 82c5-2 6-6 4-10M145 78c6-2 8-7 5-12"/>' +
+    '<path d="M136 96c4 0 7-2 9-5"/>' +
+    '</svg>'
+  );
+}
