@@ -14,9 +14,11 @@ psycopg 3, aiogram 3, google-genai, pytest.
 
 ## Статус на 2026-11-27
 
-- Шаги 1–16 закоммичены; **Шаг 17 закрыт** (чтение реальных CSV/XLSX/фото,
-  диагностика сбоев LLM).
-- `pytest tests -q` → **641 passed**.
+- Шаги 1–18 закоммичены; **Шаг 18 закрыт** (умная связка расписания и ДЗ:
+  приоритет предметов расписания при разборе, перепривязка старых заданий,
+  сортировка `sort_by=deadline`).
+- `pytest tests -q` → **664 passed**.
+- Шаг 17 закрыт: чтение реальных CSV/XLSX/фото, диагностика сбоев LLM.
 - Alembic head: `c72e9a1f4d33` (Шаг 16; живой прогон upgrade → downgrade -1 →
   upgrade → `alembic check` чистый).
 - Бот на контракте 14.2б/14.3а/14.3б: просмотр по дням, личное расписание,
@@ -76,7 +78,7 @@ psycopg 3, aiogram 3, google-genai, pytest.
 |---|---|
 | Группы | `POST /groups`, `POST /groups/join`, `POST /groups/leave`, `GET /groups/me`, `GET /groups/me/qr`, `GET /groups/members`, `POST /groups/members/permission`, `POST /groups/policy`, `POST /users/register` |
 | Авторизация | `POST /auth/telegram` |
-| ДЗ | `POST /homework/draft`, `POST /homework`, `GET /homework?include_archived=`, `GET /homework/search?q=`, `GET /homework/{id}`, `POST /homework/{id}/toggle-completion`, `POST /homework/{id}/attachments` |
+| ДЗ | `POST /homework/draft`, `POST /homework`, `GET /homework?include_archived=&sort_by=subject|deadline`, `GET /homework/search?q=`, `GET /homework/{id}`, `POST /homework/{id}/toggle-completion`, `POST /homework/{id}/attachments` |
 | Вложения | `GET /attachments/{id}` (Bearer или `telegram_user_id`) |
 | Расписание | `GET /schedule?scope=`, `POST /schedule`, `POST /schedule/delete`, `POST /schedule/mode`, `POST /schedule/personal/copy`, `POST /schedule/personal/clear`, `POST /schedule/draft`, `POST /schedule/bulk` |
 | Служебное | `GET /health` |
@@ -112,6 +114,7 @@ psycopg 3, aiogram 3, google-genai, pytest.
 | 16.1 | бэкенд: `storage.py` (белый список, save/resolve/delete), `POST /homework/{id}/attachments`, `GET /attachments/{id}`, миграция `c72e9a1f4d33` |
 | 16.2 | бот: base64 при `hw:confirm`, `download_attachment`, показ файлов Mini App через `BufferedInputFile` |
 | 17 | реальные файлы и диагностика: `openpyxl` (объединённые ячейки, даты/время, пустые хвосты, листы), CSV-кодировки/BOM/`csv.Error`, подготовка фото (EXIF, 1800 px, RGB-JPEG), логгеры `miracle.llm`/`miracle.schedule`, резервная модель Gemini |
+| 18 | связка расписания и ДЗ: предметы активного расписания — приоритетный блок промпта (сокращение → точное имя пары), `match_homework_subjects` для перепривязки старых заданий, `get_rebind_candidates`/`apply_homework_subject_rebind`/`sync_floating_deadlines_for_group`, `sort_by=deadline` в `GET /homework` |
 
 ## Инварианты и ключевые решения
 
@@ -151,13 +154,38 @@ psycopg 3, aiogram 3, google-genai, pytest.
   (`gemini-3.5-flash`) подхватывает после 503 у основной: живая проверка
   17 поймала именно 503 UNAVAILABLE «high demand» у `gemini-3.5-flash-lite`.
 - Дедуп только при известном предмете; пустые кандидаты → LLM не вызывается.
+- Шаг 18: `parse_homework_text(..., schedule_subjects=...)` при непустом
+  списке включает приоритет расписания — сокращение/синоним/опечатка
+  возвращаются ТОЧНЫМ именем из расписания («матан» → «Математический
+  анализ»), остальные предметы группы — вторичный список «прочие ранее
+  использованные». Пусто/None — прежний промпт без изменений.
+- `match_homework_subjects(items, schedule_subjects)` сопоставляет старые
+  задания с новым расписанием по текущему предмету и описанию; при сомнении
+  модель возвращает `null`. Код принимает только id из входа и только
+  предметы из списка (подставляя точное написание). Пустые входы — `{}` без
+  вызова LLM.
+- Транспортные сбои: `google-genai` 3.x использует собственный форк `httpx2`,
+  поэтому его `TransportError` учтён наравне с `httpx.TransportError`
+  (`TRANSPORT_ERROR_TYPES`): иначе сырое исключение летело наружу вместо 503.
+- Перепривязка старых ДЗ запускается ТОЛЬКО при правке ОБЩЕГО расписания
+  (`POST /schedule` и `POST /schedule/bulk`, `scope="group"`); личное
+  расписание и его копия/сброс задания группы не меняют. Плавающий срок
+  пересчитывается от `created_at` нового предмета, явная дата не трогается,
+  осиротевшие предметы удаляются, только если на них нет ссылок ни в ДЗ, ни в
+  расписании (включая личное). Отказ LLM — WARNING в `miracle.schedule`,
+  расписание сохраняется с 200; в ответе только добавляется заголовок
+  `X-Rebound-Homework-Count`.
+- `GET /homework?sort_by=deadline` сортирует по ДЕЙСТВУЮЩЕМУ сроку
+  запрашивающего (личное → общее): ближайший сверху, без срока — в конце;
+  дефолт `subject` оставлен без изменений.
 
 ### ДЗ и API
 - Черновик ничего не пишет в БД (ни `flush`, ни `commit`); confirm не зовёт LLM.
 - `duplicate_of_id` — идемпотентность: id из своей группы возвращает
   существующее задание, новое не создаётся.
 - Список: по умолчанию без архива (просрочка > 7 дней); без срока — всегда
-  актуален. Поиск игнорирует архив. Сортировка: предмет → срок → `created_at`.
+  актуален. Поиск игнорирует архив. Сортировка: предмет → срок → `created_at`;
+  `sort_by=deadline` — по срочности (дефолт не меняет прежний порядок).
 - Поиск — Python-эвристики (trim/lower, общая основа 4 символа, триграммы),
   а не SQL: SQLite в тестах не знает кириллицу.
 - Вложения — Telegram `file_id` и/или файл на сервере. Принимаются при confirm,
@@ -327,3 +355,16 @@ psycopg 3, aiogram 3, google-genai, pytest.
 модель подменяется резервной. Живая проверка на Gemini: XLSX с `merge_cells`
 (день на 5 пар) и PNG-расписание разобраны в 5 и 3 слота, проблемный CP1251
 CSV — в 3 слота.
+
+Шаг 18 (Этап 2: умная связка расписания и ДЗ) закрыт: разбор ДЗ знает предметы
+активного расписания и возвращает точное имя пары, старые задания
+перепривязываются к новому общему расписанию через LLM (с код-защитой от
+галлюцинаций), плавающие сроки синхронизируются, список ДЗ умеет
+`sort_by=deadline`. Тесты изолированы от сети автомоком
+`tests/integration/conftest.py`. Живая проверка на Gemini:
+`parse_homework_text("матан лаба 3")` с расписанием
+`[«Математический анализ», «Физика»]` → `subject="Математический анализ"`;
+`match_homework_subjects` для `Матан`/`Физра`/без предмета против списка
+`[«Математический анализ», «Физическая культура», «История»]` →
+`{1: «Математический анализ», 2: «Физическая культура»}`, постороннее задание
+(«купить тетради») пропущено.

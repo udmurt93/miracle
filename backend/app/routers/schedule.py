@@ -6,7 +6,7 @@ import io
 import logging
 from datetime import date
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Response
 from PIL import Image
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -20,6 +20,7 @@ from backend.app.llm.parser import (
     LLMParsingError,
     LLMUnavailableError,
     extract_text_from_table,
+    match_homework_subjects,
     parse_schedule_image,
     parse_schedule_text,
 )
@@ -162,6 +163,71 @@ def _known_subjects(session: Session, group_id: int) -> list[str]:
     return list(
         session.scalars(select(Subject.name).where(Subject.group_id == group_id))
     )
+
+
+def _rebind_group_homework_after_schedule_change(
+    session: Session, group_id: int
+) -> int:
+    """Подтянуть старые ДЗ под новое ОБЩЕЕ расписание (Шаг 18).
+
+    Вызывается ТОЛЬКО для `scope == "group"` и только после сохранения
+    слотов. Личное расписание не имеет права менять задания группы, поэтому
+    для personal/copy/clear функция не вызывается никогда.
+
+    Шаги:
+    1. `get_rebind_candidates` — задания без предмета или с предметом вне
+       общего расписания, плюс сами предметы расписания;
+    2. `match_homework_subjects` — LLM сопоставляет их (только при уверенном
+       смысловом совпадении);
+    3. `apply_homework_subject_rebind` — запись предмета и пересчёт плавающих
+       сроков;
+    4. `sync_floating_deadlines_for_group` — кэш сроков у остальных заданий.
+
+    Ошибки LLM не роняют сохранение расписания: расписание — главное, а
+    перепривязка — улучшение. Сбой логируется WARNING и даёт 0.
+    """
+    rebound = 0
+    candidates, schedule_subjects = crud.get_rebind_candidates(session, group_id)
+
+    if candidates and schedule_subjects:
+        subject_names = [subject.name for subject in schedule_subjects]
+        items = [
+            {
+                "id": item.id,
+                "subject": item.subject.name if item.subject is not None else None,
+                "description": item.description or "",
+            }
+            for item in candidates
+        ]
+        try:
+            matches = match_homework_subjects(items, subject_names)
+        except (LLMUnavailableError, LLMParsingError) as exc:
+            logger.warning(
+                "Homework rebind skipped after schedule change: group_id=%s "
+                "candidates=%s error=%s",
+                group_id,
+                len(candidates),
+                getattr(exc, "reason", exc),
+            )
+            matches = {}
+
+        if matches:
+            subject_id_by_name = {
+                subject.name.strip().casefold(): subject.id
+                for subject in schedule_subjects
+            }
+            resolved = {
+                homework_id: subject_id_by_name[name.strip().casefold()]
+                for homework_id, name in matches.items()
+                if name.strip().casefold() in subject_id_by_name
+            }
+            if resolved:
+                rebound = crud.apply_homework_subject_rebind(
+                    session, group_id, resolved
+                )
+
+    crud.sync_floating_deadlines_for_group(session, group_id)
+    return rebound
 
 
 def _call_llm(func, *args, **kwargs):
@@ -429,6 +495,7 @@ def list_schedule_endpoint(
 @router.post("", response_model=ScheduleEntryOut)
 def add_schedule_entry_endpoint(
     payload: ScheduleEntryCreateRequest,
+    response: Response,
     session: Session = Depends(get_db),
     bearer_id: BearerUserId = None,
 ) -> ScheduleEntryOut:
@@ -477,6 +544,11 @@ def add_schedule_entry_endpoint(
         payload.week_type,
         user_id=target_user_id,
     )
+    # Перепривязка старых ДЗ — только для ОБЩЕГО расписания: личный слот
+    # участника не имеет права менять задания группы.
+    if target_user_id is None:
+        rebound = _rebind_group_homework_after_schedule_change(session, group.id)
+        response.headers["X-Rebound-Homework-Count"] = str(rebound)
     session.commit()
     session.refresh(entry)
     return _to_schedule_out(entry)
@@ -640,6 +712,7 @@ def draft_schedule_endpoint(
 @router.post("/bulk", response_model=list[ScheduleEntryOut])
 def bulk_save_schedule_endpoint(
     payload: ScheduleBulkSaveRequest,
+    response: Response,
     session: Session = Depends(get_db),
     bearer_id: BearerUserId = None,
 ) -> list[ScheduleEntryOut]:
@@ -689,5 +762,9 @@ def bulk_save_schedule_endpoint(
         replace=payload.replace,
     )
     result = _to_schedule_out_list(entries)
+    # Перепривязка старых ДЗ — только при правке ОБЩЕГО расписания.
+    if target_user_id is None:
+        rebound = _rebind_group_homework_after_schedule_change(session, group.id)
+        response.headers["X-Rebound-Homework-Count"] = str(rebound)
     session.commit()
     return result

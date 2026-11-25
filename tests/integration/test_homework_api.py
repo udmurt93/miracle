@@ -60,13 +60,21 @@ def parser_calls(monkeypatch) -> list[dict]:
     """
     calls: list[dict] = []
 
-    def fake(raw_text, known_subjects, today, clarifications=None, client=None):
+    def fake(
+        raw_text,
+        known_subjects,
+        today,
+        clarifications=None,
+        client=None,
+        schedule_subjects=None,
+    ):
         calls.append(
             {
                 "raw_text": raw_text,
                 "known_subjects": known_subjects,
                 "today": today,
                 "clarifications": clarifications,
+                "schedule_subjects": schedule_subjects,
             }
         )
         return PARSED
@@ -265,7 +273,14 @@ def _add_schedule_slot(
 def _parser_returns_deadline(monkeypatch, deadline: date | None) -> None:
     """Мок парсера с конкретным сроком (None — «пользователь срок не указал»)."""
 
-    def fake(raw_text, known_subjects, today, clarifications=None, client=None):
+    def fake(
+        raw_text,
+        known_subjects,
+        today,
+        clarifications=None,
+        client=None,
+        schedule_subjects=None,
+    ):
         return ParsedHomework(
             subject="Математика",
             description="Стр. 10, №5",
@@ -1242,3 +1257,142 @@ def test_seven_day_filter_uses_personal_resolved_deadline(
         params={"telegram_user_id": OWNER_TG_ID, "include_archived": "true"},
     )
     assert [item["id"] for item in archived.json()] == [created["id"]]
+
+# --- Шаг 18: приоритет расписания, автодедлайн и сортировка по срочности ---
+
+
+def _confirm_homework(client: TestClient, **overrides) -> dict:
+    """Создать задание через confirm (LLM не участвует)."""
+    return _confirm(client, **overrides)
+
+
+def test_draft_passes_schedule_subjects_and_fills_deadline(owner_client, monkeypatch, parser_calls) -> None:
+    """В черновик уходят предметы активного расписания, автодедлайн считается сразу."""
+    tomorrow = date.today() + timedelta(days=1)
+    slot = owner_client.post(
+        "/schedule",
+        json={
+            "telegram_user_id": OWNER_TG_ID,
+            "weekday": tomorrow.weekday(),
+            "subject": "Математический анализ",
+        },
+    )
+    assert slot.status_code == 200, slot.text
+    # Старый предмет группы остаётся вторичной подсказкой.
+    _confirm_homework(owner_client, subject="История", description="конспект", deadline=None)
+
+    def fake(raw_text, known_subjects, today, clarifications=None, client=None, schedule_subjects=None):
+        parser_calls.append(
+            {
+                "raw_text": raw_text,
+                "known_subjects": known_subjects,
+                "clarifications": clarifications,
+                "schedule_subjects": schedule_subjects,
+            }
+        )
+        return ParsedHomework(
+            subject="Математический анализ",
+            description="Лаба 3",
+            deadline=None,
+            needs_clarification=False,
+            clarification_question=None,
+        )
+
+    monkeypatch.setattr(homework_router, "parse_homework_text", fake)
+
+    draft = _draft(owner_client, raw_text="матан лаба 3")
+
+    call = parser_calls[-1]
+    assert call["schedule_subjects"] == ["Математический анализ"]
+    # Предмет расписания не дублируется во вторичном списке.
+    assert "Математический анализ" not in call["known_subjects"]
+    assert "История" in call["known_subjects"]
+
+    assert draft["subject"] == "Математический анализ"
+    assert draft["deadline"] == tomorrow.isoformat()
+    assert draft["deadline_from_schedule"] is True
+
+
+def test_draft_prefers_personal_schedule_for_subject_priority(
+    owner_client, monkeypatch, parser_calls
+) -> None:
+    """Личное расписание участника перекрывает общее и для списка предметов."""
+    tomorrow = date.today() + timedelta(days=1)
+    _add_schedule_slot(owner_client, weekday=tomorrow.weekday(), subject="Математика")
+    day_after = date.today() + timedelta(days=2)
+    personal = _add_personal_slot(owner_client, OWNER_TG_ID, weekday=day_after.weekday(), subject="История")
+    assert personal.status_code == 200, personal.text
+
+    def fake(raw_text, known_subjects, today, clarifications=None, client=None, schedule_subjects=None):
+        parser_calls.append(
+            {
+                "raw_text": raw_text,
+                "known_subjects": known_subjects,
+                "schedule_subjects": schedule_subjects,
+            }
+        )
+        return ParsedHomework(
+            subject="История",
+            description="Доклад",
+            deadline=None,
+            needs_clarification=False,
+            clarification_question=None,
+        )
+
+    monkeypatch.setattr(homework_router, "parse_homework_text", fake)
+
+    draft = _draft(owner_client, raw_text="история доклад")
+
+    assert parser_calls[-1]["schedule_subjects"] == ["История"]
+    assert "Математика" in parser_calls[-1]["known_subjects"]
+    assert draft["deadline"] == day_after.isoformat()
+    assert draft["deadline_from_schedule"] is True
+
+
+def test_list_homework_sorts_by_deadline_with_personal_schedule(owner_client) -> None:
+    """sort_by=deadline: ближайший срок сверху, без срока — в конце.
+
+    Срок берётся действующий для запрашивающего: задание без явной даты
+    обгоняет явный срок, если у участника пара раньше.
+    """
+    near = _confirm_homework(owner_client, subject="Физика", description="near", deadline=(date.today() + timedelta(days=3)).isoformat())
+    far = _confirm_homework(owner_client, subject="История", description="far", deadline=(date.today() + timedelta(days=9)).isoformat())
+    tomorrow = date.today() + timedelta(days=1)
+    personal = _add_personal_slot(owner_client, OWNER_TG_ID, weekday=tomorrow.weekday(), subject="Английский язык")
+    assert personal.status_code == 200, personal.text
+    floating = _confirm_homework(owner_client, subject="Английский язык", description="floating", deadline=None)
+    undated = _confirm_homework(owner_client, subject="Биология", description="undated", deadline=None)
+
+    response = owner_client.get(
+        "/homework",
+        params={"telegram_user_id": OWNER_TG_ID, "sort_by": "deadline"},
+    )
+    assert response.status_code == 200, response.text
+    items = response.json()
+    assert [item["id"] for item in items] == [
+        floating["id"],
+        near["id"],
+        far["id"],
+        undated["id"],
+    ]
+    assert items[0]["deadline"] == tomorrow.isoformat()
+    assert items[0]["deadline_from_schedule"] is True
+    assert items[-1]["deadline"] is None
+
+    # Дефолт не изменился: sort_by=subject идёт по предмету.
+    default = owner_client.get(
+        "/homework", params={"telegram_user_id": OWNER_TG_ID}
+    )
+    assert default.status_code == 200
+    assert [item["subject"] for item in default.json()] == [
+        "Английский язык",
+        "Биология",
+        "История",
+        "Физика",
+    ]
+
+    invalid = owner_client.get(
+        "/homework",
+        params={"telegram_user_id": OWNER_TG_ID, "sort_by": "unknown"},
+    )
+    assert invalid.status_code == 422

@@ -23,6 +23,11 @@ from tenacity import (
     wait_exponential,
 )
 
+try:  # google-genai 3.x возит собственный форк клиента — пакет httpx2.
+    from httpx2 import TransportError as _httpx2_TransportError
+except ImportError:  # pragma: no cover — более старые версии google-genai
+    _httpx2_TransportError = None
+
 from backend.app.config import get_settings
 from backend.app.llm.client import get_llm_client
 from backend.app.llm.schemas import (
@@ -30,6 +35,7 @@ from backend.app.llm.schemas import (
     ParsedHomework,
     ParsedSchedule,
     ParsedScheduleSlot,
+    SubjectMatchResult,
 )
 
 # Логгер llm-слоя: сбои Gemini и разбора ответа видны в консоли uvicorn сразу,
@@ -66,6 +72,17 @@ SUPPORTED_IMAGE_MIME_TYPES = ("image/jpeg", "image/png", "image/webp")
 
 SUPPORTED_TABLE_EXTENSIONS = (".csv", ".xlsx")
 
+# Сетевые сбои, которые имеет смысл повторять. `httpx.TransportError` —
+# обычный httpx, которым пользовались прежние версии google-genai;
+# `httpx2.TransportError` — собственный форк внутри google-genai 3.x.
+# Это РАЗНЫЕ классы, поэтому одного `httpx.TransportError` мало: живой прогон
+# Шага 18 поймал RemoteProtocolError из httpx2, не пойманный плашкой ретрая —
+# он вылетал наружу сырым исключением вместо 503.
+TRANSPORT_ERROR_TYPES: tuple[type[BaseException], ...] = (
+    httpx.TransportError,
+    *((_httpx2_TransportError,) if _httpx2_TransportError is not None else ()),
+)
+
 # Пределы для подготовки входа: реальные фото с телефона — 4000×3000, а в
 # Excel-расписаниях часто тысячи пустых отформатированных строк. Без обрезки
 # промпт раздувается и Gemini отвечает 400 INVALID_ARGUMENT / таймаутом.
@@ -86,7 +103,7 @@ def _is_transient_error(exc: BaseException) -> bool:
       `RemoteProtocolError: Server disconnected without sending a response` — до
       14.1 такой обрыв не повторялся и уходил наружу необработанным 500.
     """
-    if isinstance(exc, httpx.TransportError):
+    if isinstance(exc, TRANSPORT_ERROR_TYPES):
         return True
     return (
         isinstance(exc, genai_errors.APIError)
@@ -216,45 +233,112 @@ def _build_clarifications_block(raw_text: str, clarifications: list[str]) -> str
     )
 
 
+def _subject_key(name: str) -> str:
+    """Ключ сравнения предметов в промпте: регистр и лишние пробелы не важны."""
+    return (name or "").strip().casefold()
+
+
+def _build_schedule_subjects_block(
+    known_subjects: list[str], schedule_subjects: list[str]
+) -> str:
+    """Два блока промпта: приоритетные предметы расписания и прочие.
+
+    Предметы расписания — главный источник канонического написания (Шаг 18):
+    если староста пишет «матан», а в расписании стоит «Математический
+    анализ», задание должно попасть именно к паре из расписания, иначе
+    автодедлайн считать не по чему. Остальные ранее использованные предметы —
+    вторичный список: для написания, но не для выбора.
+    """
+    schedule_keys = {_subject_key(name) for name in schedule_subjects}
+    others = [
+        name for name in known_subjects if _subject_key(name) not in schedule_keys
+    ]
+    schedule_text = ", ".join(schedule_subjects)
+    others_text = ", ".join(others) if others else "(список пуст)"
+    return (
+        f"Предметы из расписания (ПРИОРИТЕТНЫЙ список): {schedule_text}. "
+        f"Прочие ранее использованные предметы (вторичный список): "
+        f"{others_text}. "
+        "ЖЁСТКОЕ ПРАВИЛО: если в сообщении речь идёт о предмете из расписания "
+        "под сокращением, разговорным названием, синонимом или с опечаткой "
+        "('матан' → 'Математический анализ', 'бд' → 'Базы данных', 'физра' → "
+        "'Физическая культура', 'англ' → 'Иностранный язык'), ОБЯЗАТЕЛЬНО "
+        "верни ТОЧНОЕ название из списка расписания, символ в символ. "
+        "Подходящий по смыслу предмет из расписания важнее общего названия: "
+        "в этом режиме правило «не сужай предмет» не действует. "
+        "Новый предмет возвращай ТОЛЬКО если в расписании явно нет "
+        "подходящего: тогда бери название из вторичного списка (если это тот "
+        "же предмет) или верни новый в разумной короткой форме. "
+        "Предмет из расписания в ответе не перефразируй и не сокращай: "
+        "он сопоставляется с расписанием по точной строке."
+    )
+
+
 def _build_system_prompt(
     known_subjects: list[str],
     today: date,
     raw_text: str,
     clarifications: list[str] | None = None,
+    schedule_subjects: list[str] | None = None,
 ) -> str:
-    subjects_text = ", ".join(known_subjects) if known_subjects else "(список пуст)"
-    prompt = (
-        "Ты помощник, который превращает сообщение старосты студенческой группы "
-        "в структурированное домашнее задание. "
-        f"Вот список предметов этой группы: {subjects_text}. "
-        "Предмет возвращай в общепринятой ОБЩЕЙ форме и в каноническом "
-        "написании (первая буква заглавная): так, как предмет назвал "
-        "пользователь, но без сужения. "
-        "НЕ сужай и НЕ достраивай предмет: разговорные и сокращённые названия "
-        "раскрывай в общее название предмета — 'математика' и 'матан' — это "
-        "'Математика', 'русский' — 'Русский язык', 'физра' — 'Физкультура'. "
-        "Узкие вузовские специализации ('Математический анализ', 'Дискретная "
-        "математика') допустимы ТОЛЬКО если пользователь назвал их сам. "
-        "Список предметов группы — подсказка ТОЛЬКО про написание уже "
-        "выбранного тобой предмета: бери название из списка, только если это "
-        "тот же предмет ТОЙ ЖЕ общности. Он НЕ влияет на выбор предмета: если "
-        "в списке есть лишь более узкое название, верни общее, а не узкое — "
-        "наличие в списке 'Математический анализ' не превращает 'матан' "
-        "в 'Математический анализ'. "
-        "Список предметов группы НЕ закрытый: если предмет новый (его в списке "
-        "нет) — это нормально, верни его в разумной короткой форме, а не "
-        "отказывайся и не проси уточнение только из-за отсутствия в списке. "
-        "Если из текста нельзя понять предмет — верни subject=null и "
-        "needs_clarification=true с вопросом что уточнить. "
+    date_rule = (
         f"Сегодняшняя дата: {today.isoformat()} — используй её, чтобы посчитать "
         "deadline, если в тексте есть относительная дата ('через неделю', "
         "'до пятницы'). Если дедлайн не указан или не вычислим — верни "
         "deadline=null, это НЕ повод для needs_clarification. "
-        "Примеры: 'математика стр 5' → subject='Математика'; 'матан номер 5 и 6 "
-        "до пятницы' → subject='Математика' (даже если в списке группы есть "
-        "'Математический анализ'); 'русский упражнение 12' → "
-        "subject='Русский язык'; 'физра' → subject='Физкультура'."
     )
+    clarification_rule = (
+        "Если из текста нельзя понять предмет — верни subject=null и "
+        "needs_clarification=true с вопросом что уточнить. "
+    )
+
+    if schedule_subjects:
+        # Режим «есть расписание» (Шаг 18): каноническое название берётся из
+        # него, иначе задание не привяжется к паре и автодедлайн не посчитать.
+        prompt = (
+            "Ты помощник, который превращает сообщение старосты студенческой "
+            "группы в структурированное домашнее задание. "
+            + _build_schedule_subjects_block(known_subjects, schedule_subjects)
+            + " "
+            + clarification_rule
+            + date_rule
+            + "Примеры: 'матан лаба 3' → subject='Математический анализ' "
+            "(название из расписания); 'бд практика 2' → subject='Базы данных'; "
+            "'физра кроссовки' → subject='Физическая культура'; 'курсовая по "
+            "экономике' → новый предмет 'Экономика', если в расписании его нет."
+        )
+    else:
+        subjects_text = (
+            ", ".join(known_subjects) if known_subjects else "(список пуст)"
+        )
+        prompt = (
+            "Ты помощник, который превращает сообщение старосты студенческой группы "
+            "в структурированное домашнее задание. "
+            f"Вот список предметов этой группы: {subjects_text}. "
+            "Предмет возвращай в общепринятой ОБЩЕЙ форме и в каноническом "
+            "написании (первая буква заглавная): так, как предмет назвал "
+            "пользователь, но без сужения. "
+            "НЕ сужай и НЕ достраивай предмет: разговорные и сокращённые названия "
+            "раскрывай в общее название предмета — 'математика' и 'матан' — это "
+            "'Математика', 'русский' — 'Русский язык', 'физра' — 'Физкультура'. "
+            "Узкие вузовские специализации ('Математический анализ', 'Дискретная "
+            "математика') допустимы ТОЛЬКО если пользователь назвал их сам. "
+            "Список предметов группы — подсказка ТОЛЬКО про написание уже "
+            "выбранного тобой предмета: бери название из списка, только если это "
+            "тот же предмет ТОЙ ЖЕ общности. Он НЕ влияет на выбор предмета: если "
+            "в списке есть лишь более узкое название, верни общее, а не узкое — "
+            "наличие в списке 'Математический анализ' не превращает 'матан' "
+            "в 'Математический анализ'. "
+            "Список предметов группы НЕ закрытый: если предмет новый (его в списке "
+            "нет) — это нормально, верни его в разумной короткой форме, а не "
+            "отказывайся и не проси уточнение только из-за отсутствия в списке. "
+            + clarification_rule
+            + date_rule
+            + "Примеры: 'математика стр 5' → subject='Математика'; 'матан номер 5 и 6 "
+            "до пятницы' → subject='Математика' (даже если в списке группы есть "
+            "'Математический анализ'); 'русский упражнение 12' → "
+            "subject='Русский язык'; 'физра' → subject='Физкультура'."
+        )
     if clarifications:
         prompt += _build_clarifications_block(raw_text, clarifications)
     return prompt
@@ -402,7 +486,7 @@ def _call_llm_and_parse(
                 response_schema=response_schema,
                 model=attempt_model,
             )
-        except (genai_errors.APIError, httpx.TransportError) as exc:
+        except (genai_errors.APIError, *TRANSPORT_ERROR_TYPES) as exc:
             last_exc = exc
             logger.error(
                 "Gemini unavailable: model=%s schema=%s error=%s",
@@ -431,12 +515,18 @@ def parse_homework_text(
     clarifications: list[str] | None = None,
     client: genai.Client | None = None,
     model: str | None = None,
+    schedule_subjects: list[str] | None = None,
 ) -> ParsedHomework:
     """Разобрать сообщение в структурированное ДЗ.
 
     clarifications — уточнения пользователя к этому же сообщению (повторный
     разбор). Пустой список или None → обычный разбор без блока уточнений.
     model — явное имя модели; None → `Settings.gemini_model` (Шаг 14.2в).
+
+    schedule_subjects — предметы активного расписания (Шаг 18). Непустой
+    список включает режим приоритета расписания: сокращение или разговорное
+    название возвращается точным именем из расписания, чтобы задание
+    привязалось к паре и получило автодедлайн. Пусто/None — прежнее поведение.
     """
     if client is None:
         client = get_llm_client()
@@ -445,7 +535,11 @@ def parse_homework_text(
         client,
         contents=raw_text,
         system_instruction=_build_system_prompt(
-            known_subjects, today, raw_text, clarifications
+            known_subjects,
+            today,
+            raw_text,
+            clarifications,
+            schedule_subjects=schedule_subjects,
         ),
         response_schema=ParsedHomework,
         model=model,
@@ -502,6 +596,91 @@ def check_duplicate(
     if result.duplicate_of_id not in known_ids:
         return None
     return result.duplicate_of_id
+
+
+def _build_subject_match_prompt(schedule_subjects: list[str]) -> str:
+    """Системный промпт сопоставления СТАРЫХ заданий с новым расписанием."""
+    subjects_text = ", ".join(schedule_subjects)
+    return (
+        "Ты сопоставляешь уже сохранённые домашние задания с предметами из "
+        "АКТУАЛЬНОГО расписания группы. "
+        f"Вот предметы расписания: {subjects_text}. "
+        "Для каждого задания (id, текущее название предмета и текст описания) "
+        "реши, к какому предмету из этого списка оно относится. "
+        "Сопоставляй ТОЛЬКО при уверенном смысловом совпадении: сокращение, "
+        "разговорное название, полное или короткое имя, опечатка, падеж. "
+        "Приоритет — текущее название предмета, описание только уточняет его. "
+        "Если совпадение неочевидно, задание постороннее или подходящего "
+        "предмета в списке нет — верни matched_subject=null: лучше пропустить "
+        "задание, чем привязать его не к той паре. "
+        "matched_subject возвращай ТОЧНО в написании из списка расписания: "
+        f"{subjects_text}."
+    )
+
+
+def _format_match_items(items: list[dict]) -> str:
+    """Задания для промпта: id, текущий предмет и описание — одна строка на item."""
+    lines: list[str] = []
+    for item in items:
+        subject = (item.get("subject") or "").strip() or "(не указан)"
+        description = " ".join((item.get("description") or "").split())
+        lines.append(
+            f"id={item['id']} | предмет={subject} | описание={description!r}"
+        )
+    return "\n".join(lines)
+
+
+def match_homework_subjects(
+    items: list[dict],
+    schedule_subjects: list[str],
+    *,
+    client: genai.Client | None = None,
+    model: str | None = None,
+) -> dict[int, str]:
+    """Сопоставить старые задания с предметами нового расписания.
+
+    items — список {"id": int, "subject": str | None, "description": str}.
+    Возвращает {homework_id: точное название из schedule_subjects}; задания
+    без уверенного совпадения в словарь не попадают (остаются с прежним
+    предметом). Пустые входы — {} без вызова LLM.
+
+    Ответ модели проверяется кодом: принимаются только id из входа и только
+    названия, которые действительно есть в schedule_subjects (регистр и
+    лишние пробелы не важны). Иначе галлюцинация модели переписала бы предмет
+    задания на несуществующий.
+    """
+    if not items or not schedule_subjects:
+        return {}
+
+    if client is None:
+        client = get_llm_client()
+
+    result = _call_llm_and_parse(
+        client,
+        contents=_format_match_items(items),
+        system_instruction=_build_subject_match_prompt(schedule_subjects),
+        response_schema=SubjectMatchResult,
+        model=model,
+    )
+
+    known_ids = {item["id"] for item in items}
+    canonical = {
+        _subject_key(name): name
+        for name in schedule_subjects
+        if _subject_key(name)
+    }
+
+    matches: dict[int, str] = {}
+    for match in result.matches:
+        if match.homework_id not in known_ids:
+            continue
+        if match.matched_subject is None:
+            continue
+        exact_name = canonical.get(_subject_key(match.matched_subject))
+        if exact_name is None:
+            continue
+        matches[match.homework_id] = exact_name
+    return matches
 
 
 # --- Расписание: текст, таблицы, изображения -------------------------------

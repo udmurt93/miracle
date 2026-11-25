@@ -1723,3 +1723,198 @@ def test_personal_schedule_inherits_group_week_parity(session: Session) -> None:
     assert crud.resolve_homework_deadlines(
         session, group.id, [item], user_id=member.id
     ) == {item.id: next_even_tuesday}
+
+
+# --- Шаг 18: приоритет расписания и перепривязка старых ДЗ ---------------
+
+
+def test_list_active_schedule_subject_names_uses_personal_then_group(
+    session: Session,
+) -> None:
+    group, student_a, student_b = _group_with_two_students(session)
+    # Общее расписание: математика дважды (один предмет) и физика.
+    _subject_on_weekdays(session, group, "Математика", [0, 2])
+    _subject_on_weekdays(session, group, "Физика", [4])
+    # Личное расписание Бориса целиком перекрывает общее.
+    _subject_on_weekdays(session, group, "История", [1], user_id=student_b.id)
+
+    assert crud.list_active_schedule_subject_names(session, group.id) == [
+        "Математика",
+        "Физика",
+    ]
+    assert crud.list_active_schedule_subject_names(
+        session, group.id, user_id=student_a.id
+    ) == ["Математика", "Физика"]
+    assert crud.list_active_schedule_subject_names(
+        session, group.id, user_id=student_b.id
+    ) == ["История"]
+
+    other_group, _owner = crud.create_group(session, owner_telegram_user_id=77)
+    assert crud.list_active_schedule_subject_names(session, other_group.id) == []
+
+
+def test_get_rebind_candidates_uses_only_group_schedule_subjects(
+    session: Session,
+) -> None:
+    group, owner, member = _group_with_two_students(session)
+    in_schedule = _subject_on_weekdays(session, group, "Математика", [0])
+    personal_only = _subject_on_weekdays(
+        session, group, "История", [1], user_id=member.id
+    )
+    dangling = crud.get_or_create_subject(session, group, "Матан")
+    assert dangling is not None
+
+    in_schedule_item = crud.create_homework(
+        session, group, owner, _parsed(subject="Математика"), "ок"
+    )
+    outside_item = crud.create_homework(
+        session, group, owner, _parsed(subject="Матан"), "старое"
+    )
+    subjectless_item = crud.create_homework(
+        session, group, owner, _parsed(subject=None), "без предмета"
+    )
+
+    candidates, schedule_subjects = crud.get_rebind_candidates(session, group.id)
+
+    assert [subject.name for subject in schedule_subjects] == ["Математика"]
+    assert {item.id for item in candidates} == {
+        outside_item.id,
+        subjectless_item.id,
+    }
+    assert in_schedule_item.id not in {item.id for item in candidates}
+    # Личный предмет-предмет в общее расписание не попадает.
+    assert personal_only.id not in {subject.id for subject in schedule_subjects}
+    assert in_schedule.id in {subject.id for subject in schedule_subjects}
+
+
+def test_apply_homework_subject_rebind_sets_subject_and_floating_deadline(
+    session: Session,
+) -> None:
+    group, owner, _member = _group_with_two_students(session)
+    old_subject = crud.get_or_create_subject(session, group, "Матан")
+    assert old_subject is not None
+    new_subject = _subject_on_weekdays(session, group, "Математический анализ", [2])
+    item = _homework_with_schedule_deadline(
+        session, group, owner, old_subject, MONDAY
+    )
+    assert item.deadline is None
+
+    updated = crud.apply_homework_subject_rebind(
+        session, group.id, {item.id: new_subject.id}
+    )
+
+    assert updated == 1
+    assert item.subject_id == new_subject.id
+    # Срок посчитан от даты создания (понедельник) к среде той же недели.
+    assert item.deadline == date(2026, 10, 14)
+    assert item.deadline_from_schedule is True
+    # Осиротевший старый предмет убран, чтобы не захламлять known_subjects.
+    assert crud.find_subject_by_name(session, group.id, "Матан") is None
+
+
+def test_apply_homework_subject_rebind_keeps_explicit_deadline(
+    session: Session,
+) -> None:
+    group, owner, _member = _group_with_two_students(session)
+    old_subject = crud.get_or_create_subject(session, group, "Матан")
+    assert old_subject is not None
+    new_subject = _subject_on_weekdays(session, group, "Математический анализ", [2])
+    explicit = date(2026, 10, 15)
+    item = crud.create_homework(
+        session,
+        group,
+        owner,
+        _parsed(subject="Матан", deadline=explicit),
+        "текст",
+    )
+    assert item.deadline_from_schedule is False
+
+    crud.apply_homework_subject_rebind(session, group.id, {item.id: new_subject.id})
+
+    assert item.subject_id == new_subject.id
+    # Явную дату пользователя не трогаем, флаг не переключаем.
+    assert item.deadline == explicit
+    assert item.deadline_from_schedule is False
+
+
+def test_apply_homework_subject_rebind_keeps_subject_used_by_personal_schedule(
+    session: Session,
+) -> None:
+    group, owner, member = _group_with_two_students(session)
+    old_subject = _subject_on_weekdays(
+        session, group, "Физкультура", [4], user_id=member.id
+    )
+    new_subject = _subject_on_weekdays(session, group, "Математический анализ", [2])
+    item = _homework_with_schedule_deadline(
+        session, group, owner, old_subject, MONDAY
+    )
+
+    crud.apply_homework_subject_rebind(session, group.id, {item.id: new_subject.id})
+
+    # На старый предмет ссылается чужое личное расписание — удалять нельзя.
+    kept = crud.find_subject_by_name(session, group.id, "Физкультура")
+    assert kept is not None and kept.id == old_subject.id
+
+
+def test_apply_homework_subject_rebind_ignores_foreign_group(session: Session) -> None:
+    group, owner, _member = _group_with_two_students(session)
+    other_group, _other_owner = crud.create_group(session, owner_telegram_user_id=77)
+    item = crud.create_homework(
+        session, group, owner, _parsed(subject="Матан"), "текст"
+    )
+    foreign_subject = crud.get_or_create_subject(session, other_group, "История")
+    assert foreign_subject is not None
+
+    updated = crud.apply_homework_subject_rebind(
+        session, group.id, {item.id: foreign_subject.id}
+    )
+
+    assert updated == 0
+    assert item.subject_id != foreign_subject.id
+
+
+def test_sync_floating_deadlines_after_slot_shift(session: Session) -> None:
+    group, owner, _member = _group_with_two_students(session)
+    math = _subject_on_weekdays(session, group, "Математика", [1])  # вторник
+    item = _homework_with_schedule_deadline(session, group, owner, math, MONDAY)
+    # Кэш прошлого расчёта — вторник той же недели.
+    item.deadline = date(2026, 10, 13)
+    explicit = crud.create_homework(
+        session,
+        group,
+        owner,
+        _parsed(subject="Математика", deadline=date(2026, 10, 20)),
+        "явная дата",
+    )
+    session.flush()
+
+    # Пара переехала с вторника на четверг.
+    tuesday_slot = session.scalar(
+        select(ScheduleEntry).where(
+            ScheduleEntry.group_id == group.id,
+            ScheduleEntry.weekday == 1,
+        )
+    )
+    assert tuesday_slot is not None
+    assert crud.delete_schedule_entry(session, group.id, tuesday_slot.id) is True
+    crud.upsert_schedule_entry(session, group.id, 3, math.id)
+
+    updated = crud.sync_floating_deadlines_for_group(session, group.id)
+
+    assert updated == 1
+    assert item.deadline == date(2026, 10, 15)
+    # Явная дата осталась нетронутой.
+    assert explicit.deadline == date(2026, 10, 20)
+
+
+def test_sync_floating_deadlines_reports_zero_when_nothing_moved(
+    session: Session,
+) -> None:
+    group, owner, _member = _group_with_two_students(session)
+    math = _subject_on_weekdays(session, group, "Математика", [1])
+    item = _homework_with_schedule_deadline(session, group, owner, math, MONDAY)
+    item.deadline = date(2026, 10, 13)
+    session.flush()
+
+    assert crud.sync_floating_deadlines_for_group(session, group.id) == 0
+    assert item.deadline == date(2026, 10, 13)

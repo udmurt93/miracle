@@ -32,3 +32,18 @@ class ParsedScheduleSlot(BaseModel):
 
 class ParsedSchedule(BaseModel):
     slots: list[ParsedScheduleSlot] = []
+
+
+class SubjectMatchCandidate(BaseModel):
+    """Одно старое задание, сопоставленное с предметом из расписания.
+
+    matched_subject=None — модель не нашла уверенного совпадения (или задание
+    постороннее): такое задание остаётся с прежним предметом.
+    """
+
+    homework_id: int
+    matched_subject: str | None = None
+
+
+class SubjectMatchResult(BaseModel):
+    matches: list[SubjectMatchCandidate] = []

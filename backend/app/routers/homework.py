@@ -5,6 +5,7 @@ import binascii
 import logging
 from datetime import date
 from pathlib import Path
+from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy import select
@@ -279,12 +280,27 @@ def draft_homework_endpoint(
     telegram_user_id = resolve_telegram_user_id(payload.telegram_user_id, bearer_id)
     user, group = _resolve_posting_user(session, telegram_user_id)
 
+    # Предметы активного расписания участника (Шаг 18) — приоритетный список
+    # для парсера: «матан» должно вернуться как «Математический анализ», иначе
+    # задание не привяжется к паре и автодедлайн не посчитать. Остальные
+    # предметы группы остаются подсказкой про написание.
+    schedule_subjects = crud.list_active_schedule_subject_names(
+        session, group.id, user_id=user.id
+    )
+    schedule_keys = {name.strip().casefold() for name in schedule_subjects}
+    known_subjects = [
+        name
+        for name in _known_subjects(session, group.id)
+        if name.strip().casefold() not in schedule_keys
+    ]
+
     parsed = _call_llm(
         parse_homework_text,
         payload.raw_text,
-        _known_subjects(session, group.id),
-        date.today(),
-        payload.clarifications,
+        known_subjects=known_subjects,
+        today=date.today(),
+        clarifications=payload.clarifications,
+        schedule_subjects=schedule_subjects,
     )
 
     subject = crud.find_subject_by_name(session, group.id, parsed.subject)
@@ -414,10 +430,16 @@ def confirm_homework_endpoint(
 def list_homework_endpoint(
     telegram_user_id: int | None = None,
     include_archived: bool = False,
+    sort_by: Literal["subject", "deadline"] = "subject",
     session: Session = Depends(get_db),
     bearer_id: BearerUserId = None,
 ) -> list[HomeworkOut]:
-    """Список заданий группы. По умолчанию без архива (просрочка > 7 дней)."""
+    """Список заданий группы. По умолчанию без архива (просрочка > 7 дней).
+
+    `sort_by=deadline` — порядок по срочности (Шаг 18): ближайший срок сверху,
+    задания без срока в конце. Дефолт "subject" сохраняет прежний порядок.
+    Срок везде ДЕЙСТВУЮЩИЙ для запрашивающего (личное → общее расписание).
+    """
     telegram_user_id = resolve_telegram_user_id(telegram_user_id, bearer_id)
     user, group = _resolve_group_for_user(session, telegram_user_id)
     items = crud.list_homework(
@@ -425,6 +447,7 @@ def list_homework_endpoint(
         group.id,
         include_archived=include_archived,
         user_id=user.id,
+        sort_by=sort_by,
     )
     deadlines = crud.resolve_homework_deadlines(
         session, group.id, items, user_id=user.id

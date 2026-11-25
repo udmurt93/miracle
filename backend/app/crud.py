@@ -505,6 +505,34 @@ def _active_schedule_scope_user_id(
     return None
 
 
+def list_active_schedule_subject_names(
+    session: Session, group_id: int, user_id: int | None = None
+) -> list[str]:
+    """Уникальные канонические названия предметов активного расписания (Шаг 18).
+
+    Именно то, что реально действует у участника: личное расписание, иначе
+    общее, иначе пустой список (та же трёхуровневая логика, что в
+    `list_schedule(effective=True)`). Порядок — порядок слотов в расписании;
+    повторы (один предмет в разные дни) схлопываются.
+
+    Имена нужны промпту разбора ДЗ: если староста пишет «матан», а в паре
+    стоит «Математический анализ», задание должно получить точное название
+    пары, иначе автодедлайн считать не по чему.
+    """
+    names: list[str] = []
+    seen: set[str] = set()
+    for entry in list_schedule(session, group_id, user_id=user_id, effective=True):
+        subject = entry.subject
+        if subject is None:
+            continue
+        key = _normalize_subject_name(subject.name)
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        names.append(subject.name)
+    return names
+
+
 def copy_group_schedule_to_personal(
     session: Session, group_id: int, user_id: int
 ) -> list[ScheduleEntry]:
@@ -764,6 +792,202 @@ def resolve_homework_deadlines(
     return deadlines
 
 
+def get_rebind_candidates(
+    session: Session, group_id: int
+) -> tuple[list[HomeworkItem], list[Subject]]:
+    """Что перепривязать после изменения ОБЩЕГО расписания (Шаг 18).
+
+    Возвращает `(candidates, schedule_subjects)`:
+    - `schedule_subjects` — предметы, реально стоящие в общем расписании
+      группы (`ScheduleEntry.user_id IS NULL`), а не все предметы группы;
+    - `candidates` — задания группы, у которых предмета нет (`subject_id IS
+      NULL`) или он не входит в это множество. Только их и имеет смысл
+      сопоставлять с новым расписанием.
+
+    Пустое общее расписание → `([], [])`: перепривязывать не к чему.
+    Личные расписания здесь не учитываются сознательно — они не имеют права
+    менять задания группы.
+    """
+    group_subject_ids = set(
+        session.scalars(
+            select(ScheduleEntry.subject_id).where(
+                ScheduleEntry.group_id == group_id,
+                ScheduleEntry.user_id.is_(None),
+            )
+        )
+    )
+    if not group_subject_ids:
+        return [], []
+
+    schedule_subjects = list(
+        session.scalars(
+            select(Subject)
+            .where(
+                Subject.group_id == group_id,
+                Subject.id.in_(group_subject_ids),
+            )
+            .order_by(Subject.id.asc())
+        )
+    )
+
+    stmt = (
+        select(HomeworkItem)
+        .options(joinedload(HomeworkItem.subject))
+        .where(
+            HomeworkItem.group_id == group_id,
+            or_(
+                HomeworkItem.subject_id.is_(None),
+                HomeworkItem.subject_id.notin_(group_subject_ids),
+            ),
+        )
+        .order_by(HomeworkItem.id.asc())
+    )
+    return list(session.scalars(stmt).all()), schedule_subjects
+
+
+def _subject_is_referenced(session: Session, subject_id: int) -> bool:
+    """Есть ли на предмет хоть одна ссылка: задание или слот любого расписания."""
+    referenced_homework = session.scalar(
+        select(func.count())
+        .select_from(HomeworkItem)
+        .where(HomeworkItem.subject_id == subject_id)
+    )
+    if referenced_homework:
+        return True
+    referenced_schedule = session.scalar(
+        select(func.count())
+        .select_from(ScheduleEntry)
+        .where(ScheduleEntry.subject_id == subject_id)
+    )
+    return bool(referenced_schedule)
+
+
+def _delete_unused_subjects(
+    session: Session, group_id: int, subject_ids: set[int]
+) -> int:
+    """Удалить предметы группы, на которые больше никто не ссылается.
+
+    Проверяются ссылки И из заданий, И из расписания (общего и личного):
+    предмет, оставшийся только в личном расписании участника, не сирота и
+    удалять его нельзя — иначе у студента молча пропадёт пара.
+    """
+    deleted = 0
+    for subject_id in subject_ids:
+        subject = session.get(Subject, subject_id)
+        if subject is None or subject.group_id != group_id:
+            continue
+        if _subject_is_referenced(session, subject_id):
+            continue
+        session.delete(subject)
+        deleted += 1
+    if deleted:
+        session.flush()
+    return deleted
+
+
+def apply_homework_subject_rebind(
+    session: Session, group_id: int, mapping: dict[int, int]
+) -> int:
+    """Перепривязать старые задания к предметам нового общего расписания.
+
+    mapping — {homework_id: new_subject_id} (уже проверенные роутером пары).
+    Всё делается строго в рамках `group_id`: чужое задание или чужой предмет
+    пропускаются, даже если их id пришли в mapping.
+
+    Срок пересчитывается только у плавающего задания (срок по расписанию или
+    его отсутствие): явную дату, которую назвал пользователь, не трогаем.
+    Новый срок — ближайшее занятие нового предмета в ОБЩЕМ расписании строго
+    после даты создания задания (та же точка отсчёта, что в
+    `resolve_homework_deadlines`).
+
+    После перепривязки предметы, на которые больше никто не ссылается,
+    удаляются, чтобы не захламлять `known_subjects`. Возвращает число
+    обновлённых заданий.
+    """
+    if not mapping:
+        return 0
+
+    updated = 0
+    old_subject_ids: set[int] = set()
+
+    for homework_id, new_subject_id in mapping.items():
+        item = session.scalar(
+            select(HomeworkItem).where(
+                HomeworkItem.id == homework_id,
+                HomeworkItem.group_id == group_id,
+            )
+        )
+        if item is None:
+            continue
+
+        subject = session.scalar(
+            select(Subject).where(
+                Subject.id == new_subject_id,
+                Subject.group_id == group_id,
+            )
+        )
+        if subject is None:
+            continue
+
+        if item.subject_id is not None and item.subject_id != new_subject_id:
+            old_subject_ids.add(item.subject_id)
+
+        item.subject_id = new_subject_id
+        if item.deadline_from_schedule or item.deadline is None:
+            created = item.created_at.date() if item.created_at else date.today()
+            item.deadline = get_next_lesson_date(
+                session,
+                group_id,
+                new_subject_id,
+                after_date=created,
+                user_id=None,
+            )
+            item.deadline_from_schedule = True
+        updated += 1
+
+    # Сначала flush: проверка сирот должна видеть новые subject_id.
+    session.flush()
+    _delete_unused_subjects(session, group_id, old_subject_ids)
+    return updated
+
+
+def sync_floating_deadlines_for_group(session: Session, group_id: int) -> int:
+    """Актуализировать сохранённые сроки плавающих заданий группы.
+
+    Дни пар в ОБЩЕМ расписании могли сдвинуться (импорт заменил сетку), а у
+    задания с `deadline_from_schedule=True` в колонке лежит кэш прошлого
+    расчёта. Пересчёт — та же формула, что в `resolve_homework_deadlines`:
+    ближайшее занятие строго после даты создания задания (`created_at`), а не
+    после сегодня.
+
+    Возвращает число заданий, у которых срок реально изменился. Участников с
+    личным расписанием это не затрагивает: им срок всё равно считается на лету
+    в `resolve_homework_deadlines`.
+    """
+    stmt = select(HomeworkItem).where(
+        HomeworkItem.group_id == group_id,
+        HomeworkItem.deadline_from_schedule.is_(True),
+        HomeworkItem.subject_id.is_not(None),
+    )
+    items = list(session.scalars(stmt).all())
+
+    updated = 0
+    for item in items:
+        created = item.created_at.date() if item.created_at else date.today()
+        new_deadline = get_next_lesson_date(
+            session,
+            group_id,
+            item.subject_id,
+            after_date=created,
+            user_id=None,
+        )
+        if item.deadline != new_deadline:
+            item.deadline = new_deadline
+            updated += 1
+    session.flush()
+    return updated
+
+
 def _normalize_subject_name(name: str) -> str:
     """Ключ сравнения предметов: без учёта регистра и лишних пробелов.
 
@@ -937,6 +1161,7 @@ def list_homework(
     include_archived: bool = False,
     today: date | None = None,
     user_id: int | None = None,
+    sort_by: str = "subject",
 ) -> list[HomeworkItem]:
     """Задания группы: по имени предмета, затем по действующему сроку, затем по created_at.
 
@@ -951,6 +1176,11 @@ def list_homework(
     `user_id` фильтр работает только по явному сроку (старое поведение),
     с ним — по действующему сроку, и schedule-based задания тоже уходят в
     архив, как только срок прошёл больше чем ARCHIVED_GRACE_DAYS дней назад.
+
+    `sort_by` (Шаг 18): "subject" — прежний порядок (предмет → срок →
+    created_at), "deadline" — по срочности: ближайший и просроченный срок
+    сверху, задания без срока — внизу. В обоих режимах срок — ДЕЙСТВУЮЩИЙ
+    (карта `resolve_homework_deadlines`), а не колонка `deadline`.
     """
     stmt = (
         select(HomeworkItem)
@@ -964,6 +1194,7 @@ def list_homework(
 
     base_day = today if today is not None else date.today()
     cutoff = base_day - timedelta(days=ARCHIVED_GRACE_DAYS)
+    sort_by_deadline = sort_by == "deadline"
 
     if user_id is None:
         if not include_archived:
@@ -971,11 +1202,18 @@ def list_homework(
             stmt = stmt.where(
                 or_(HomeworkItem.deadline.is_(None), HomeworkItem.deadline >= cutoff)
             )
-        stmt = stmt.order_by(
-            Subject.name.asc().nulls_last(),
-            HomeworkItem.deadline.asc().nulls_last(),
-            HomeworkItem.created_at.asc(),
-        )
+        if sort_by_deadline:
+            stmt = stmt.order_by(
+                HomeworkItem.deadline.asc().nulls_last(),
+                HomeworkItem.created_at.asc(),
+                HomeworkItem.id.asc(),
+            )
+        else:
+            stmt = stmt.order_by(
+                Subject.name.asc().nulls_last(),
+                HomeworkItem.deadline.asc().nulls_last(),
+                HomeworkItem.created_at.asc(),
+            )
         return list(session.scalars(stmt).all())
 
     items = list(session.scalars(stmt).all())
@@ -987,6 +1225,19 @@ def list_homework(
             for item in items
             if deadlines.get(item.id) is None or deadlines[item.id] >= cutoff
         ]
+
+    if sort_by_deadline:
+        # `deadline is None` — отдельный ключ, а не подстановка date.max: задания
+        # без срока должны стоять в конце, но не сравниваться по фиктивной дате.
+        items.sort(
+            key=lambda item: (
+                deadlines.get(item.id) is None,
+                deadlines.get(item.id) or date.max,
+                item.created_at or datetime.min,
+                item.id,
+            )
+        )
+        return items
 
     # Сортировка в Python: действующий срок знает только карта, а в SQL лежит
     # NULL для schedule-based заданий (иначе они всегда висели бы в конце).

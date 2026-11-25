@@ -17,6 +17,7 @@ from backend.app.llm.parser import (
     LLMUnavailableError,
     check_duplicate,
     extract_text_from_table,
+    match_homework_subjects,
     parse_homework_text,
     parse_schedule_image,
     parse_schedule_text,
@@ -26,6 +27,7 @@ from backend.app.llm.schemas import (
     ParsedHomework,
     ParsedSchedule,
     ParsedScheduleSlot,
+    SubjectMatchResult,
 )
 
 TODAY = date(2026, 9, 25)
@@ -1409,3 +1411,191 @@ def test_empty_llm_response_is_logged(caplog) -> None:
             parse_schedule_text("пн математика", client=client)
 
     assert "empty response" in caplog.text
+
+
+# --- Шаг 18: приоритет расписания и перепривязка старых ДЗ ----------------
+
+
+def test_parse_homework_puts_schedule_subjects_into_priority_block() -> None:
+    """Предметы расписания — отдельный приоритетный блок, остальные — вторичный."""
+    client = _FakeClient(_homework_json())
+
+    parse_homework_text(
+        "матан лаба 3",
+        known_subjects=["История", "Математический анализ", "Физическая культура"],
+        today=TODAY,
+        client=client,
+        schedule_subjects=["Математический анализ", "Физическая культура"],
+    )
+
+    prompt = client.models.calls[0]["config"].system_instruction
+
+    assert (
+        "Предметы из расписания (ПРИОРИТЕТНЫЙ список): "
+        "Математический анализ, Физическая культура"
+    ) in prompt
+    # Остальные предметы — только вторичным списком, в приоритетный не попали.
+    assert "Прочие ранее использованные предметы (вторичный список): История" in prompt
+    assert prompt.index("ПРИОРИТЕТНЫЙ список") < prompt.index("вторичный список")
+
+    # Жёсткое правило: сокращение/синоним → точное имя из расписания.
+    assert "ЖЁСТКОЕ ПРАВИЛО" in prompt
+    assert "верни ТОЧНОЕ название из списка расписания" in prompt
+    assert "'матан' → 'Математический анализ'" in prompt
+    assert "'физра' → 'Физическая культура'" in prompt
+    assert "Новый предмет возвращай ТОЛЬКО" in prompt
+
+    # Режим без расписания не активируется: правила обобщения не подмешаны.
+    assert "не превращает 'матан'" not in prompt
+
+
+def test_parse_homework_without_schedule_keeps_previous_prompt() -> None:
+    """Пустой/None schedule_subjects — прежний режим без изменений."""
+    for schedule_subjects in (None, []):
+        client = _FakeClient(_homework_json())
+        parse_homework_text(
+            "матан стр 5",
+            known_subjects=["Математический анализ"],
+            today=TODAY,
+            client=client,
+            schedule_subjects=schedule_subjects,
+        )
+        prompt = client.models.calls[0]["config"].system_instruction
+        assert "ПРИОРИТЕТНЫЙ список" not in prompt
+        assert "не превращает 'матан'" in prompt
+        assert "ОБЩЕЙ форме" in prompt
+
+
+def test_parse_homework_passes_both_subject_lists_in_schedule_mode() -> None:
+    """В режиме расписания known_subjects остаётся вторичным списком."""
+    client = _FakeClient(_homework_json())
+
+    parse_homework_text(
+        "матан",
+        known_subjects=["История"],
+        today=TODAY,
+        client=client,
+        schedule_subjects=["Математический анализ"],
+    )
+
+    prompt = client.models.calls[0]["config"].system_instruction
+    assert "История" in prompt
+    assert "Математический анализ" in prompt
+    assert TODAY.isoformat() in prompt
+    assert "subject=null" in prompt
+
+
+def test_match_homework_subjects_empty_inputs_skip_llm() -> None:
+    """Пустые кандидаты или пустое расписание — {} без вызова LLM."""
+
+    class _ExplodingClient:
+        @property
+        def models(self):
+            raise AssertionError("LLM must not be called for empty match inputs")
+
+    items = [{"id": 1, "subject": "Матан", "description": "стр 10"}]
+    assert (
+        match_homework_subjects([], ["Математический анализ"], client=_ExplodingClient())
+        == {}
+    )
+    assert match_homework_subjects(items, [], client=_ExplodingClient()) == {}
+    assert match_homework_subjects([], [], client=_ExplodingClient()) == {}
+
+
+def test_match_homework_subjects_maps_colloquial_name_to_canonical() -> None:
+    """Разговорное название → ТОЧНОЕ написание из расписания, а не ответ модели."""
+    payload = json.dumps(
+        {
+            "matches": [
+                {"homework_id": 1, "matched_subject": "математический анализ"},
+                {"homework_id": 2, "matched_subject": "ФИЗИЧЕСКАЯ КУЛЬТУРА"},
+            ]
+        }
+    )
+    client = _FakeClient(payload)
+    items = [
+        {"id": 1, "subject": "Матан", "description": "стр 10"},
+        {"id": 2, "subject": "Физра", "description": "кроссовки"},
+    ]
+
+    result = match_homework_subjects(
+        items,
+        ["Математический анализ", "Физическая культура", "История"],
+        client=client,
+    )
+
+    assert result == {1: "Математический анализ", 2: "Физическая культура"}
+    call = client.models.calls[0]
+    assert call["config"].response_schema is SubjectMatchResult
+    assert "id=1" in call["contents"]
+    assert "Матан" in call["contents"]
+    assert "Математический анализ" in call["config"].system_instruction
+    assert "ТОЛЬКО при уверенном смысловом совпадении" in call["config"].system_instruction
+
+
+def test_match_homework_subjects_drops_hallucinations() -> None:
+    """Предмет не из расписания и чужой homework_id отбрасываются кодом."""
+    payload = json.dumps(
+        {
+            "matches": [
+                {"homework_id": 1, "matched_subject": "Математический анализ"},
+                {"homework_id": 1, "matched_subject": "Квантовая химия"},
+                {"homework_id": 999, "matched_subject": "История"},
+                {"homework_id": 3, "matched_subject": None},
+            ]
+        }
+    )
+    client = _FakeClient(payload)
+    items = [
+        {"id": 1, "subject": None, "description": "купить тетради"},
+        {"id": 3, "subject": None, "description": "прочитать главу"},
+    ]
+
+    result = match_homework_subjects(
+        items, ["Математический анализ", "История"], client=client
+    )
+
+    # Галлюцинированный предмет не перетёр верное совпадение, чужой id
+    # и matched_subject=None в словарь не попали.
+    assert result == {1: "Математический анализ"}
+
+
+def _httpx2_remote_protocol_error():
+    """Сбой транспорта из httpx2 — собственного форка внутри google-genai 3.x."""
+    httpx2 = pytest.importorskip("httpx2")
+    return httpx2.RemoteProtocolError("Server disconnected without sending a response")
+
+
+def test_retries_httpx2_transport_error_then_succeeds() -> None:
+    """Обрыв из httpx2 повторяется так же, как обычный httpx.TransportError.
+
+    Живой прогон Шага 18 показал: google-genai 3.x использует httpx2, и его
+    TransportError — ДРУГОЙ класс. Без явного учёта такой обрыв вылетал сырым
+    исключением вместо LLMUnavailableError.
+    """
+    client = _ScriptedClient([_httpx2_remote_protocol_error(), _homework_json()])
+
+    result = parse_homework_text(
+        "математика 124-126",
+        known_subjects=["Математика"],
+        today=TODAY,
+        client=client,
+    )
+
+    assert result.subject == "Математика"
+    assert len(client.models.calls) == 2
+
+
+def test_httpx2_transport_error_turns_into_unavailable() -> None:
+    """После исчерпания попыток httpx2-обрыв становится LLMUnavailableError."""
+    client = _ScriptedClient([_httpx2_remote_protocol_error()] * 3)
+
+    with pytest.raises(LLMUnavailableError):
+        parse_homework_text(
+            "математика",
+            known_subjects=["Математика"],
+            today=TODAY,
+            client=client,
+        )
+
+    assert len(client.models.calls) == 3

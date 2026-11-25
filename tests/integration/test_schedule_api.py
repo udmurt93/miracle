@@ -1005,3 +1005,182 @@ def test_bulk_validation_rejects_empty_blank_and_odd_in_weekly(client) -> None:
     )
     # Ни одна отклонённая пачка ничего не записала.
     assert _scoped_list(client, 1001, "group").json() == []
+
+
+# --- Шаг 18: перепривязка старых ДЗ при изменении общего расписания ----
+
+import logging
+from datetime import date, timedelta
+
+
+def _create_homework(
+    client: TestClient,
+    telegram_user_id: int,
+    subject: str,
+    deadline: date | None = None,
+    description: str = "задание",
+) -> dict:
+    """Сохранить ДЗ без LLM: confirm принимает готовые поля.
+
+    deadline=None → плавающее задание (срок считается по расписанию).
+    """
+    response = client.post(
+        "/homework",
+        json={
+            "telegram_user_id": telegram_user_id,
+            "raw_text": f"{subject} {description}",
+            "subject": subject,
+            "description": description,
+            "deadline": deadline.isoformat() if deadline is not None else None,
+        },
+    )
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def _homework_list(client: TestClient, telegram_user_id: int) -> list[dict]:
+    response = client.get(
+        "/homework", params={"telegram_user_id": telegram_user_id}
+    )
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def test_group_bulk_rebinds_old_homework_and_keeps_explicit_deadline(
+    client, monkeypatch
+) -> None:
+    """Новый предмет в общем расписании подтягивает старые ДЗ.
+
+    Плавающее ДЗ «матан» получает предмет пары и срок по расписанию, а ДЗ с
+    явной датой меняет только предмет — дата пользователя сохраняется.
+    """
+    _create_group(client, 1001)
+    floating = _create_homework(client, 1001, subject="Матан")
+    explicit_date = date.today() + timedelta(days=10)
+    explicit = _create_homework(
+        client, 1001, subject="Матан", deadline=explicit_date
+    )
+
+    captured: dict = {}
+
+    def fake_match(items, schedule_subjects):
+        captured["items"] = items
+        captured["schedule_subjects"] = schedule_subjects
+        return {item["id"]: "Математический анализ" for item in items}
+
+    monkeypatch.setattr(schedule_router, "match_homework_subjects", fake_match)
+
+    tomorrow = date.today() + timedelta(days=1)
+    response = _bulk(
+        client,
+        1001,
+        [{"weekday": tomorrow.weekday(), "subject": "Математический анализ"}],
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.headers["X-Rebound-Homework-Count"] == "2"
+
+    # В LLM ушёл текущий предмет задания и список предметов общего расписания.
+    assert captured["schedule_subjects"] == ["Математический анализ"]
+    assert {item["id"]: item["subject"] for item in captured["items"]} == {
+        floating["id"]: "Матан",
+        explicit["id"]: "Матан",
+    }
+
+    by_id = {item["id"]: item for item in _homework_list(client, 1001)}
+    rebound_floating = by_id[floating["id"]]
+    assert rebound_floating["subject"] == "Математический анализ"
+    assert rebound_floating["deadline"] == tomorrow.isoformat()
+    assert rebound_floating["deadline_from_schedule"] is True
+
+    rebound_explicit = by_id[explicit["id"]]
+    assert rebound_explicit["subject"] == "Математический анализ"
+    assert rebound_explicit["deadline"] == explicit_date.isoformat()
+    assert rebound_explicit["deadline_from_schedule"] is False
+
+
+def test_group_schedule_endpoint_rebinds_old_homework(client, monkeypatch) -> None:
+    """POST /schedule (один слот, scope=group) тоже перепривязывает старые ДЗ."""
+    _create_group(client, 1001)
+    homework = _create_homework(client, 1001, subject="Матан")
+    monkeypatch.setattr(
+        schedule_router,
+        "match_homework_subjects",
+        lambda items, subjects: {homework["id"]: "Математический анализ"},
+    )
+
+    tomorrow = date.today() + timedelta(days=1)
+    response = _add_entry(client, 1001, weekday=tomorrow.weekday(), subject="Математический анализ")
+
+    assert response.status_code == 200, response.text
+    assert response.headers["X-Rebound-Homework-Count"] == "1"
+    saved = _homework_list(client, 1001)[0]
+    assert saved["subject"] == "Математический анализ"
+    assert saved["deadline"] == tomorrow.isoformat()
+    assert saved["deadline_from_schedule"] is True
+
+
+def test_personal_schedule_never_rebinds_group_homework(client, monkeypatch) -> None:
+    """Личное расписание не имеет права менять задания группы."""
+    group = _create_group(client, 1001)
+    assert _join(client, group["invite_code"], MEMBER_TG_ID, "Пётр").status_code == 200
+    homework = _create_homework(client, 1001, subject="Матан")
+    calls: list[tuple] = []
+    monkeypatch.setattr(
+        schedule_router,
+        "match_homework_subjects",
+        lambda *args, **kwargs: calls.append(args) or {},
+    )
+
+    personal_slot = _scoped_entry(
+        client, MEMBER_TG_ID, weekday=1, subject="Математический анализ"
+    )
+    assert personal_slot.status_code == 200, personal_slot.text
+    personal_bulk = _bulk(
+        client,
+        MEMBER_TG_ID,
+        [{"weekday": 2, "subject": "Математический анализ"}],
+        scope="personal",
+    )
+    assert personal_bulk.status_code == 200, personal_bulk.text
+
+    assert calls == []
+    saved = _homework_list(client, 1001)[0]
+    assert saved["id"] == homework["id"]
+    assert saved["subject"] == "Матан"
+
+
+def test_group_schedule_rebind_llm_failure_keeps_schedule_saved(
+    client, monkeypatch, caplog
+) -> None:
+    """Отказ LLM при перепривязке не роняет сохранение расписания."""
+    _create_group(client, 1001)
+    homework = _create_homework(client, 1001, subject="Матан")
+
+    def boom(*args, **kwargs):
+        raise LLMUnavailableError("gemini is down")
+
+    monkeypatch.setattr(schedule_router, "match_homework_subjects", boom)
+
+    with caplog.at_level(logging.WARNING, logger="miracle.schedule"):
+        response = _bulk(
+            client,
+            1001,
+            [{"weekday": 2, "subject": "Математический анализ"}],
+        )
+        single = _add_entry(client, 1001, weekday=3, subject="Физика")
+
+    assert response.status_code == 200, response.text
+    assert [entry["subject"] for entry in response.json()] == ["Математический анализ"]
+    assert response.headers["X-Rebound-Homework-Count"] == "0"
+    assert single.status_code == 200, single.text
+
+    # Расписание сохранено, задание осталось с прежним предметом.
+    assert _scoped_list(client, 1001, "group").status_code == 200
+    assert [entry["subject"] for entry in _scoped_list(client, 1001, "group").json()] == [
+        "Математический анализ",
+        "Физика",
+    ]
+    assert _homework_list(client, 1001)[0]["subject"] == "Матан"
+    assert "Homework rebind skipped" in caplog.text
+    assert "gemini is down" in caplog.text
