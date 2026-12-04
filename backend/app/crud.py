@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 import secrets
+from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 
 from sqlalchemy import case, delete, func, or_, select, update
@@ -374,21 +375,70 @@ def has_personal_schedule(session: Session, group_id: int, user_id: int) -> bool
     return bool(found)
 
 
-def upsert_schedule_entry(
+def _clean_slot_text(value: str | None) -> str | None:
+    """Текст детали слота: trim, схлопнутые пробелы, пустая строка → None.
+
+    Пустая строка в БД означала бы «данные были, но пустые», а это неотличимо
+    от NULL в API и ломает сортировку по lesson_time.
+    """
+    if value is None:
+        return None
+    cleaned = " ".join(str(value).split())
+    return cleaned or None
+
+
+@dataclass(frozen=True)
+class ScheduleSlotInput:
+    """Один слот для массового сохранения (Шаг 22.1).
+
+    Отдельный dataclass вместо кортежа из семи элементов: кортеж перестал
+    быть читаемым, когда у слота появились номер пары, время, аудитория и
+    преподаватель. Тройки (weekday, subject_id, week_type) по-прежнему
+    принимаются — старые вызовы не меняются.
+    """
+
+    weekday: int
+    subject_id: int
+    week_type: str = WEEK_TYPE_EVERY
+    lesson_number: int | None = None
+    lesson_time: str | None = None
+    room: str | None = None
+    teacher: str | None = None
+
+
+def _coerce_slot(slot: ScheduleSlotInput | tuple) -> ScheduleSlotInput:
+    """Привести слот к `ScheduleSlotInput`: тройка — слот без деталей."""
+    if isinstance(slot, ScheduleSlotInput):
+        return slot
+    weekday, subject_id, week_type = slot
+    return ScheduleSlotInput(
+        weekday=weekday, subject_id=subject_id, week_type=week_type
+    )
+
+
+def add_schedule_entry(
     session: Session,
     group_id: int,
     weekday: int,
     subject_id: int,
     week_type: str = WEEK_TYPE_EVERY,
+    *,
     user_id: int | None = None,
+    lesson_number: int | None = None,
+    lesson_time: str | None = None,
+    room: str | None = None,
+    teacher: str | None = None,
 ) -> ScheduleEntry:
-    """Добавить предмет в расписание дня (идемпотентно).
+    """Добавить слот в расписание дня.
 
-    Идемпотентность — в пределах типа недели и ОБЛАСТИ расписания: один и тот
-    же предмет в один день недели может стоять и в "odd", и в "even" (в вузе
-    пара бывает раз в две недели), но второй такой же слот того же типа не
-    создаётся. user_id=None — общее расписание группы, user_id — личное
-    расписание участника: одинаковый слот может существовать в обеих областях.
+    user_id=None — общее расписание группы, user_id — личное расписание
+    участника: одинаковый слот может существовать в обеих областях.
+
+    Дублей больше не отсекаем (Шаг 22.1): один и тот же предмет в один день
+    бывает дважды — лекция и практика, две пары подряд, разные подгруппы.
+    Отличает такие слоты номер пары/время/аудитория/преподаватель, а не
+    предмет. Поэтому повторный вызов создаёт ВТОРУЮ строку: если клиенту
+    нужна идемпотентность, он сравнивает слоты сам (у них есть id).
     """
     if week_type not in ALLOWED_WEEK_TYPES:
         raise ValueError(
@@ -396,26 +446,53 @@ def upsert_schedule_entry(
             f"expected one of {sorted(ALLOWED_WEEK_TYPES)}"
         )
 
-    entry = session.scalar(
-        select(ScheduleEntry).where(
-            ScheduleEntry.group_id == group_id,
-            ScheduleEntry.weekday == weekday,
-            ScheduleEntry.subject_id == subject_id,
-            ScheduleEntry.week_type == week_type,
-            _schedule_scope(user_id),
-        )
+    entry = ScheduleEntry(
+        group_id=group_id,
+        user_id=user_id,
+        weekday=weekday,
+        subject_id=subject_id,
+        week_type=week_type,
+        lesson_number=lesson_number,
+        lesson_time=_clean_slot_text(lesson_time),
+        room=_clean_slot_text(room),
+        teacher=_clean_slot_text(teacher),
     )
-    if entry is None:
-        entry = ScheduleEntry(
-            group_id=group_id,
-            user_id=user_id,
-            weekday=weekday,
-            subject_id=subject_id,
-            week_type=week_type,
-        )
-        session.add(entry)
-        session.flush()
+    session.add(entry)
+    session.flush()
     return entry
+
+
+def upsert_schedule_entry(
+    session: Session,
+    group_id: int,
+    weekday: int,
+    subject_id: int,
+    week_type: str = WEEK_TYPE_EVERY,
+    *,
+    user_id: int | None = None,
+    lesson_number: int | None = None,
+    lesson_time: str | None = None,
+    room: str | None = None,
+    teacher: str | None = None,
+) -> ScheduleEntry:
+    """Устаревшее имя `add_schedule_entry` (Шаг 22.1).
+
+    Название осталось ради старых вызовов (бот, тесты, скрипты), но
+    «upsert» больше не описывает поведение: слот всегда добавляется, потому
+    что два одинаковых предмета в один день — легальное расписание.
+    """
+    return add_schedule_entry(
+        session,
+        group_id,
+        weekday,
+        subject_id,
+        week_type,
+        user_id=user_id,
+        lesson_number=lesson_number,
+        lesson_time=lesson_time,
+        room=room,
+        teacher=teacher,
+    )
 
 
 def delete_schedule_entry(
@@ -461,10 +538,12 @@ def list_schedule(
     группы; нет ни того ни другого → пустой список. Без user_id флаг ничего
     не меняет: другого расписания у группы нет.
 
-    Порядок внутри дня — по id, а не по предмету: он стабилен и понятен
-    (порядок добавления), тогда как id предмета зависит от момента его
-    создания. Предмет подгружается сразу (joinedload), чтобы `entry.subject.name`
-    был доступен без лишнего запроса на каждую строку.
+    Порядок — хронологический: день недели, затем номер пары, затем время
+    начала (обе колонки nullable — слоты без деталей уезжают в конец дня,
+    NULLS LAST), и только потом id как стабильный добор. Предмет не влияет
+    на порядок: две пары одного предмета в день должны идти подряд. Предмет
+    подгружается сразу (joinedload), чтобы `entry.subject.name` был доступен
+    без лишнего запроса на каждую строку.
     """
     scope_user_id = (
         _active_schedule_scope_user_id(session, group_id, user_id)
@@ -481,7 +560,8 @@ def list_schedule(
         )
         .order_by(
             ScheduleEntry.weekday.asc(),
-            ScheduleEntry.week_type.asc(),
+            ScheduleEntry.lesson_number.asc().nulls_last(),
+            ScheduleEntry.lesson_time.asc().nulls_last(),
             ScheduleEntry.id.asc(),
         )
     )
@@ -541,6 +621,9 @@ def copy_group_schedule_to_personal(
     Текущие личные слоты заменяются копией общего расписания (повторный вызов
     даёт то же состояние). Общие слоты не меняются — это копия, а не перенос.
     Пустое общее расписание даёт пустое личное.
+
+    Копируются ВСЕ детали пары (Шаг 22.1): номер, время, аудитория и
+    преподаватель. Иначе личное расписание выглядело бы беднее общего.
     """
     clear_personal_schedule(session, group_id, user_id)
 
@@ -552,6 +635,10 @@ def copy_group_schedule_to_personal(
                 weekday=group_entry.weekday,
                 subject_id=group_entry.subject_id,
                 week_type=group_entry.week_type,
+                lesson_number=group_entry.lesson_number,
+                lesson_time=group_entry.lesson_time,
+                room=group_entry.room,
+                teacher=group_entry.teacher,
             )
         )
     session.flush()
@@ -579,26 +666,34 @@ def clear_personal_schedule(
 def bulk_save_schedule(
     session: Session,
     group_id: int,
-    slots: list[tuple[int, int, str]],
+    slots: list[ScheduleSlotInput] | list[tuple[int, int, str]],
     *,
     user_id: int | None = None,
     replace: bool = False,
 ) -> list[ScheduleEntry]:
-    """Сохранить пачку слотов (weekday, subject_id, week_type) одной области.
+    """Сохранить пачку слотов одной области расписания.
 
     user_id=None — общее расписание группы, user_id — личное расписание
-    участника. Все week_type проверяются ДО любой записи: иначе один неверный
-    тип в середине списка оставил бы в БД половину импорта.
+    участника. Слот — `ScheduleSlotInput` (с деталями пары) или прежняя
+    тройка `(weekday, subject_id, week_type)`. Все week_type проверяются ДО
+    любой записи: иначе один неверный тип в середине списка оставил бы в БД
+    половину импорта.
 
     replace=True заменяет содержимое ТОЛЬКО этой области (личный импорт не
-    стирает общее расписание и наоборот). Дубли внутри пачки схлопываются:
-    запись идёт через upsert_schedule_entry. Возвращается актуальное состояние
-    области, а не только что добавленные строки.
+    стирает общее расписание и наоборот). replace=False добавляет пары к уже
+    существующим.
+
+    Дубли внутри пачки больше НЕ схлопываются (Шаг 22.1): распознанное
+    расписание может содержать две пары одного предмета в один день, и
+    молча выбросить вторую значило бы потерять половину дня. Возвращается
+    актуальное состояние области, а не только что добавленные строки.
     """
-    for _weekday, _subject_id, week_type in slots:
-        if week_type not in ALLOWED_WEEK_TYPES:
+    normalized = [_coerce_slot(slot) for slot in slots]
+
+    for slot in normalized:
+        if slot.week_type not in ALLOWED_WEEK_TYPES:
             raise ValueError(
-                f"Unknown week type {week_type!r}; "
+                f"Unknown week type {slot.week_type!r}; "
                 f"expected one of {sorted(ALLOWED_WEEK_TYPES)}"
             )
 
@@ -611,14 +706,18 @@ def bulk_save_schedule(
         )
         session.flush()
 
-    for weekday, subject_id, week_type in slots:
-        upsert_schedule_entry(
+    for slot in normalized:
+        add_schedule_entry(
             session,
             group_id,
-            weekday,
-            subject_id,
-            week_type=week_type,
+            slot.weekday,
+            slot.subject_id,
+            week_type=slot.week_type,
             user_id=user_id,
+            lesson_number=slot.lesson_number,
+            lesson_time=slot.lesson_time,
+            room=slot.room,
+            teacher=slot.teacher,
         )
 
     return list_schedule(session, group_id, user_id=user_id)

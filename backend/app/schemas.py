@@ -146,6 +146,10 @@ class ScheduleEntryCreateRequest(BaseModel):
     scope="group" — общего расписания группы, только владелец (дефолт для
     обратной совместимости). scope="personal" — своего личного расписания,
     любой участник.
+
+    lesson_number/lesson_time/room/teacher (Шаг 22.1) — необязательные детали
+    пары. Без них payload прежний: клиенты, которые их не присылают, работают
+    как раньше.
     """
 
     telegram_user_id: int | None = None
@@ -155,6 +159,11 @@ class ScheduleEntryCreateRequest(BaseModel):
     subject: str
     # По умолчанию "every": старый payload без поля продолжает работать.
     week_type: WeekType = "every"
+    # Номер пары в дне (1..20). Вне диапазона — 422, а не «странный слот».
+    lesson_number: int | None = Field(default=None, ge=1, le=20)
+    lesson_time: str | None = Field(default=None, max_length=50)
+    room: str | None = Field(default=None, max_length=100)
+    teacher: str | None = Field(default=None, max_length=150)
     scope: ScheduleEditScope = "group"
 
 
@@ -165,13 +174,21 @@ class ScheduleEntryDeleteRequest(BaseModel):
 
 
 class ScheduleEntryOut(BaseModel):
-    """Слот расписания: предмет отдаётся строкой, как в HomeworkOut."""
+    """Слот расписания: предмет отдаётся строкой, как в HomeworkOut.
+
+    Детали пары (Шаг 22.1) необязательны и отдаются как есть: None значит
+    «в исходном расписании этого не было», а не «пустая строка».
+    """
 
     id: int
     weekday: int
     subject: str
     # Тип недели отдаётся всегда (даже "every"), чтобы у бота не было развилки.
     week_type: str = "every"
+    lesson_number: int | None = None
+    lesson_time: str | None = None
+    room: str | None = None
+    teacher: str | None = None
 
 
 class ScheduleModeUpdateRequest(BaseModel):
@@ -201,13 +218,34 @@ class PersonalScheduleRequest(BaseModel):
     telegram_user_id: int | None = None
 
 
-class ScheduleDraftRequest(BaseModel):
-    """Черновой разбор расписания из текста или файла. В БД ничего не пишет.
+# Сколько файлов расписания принимаем в одном черновике (Шаг 22.1).
+# Расписание вуза часто приходит частями: будни и суббота, чётная и нечётная
+# неделя, несколько фото листов. Лимит защищает и запрос, и промпт.
+MAX_SCHEDULE_DRAFT_FILES = 10
 
-    Ровно один из источников: raw_text (текст/таблица текстом) либо
-    file_base64 (+ filename/mime_type). JSON+base64 выбран вместо multipart,
-    потому что python-multipart в проекте нет, а контракт должен быть
-    одинаковым для бота и будущего Mini App.
+
+class ScheduleDraftFile(BaseModel):
+    """Один файл расписания в черновике: фото или таблица в base64.
+
+    filename/mime_type необязательны: тип файла определяется по расширению,
+    а если его нет — по mime (так Telegram присылает документы без имени).
+    """
+
+    file_base64: str
+    filename: str | None = None
+    mime_type: str | None = None
+
+
+class ScheduleDraftRequest(BaseModel):
+    """Черновой разбор расписания из текста и/или файлов. В БД ничего не пишет.
+
+    Источники можно комбинировать (Шаг 22.1): raw_text и/или files — все части
+    считаются ОДНИМ расписанием и уходят в модель одним запросом. Старые поля
+    file_base64/filename/mime_type сохранены для обратной совместимости: один
+    файл обрабатывается ровно так же, как список из одного файла.
+
+    JSON+base64 выбран вместо multipart, потому что python-multipart в проекте
+    нет, а контракт должен быть одинаковым для бота и Mini App.
     """
 
     telegram_user_id: int | None = None
@@ -217,18 +255,30 @@ class ScheduleDraftRequest(BaseModel):
     # а не берётся из вольного текста (модель могла его не упомянуть).
     fixed_weekday: int | None = Field(default=None, ge=0, le=6)
     raw_text: str | None = None
+    # Legacy-одиночный файл: обрабатывается как files из одного элемента.
     file_base64: str | None = None
     filename: str | None = None
     mime_type: str | None = None
+    # Несколько файлов одного расписания. Лимит проверяет роутер (400), а не
+    # схема: клиенту нужен понятный ответ, а не 422 от валидатора.
+    files: list[ScheduleDraftFile] | None = None
 
 
 class ScheduleDraftSlotOut(BaseModel):
-    """Распознанный слот в черновике: is_new_subject — предмет новый для группы."""
+    """Распознанный слот в черновике: is_new_subject — предмет новый для группы.
+
+    Детали пары (Шаг 22.1) отдаются как распознала модель: None — данных в
+    исходнике не было.
+    """
 
     weekday: int
     subject: str
     week_type: str
     is_new_subject: bool
+    lesson_number: int | None = None
+    lesson_time: str | None = None
+    room: str | None = None
+    teacher: str | None = None
 
 
 class ScheduleDraftOut(BaseModel):
@@ -239,9 +289,19 @@ class ScheduleDraftOut(BaseModel):
 
 
 class ScheduleBulkSlotIn(BaseModel):
+    """Один слот массового сохранения.
+
+    Детали пары необязательны: импорт из старого клиента (только день и
+    предмет) продолжает работать. Повтор предмета в тот же день разрешён.
+    """
+
     weekday: int = Field(..., ge=0, le=6)
     subject: str
     week_type: WeekType = "every"
+    lesson_number: int | None = Field(default=None, ge=1, le=20)
+    lesson_time: str | None = Field(default=None, max_length=50)
+    room: str | None = Field(default=None, max_length=100)
+    teacher: str | None = Field(default=None, max_length=150)
 
 
 class ScheduleBulkSaveRequest(BaseModel):

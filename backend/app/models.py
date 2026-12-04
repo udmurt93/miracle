@@ -8,13 +8,11 @@ from sqlalchemy import (
     Date,
     DateTime,
     ForeignKey,
-    Index,
     Integer,
     String,
     Text,
     UniqueConstraint,
     func,
-    text,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
@@ -120,28 +118,14 @@ class Subject(Base):
 
 class ScheduleEntry(Base):
     __tablename__ = "schedule_entries"
-    # Уникальность слота разная для общего и личного расписания, поэтому
-    # вместо одного UniqueConstraint — два ЧАСТИЧНЫХ индекса. Обычный UNIQUE
-    # здесь не годится: в PostgreSQL (и в SQLite) два NULL считаются разными
-    # значениями, то есть по UNIQUE(group_id, user_id, ...) общие слоты
-    # (user_id IS NULL) можно было бы вставлять дублями. Частичный индекс
-    # покрывает ровно ту область, где user_id определён.
-    __table_args__ = (
-        Index(
-            "uq_schedule_entries_group_slot",
-            "group_id", "weekday", "subject_id", "week_type",
-            unique=True,
-            postgresql_where=text("user_id IS NULL"),
-            sqlite_where=text("user_id IS NULL"),
-        ),
-        Index(
-            "uq_schedule_entries_personal_slot",
-            "group_id", "user_id", "weekday", "subject_id", "week_type",
-            unique=True,
-            postgresql_where=text("user_id IS NOT NULL"),
-            sqlite_where=text("user_id IS NOT NULL"),
-        ),
-    )
+    # Уникальных индексов по слоту здесь БОЛЬШЕ НЕТ (Шаг 22.1). Раньше были
+    # два частичных UNIQUE(group_id, [user_id,] weekday, subject_id, week_type)
+    # — по одному на общую и личную область. В вузе один предмет в один день
+    # может стоять дважды (лекция и практика, две пары подряд, подгруппы),
+    # поэтому такое ограничение запрещало легальное расписание. Идемпотентность
+    # добавления больше не гарантируется БД: клиент добавляет ровно то, что
+    # прислал, а «тот же самый» слот отличается номером пары, временем,
+    # аудиторией или преподавателем.
 
     id: Mapped[int] = mapped_column(primary_key=True)
     group_id: Mapped[int] = mapped_column(ForeignKey("groups.id"), nullable=False)
@@ -159,6 +143,14 @@ class ScheduleEntry(Base):
     week_type: Mapped[str] = mapped_column(
         String(10), nullable=False, default="every", server_default="every"
     )
+    # Порядок пары в дне (1..20). NULL — источник (текст/фото) не сообщил
+    # номер, и придумывать его нельзя.
+    lesson_number: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    # Время начала или интервал пары в свободной форме: "08:00–09:30", "09:45".
+    lesson_time: Mapped[str | None] = mapped_column(String(50), nullable=True)
+    # Аудитория/кабинет и преподаватель — как в исходном расписании.
+    room: Mapped[str | None] = mapped_column(String(100), nullable=True)
+    teacher: Mapped[str | None] = mapped_column(String(150), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime, server_default=func.now(), nullable=False
     )

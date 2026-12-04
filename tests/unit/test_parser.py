@@ -21,6 +21,7 @@ from backend.app.llm.parser import (
     match_homework_subjects,
     parse_homework_text,
     parse_schedule_image,
+    parse_schedule_sources,
     parse_schedule_text,
 )
 from backend.app.llm.schemas import (
@@ -63,13 +64,17 @@ def _no_fallback_provider(monkeypatch) -> None:
     """По умолчанию OpenAI-совместимый резерв не настроен (иначе сеть в тестах).
 
     Тесты резерва сами выставляют `FALLBACK_LLM_*` через monkeypatch.
+
+    Именно ПУСТАЯ переменная, а не `delenv`: pydantic-settings читает ещё и
+    локальный `.env`, и удаление ключа из окружения вернуло бы значение из
+    файла — тогда обычный тест ушёл бы в реальный NVIDIA NIM.
     """
     for name in (
         "FALLBACK_LLM_BASE_URL",
         "FALLBACK_LLM_API_KEY",
         "FALLBACK_LLM_MODEL",
     ):
-        monkeypatch.delenv(name, raising=False)
+        monkeypatch.setenv(name, "")
     get_settings.cache_clear()
 
 
@@ -927,7 +932,13 @@ def test_schedule_text_fixed_weekday_forces_prompt_and_slots() -> None:
     ]
 
 
-def test_schedule_normalize_fixed_weekday_keeps_dedup_and_weekly_rule() -> None:
+def test_schedule_normalize_fixed_weekday_keeps_lessons_and_weekly_rule() -> None:
+    """Шаг 22.1: без номера/времени пары НЕ схлопываются, даже с одним днём.
+
+    Раньше нормализация считала (weekday, subject, week_type) дубликатом и
+    теряла вторую пару. Теперь две пары одного предмета в день — две пары:
+    у них нет данных, по которым их можно считать одним и тем же слотом.
+    """
     parsed = ParsedSchedule(
         slots=[
             ParsedScheduleSlot(weekday=2, subject="Математика", week_type="odd"),
@@ -937,18 +948,131 @@ def test_schedule_normalize_fixed_weekday_keeps_dedup_and_weekly_rule() -> None:
 
     result = parser._normalize_parsed_schedule(parsed, "weekly", fixed_weekday=2)
 
-    # День принудительно = 2, weekly превращает odd в every, дубль схлопнут.
+    # День принудительно = 2, weekly превращает odd в every, обе пары живы.
     assert [(s.weekday, s.subject, s.week_type) for s in result.slots] == [
-        (2, "Математика", "every")
+        (2, "Математика", "every"),
+        (2, "Математика", "every"),
     ]
 
 
-def test_schedule_drops_duplicates_and_blank_subjects() -> None:
+def test_schedule_keeps_two_lessons_of_one_subject_with_numbers() -> None:
+    """Две пары одного предмета с номерами 1 и 2 — два отдельных слота."""
+    payload = json.dumps(
+        {
+            "slots": [
+                {
+                    "weekday": 0,
+                    "subject": "Математика",
+                    "lesson_number": 1,
+                    "lesson_time": "08:00–09:30",
+                },
+                {
+                    "weekday": 0,
+                    "subject": "Математика",
+                    "lesson_number": 2,
+                    "lesson_time": "09:45–11:15",
+                },
+            ]
+        }
+    )
+
+    result = parse_schedule_text("пн: 1) математика 8:00, 2) математика 9:45", client=_FakeClient(payload))
+
+    assert [(s.subject, s.lesson_number, s.lesson_time) for s in result.slots] == [
+        ("Математика", 1, "08:00–09:30"),
+        ("Математика", 2, "09:45–11:15"),
+    ]
+
+
+def test_schedule_keeps_bare_duplicate_lessons_without_numbers() -> None:
+    """«Математика, Математика» без номеров — две пары, а не одна."""
+    payload = json.dumps(
+        {
+            "slots": [
+                {"weekday": 0, "subject": "Математика"},
+                {"weekday": 0, "subject": "  математика "},
+            ]
+        }
+    )
+
+    result = parse_schedule_text("понедельник математика, математика", client=_FakeClient(payload))
+
+    assert [(s.weekday, s.subject) for s in result.slots] == [
+        (0, "Математика"),
+        (0, "Математика"),
+    ]
+
+
+def test_schedule_collapses_exact_duplicate_lesson_and_fills_details() -> None:
+    """Точная накладка (перекрывающиеся скриншоты) — один слот с деталями."""
+    payload = json.dumps(
+        {
+            "slots": [
+                {"weekday": 1, "subject": "Физика", "lesson_number": 2},
+                {
+                    "weekday": 1,
+                    "subject": "физика",
+                    "lesson_number": 2,
+                    "room": "305",
+                    "teacher": "Петров П. П.",
+                },
+            ]
+        }
+    )
+
+    result = parse_schedule_text("вторник физика 2 пара", client=_FakeClient(payload))
+
+    assert len(result.slots) == 1
+    slot = result.slots[0]
+    assert (slot.subject, slot.lesson_number) == ("Физика", 2)
+    # Пустые поля первого вхождения добираются из второго.
+    assert slot.room == "305"
+    assert slot.teacher == "Петров П. П."
+
+
+def test_schedule_normalizes_lesson_details_and_drops_empty_strings() -> None:
+    payload = json.dumps(
+        {
+            "slots": [
+                {
+                    "weekday": 2,
+                    "subject": "Химия",
+                    "lesson_number": 3,
+                    "lesson_time": " 08:00 - 09:30 ",
+                    "room": "  ",
+                    "teacher": "  Иванов И. И. ",
+                },
+                {
+                    "weekday": 2,
+                    "subject": "Физика",
+                    "lesson_number": 99,
+                    "lesson_time": "",
+                    "room": "ауд. 12",
+                    "teacher": "",
+                },
+            ]
+        }
+    )
+
+    result = parse_schedule_text("среда химия, физика", client=_FakeClient(payload))
+
+    chemistry, physics = result.slots
+    # Тире нормализовано, пробелы убраны, пустая строка — None.
+    assert chemistry.lesson_time == "08:00–09:30"
+    assert chemistry.room is None
+    assert chemistry.teacher == "Иванов И. И."
+    # Номер вне 1..20 — считаем, что данных нет.
+    assert physics.lesson_number is None
+    assert physics.lesson_time is None
+    assert physics.room == "ауд. 12"
+    assert physics.teacher is None
+
+
+def test_schedule_drops_blank_subjects_and_keeps_week_types() -> None:
     payload = json.dumps(
         {
             "slots": [
                 {"weekday": 0, "subject": "Математика", "week_type": "every"},
-                {"weekday": 0, "subject": "  математика ", "week_type": "every"},
                 {"weekday": 0, "subject": "   ", "week_type": "every"},
                 {"weekday": 0, "subject": "", "week_type": "every"},
                 {"weekday": 3, "subject": "История", "week_type": "every"},
@@ -963,6 +1087,7 @@ def test_schedule_drops_duplicates_and_blank_subjects() -> None:
         client=_FakeClient(payload),
     )
 
+    # Пустые предметы отброшены, разные типы недели — разные слоты.
     assert [(s.weekday, s.subject, s.week_type) for s in result.slots] == [
         (0, "Математика", "every"),
         (3, "История", "every"),
@@ -1046,6 +1171,81 @@ def test_schedule_image_passes_bytes_and_mime_type() -> None:
     assert part.inline_data.data == image_bytes
     assert part.inline_data.mime_type == "image/jpeg"
     assert client.models.calls[0]["config"].response_schema is ParsedSchedule
+
+
+def test_parse_schedule_sources_sends_all_parts_in_one_call() -> None:
+    """Шаг 22.1: 2 фото + таблица — ОДИН запрос к LLM, все части внутри."""
+    payload = json.dumps(
+        {
+            "slots": [
+                {"weekday": 0, "subject": "Математика", "lesson_number": 1},
+                {"weekday": 5, "subject": "Физика", "lesson_number": 2},
+            ]
+        }
+    )
+    client = _FakeClient(payload)
+    first = _image_bytes(fmt="JPEG")
+    second = _image_bytes(size=(60, 40), fmt="PNG")
+
+    result = parse_schedule_sources(
+        raw_text="Будни и суббота — одно расписание",
+        extracted_tables=[("schedule.csv", "Понедельник | Математика")],
+        images=[(first, "image/jpeg"), (second, "image/png")],
+        known_subjects=["Математика"],
+        client=client,
+    )
+
+    assert [(s.weekday, s.subject) for s in result.slots] == [
+        (0, "Математика"),
+        (5, "Физика"),
+    ]
+    # Ровно один вызов модели на все части.
+    assert len(client.models.calls) == 1
+    call = client.models.calls[0]
+    contents = call["contents"]
+    assert isinstance(contents, list)
+    # Вступление + два изображения.
+    assert len(contents) == 3
+    assert "Будни и суббота" in contents[0]
+    # Таблица уходит текстом с заголовком файла.
+    assert "--- Файл: schedule.csv ---" in contents[0]
+    assert "Понедельник | Математика" in contents[0]
+    # Части одного расписания — промпт просит объединить их.
+    assert "НЕСКОЛЬКИХ ЧАСТЕЙ" in call["config"].system_instruction
+    assert call["config"].response_schema is ParsedSchedule
+    assert contents[1].inline_data.mime_type == "image/jpeg"
+    # PNG пережат в JPEG при подготовке — но здесь подготовка не делается:
+    # router отдаёт уже готовые байты, а тест проверяет их передачу как есть.
+    assert contents[2].inline_data.mime_type == "image/png"
+
+
+def test_parse_schedule_sources_without_sources_skips_llm() -> None:
+    class _ExplodingClient:
+        @property
+        def models(self):
+            raise AssertionError("LLM must not be called for empty sources")
+
+    result = parse_schedule_sources(
+        raw_text="   ",
+        extracted_tables=[("empty.csv", "  ")],
+        client=_ExplodingClient(),
+    )
+
+    assert result.slots == []
+
+
+def test_parse_schedule_sources_rejects_broken_image_before_llm() -> None:
+    class _ExplodingClient:
+        @property
+        def models(self):
+            raise AssertionError("LLM must not be called for invalid images")
+
+    with pytest.raises(ValueError):
+        parse_schedule_sources(images=[(b"", "image/jpeg")], client=_ExplodingClient())
+    with pytest.raises(ValueError):
+        parse_schedule_sources(
+            images=[(b"data", "image/gif")], client=_ExplodingClient()
+        )
 
 
 # --- Шаг 17: подготовка фото для Gemini -----------------------------------
@@ -1792,7 +1992,8 @@ def test_without_fallback_provider_keeps_retries_and_skips_http(monkeypatch) -> 
         "FALLBACK_LLM_API_KEY",
         "FALLBACK_LLM_MODEL",
     ):
-        monkeypatch.delenv(name, raising=False)
+        # Пустая переменная перекрывает `.env` (см. `_no_fallback_provider`).
+        monkeypatch.setenv(name, "")
     get_settings.cache_clear()
     _forbid_http(monkeypatch)
     client = _ScriptedClient([_server_error_503()] * 3)

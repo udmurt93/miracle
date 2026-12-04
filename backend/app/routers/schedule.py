@@ -4,6 +4,7 @@ import base64
 import binascii
 import io
 import logging
+from dataclasses import dataclass, field
 from datetime import date
 
 from fastapi import APIRouter, Depends, HTTPException, Response
@@ -19,15 +20,17 @@ from backend.app.llm.parser import (
     SUPPORTED_TABLE_EXTENSIONS,
     LLMParsingError,
     LLMUnavailableError,
+    _prepare_image_for_llm,
     extract_text_from_table,
     match_homework_subjects,
-    parse_schedule_image,
-    parse_schedule_text,
+    parse_schedule_sources,
 )
 from backend.app.models import Group, ScheduleEntry, Subject, User
 from backend.app.schemas import (
+    MAX_SCHEDULE_DRAFT_FILES,
     PersonalScheduleRequest,
     ScheduleBulkSaveRequest,
+    ScheduleDraftFile,
     ScheduleDraftOut,
     ScheduleDraftRequest,
     ScheduleDraftSlotOut,
@@ -151,6 +154,10 @@ def _to_schedule_out(entry: ScheduleEntry) -> ScheduleEntryOut:
         weekday=entry.weekday,
         subject=entry.subject.name,
         week_type=entry.week_type,
+        lesson_number=entry.lesson_number,
+        lesson_time=entry.lesson_time,
+        room=entry.room,
+        teacher=entry.teacher,
     )
 
 
@@ -309,15 +316,21 @@ def _image_dimensions(data: bytes) -> tuple[int, int] | None:
         return None
 
 
-def _decode_file_base64(payload: ScheduleDraftRequest) -> bytes:
-    """Декодировать base64 из черновика, проверив размер и валидность."""
+def _decode_file_base64(encoded: str, *, label: str = "file_base64") -> bytes:
+    """Декодировать base64 файла, проверив валидность и размер.
+
+    `label` — как назвать файл в сообщении об ошибке (для массива `files`
+    важно понимать, какой именно файл не прошёл).
+    """
     try:
-        data = base64.b64decode(payload.file_base64 or "", validate=True)
+        data = base64.b64decode(encoded or "", validate=True)
     except (binascii.Error, ValueError) as exc:
-        raise HTTPException(status_code=400, detail="file_base64 is not valid base64") from exc
+        raise HTTPException(
+            status_code=400, detail=f"{label} is not valid base64"
+        ) from exc
 
     if not data:
-        raise HTTPException(status_code=400, detail="File is empty")
+        raise HTTPException(status_code=400, detail=f"File in {label} is empty")
     if len(data) > MAX_SCHEDULE_FILE_BYTES:
         raise HTTPException(
             status_code=413,
@@ -328,143 +341,177 @@ def _decode_file_base64(payload: ScheduleDraftRequest) -> bytes:
     return data
 
 
-def _parse_schedule_source(
-    group: Group,
-    payload: ScheduleDraftRequest,
-    known_subjects: list[str],
-):
-    """Разобрать ровно один источник черновика: текст или файл.
+@dataclass
+class _DraftSources:
+    """Собранные источники одного черновика расписания (Шаг 22.1).
 
-    Любая ошибка пользовательского ввода (битый файл, старый .xls, битая
-    картинка, неподдерживаемый mime) — ValueError → HTTP 400. Запрос с
-    нечитаемым файлом не должен выглядеть как внутренний сбой сервера.
+    Текст и таблицы идут в LLM текстом, фото — отдельными частями запроса.
+    Всё это — ОДНО расписание: модель получает все части за один вызов.
     """
-    has_text = bool((payload.raw_text or "").strip())
-    has_file = bool((payload.file_base64 or "").strip())
-    if has_text == has_file:
-        # Ни одного или оба сразу: непонятно, что разбирать.
+
+    raw_text: str | None = None
+    tables: list[tuple[str, str]] = field(default_factory=list)
+    images: list[tuple[bytes, str]] = field(default_factory=list)
+
+    @property
+    def file_count(self) -> int:
+        return len(self.tables) + len(self.images)
+
+
+def _draft_files(payload: ScheduleDraftRequest) -> list[ScheduleDraftFile]:
+    """Все файлы черновика: массив `files` + legacy-одиночный file_base64.
+
+    Старый контракт (один файл в полях file_base64/filename/mime_type)
+    обрабатывается ровно как список из одного файла — клиенты бота и Mini App
+    продолжают работать без изменений.
+    """
+    files = list(payload.files or [])
+    legacy_base64 = (payload.file_base64 or "").strip()
+    if legacy_base64:
+        files.append(
+            ScheduleDraftFile(
+                file_base64=legacy_base64,
+                filename=payload.filename,
+                mime_type=payload.mime_type,
+            )
+        )
+    return files
+
+
+def _collect_draft_sources(
+    group: Group, payload: ScheduleDraftRequest
+) -> _DraftSources:
+    """Собрать источники черновика: текст, таблицы и подготовленные фото.
+
+    Любая ошибка пользовательского ввода (битый base64, старый .xls, битая
+    картинка, неподдерживаемый mime) — HTTP 400. Запрос с нечитаемым файлом
+    не должен выглядеть как внутренний сбой сервера.
+    """
+    sources = _DraftSources(raw_text=(payload.raw_text or "").strip() or None)
+    files = _draft_files(payload)
+
+    if len(files) > MAX_SCHEDULE_DRAFT_FILES:
         raise HTTPException(
             status_code=400,
-            detail="Exactly one of raw_text or file_base64 must be provided",
+            detail=(
+                "Too many files; maximum is "
+                f"{MAX_SCHEDULE_DRAFT_FILES} files per request"
+            ),
+        )
+    if sources.raw_text is None and not files:
+        raise HTTPException(
+            status_code=400,
+            detail="Schedule draft requires raw_text or at least one file",
         )
 
-    if has_text:
+    for index, file in enumerate(files, start=1):
+        label = f"files[{index}].file_base64"
+        data = _decode_file_base64(file.file_base64, label=label)
+        filename = (file.filename or "").strip()
+        mime_type = (file.mime_type or "").strip().lower()
+        extension = _filename_extension(filename)
+
         logger.info(
-            "Schedule draft from text: group_id=%s length=%s schedule_mode=%s",
+            "Schedule draft file: group_id=%s index=%s filename=%r "
+            "mime_type=%r size=%s bytes schedule_mode=%s",
             group.id,
-            len(payload.raw_text or ""),
-            group.schedule_mode,
-        )
-        return _call_llm(
-            parse_schedule_text,
-            payload.raw_text,
-            known_subjects=known_subjects,
-            schedule_mode=group.schedule_mode,
-            fixed_weekday=payload.fixed_weekday,
-        )
-
-    data = _decode_file_base64(payload)
-    filename = (payload.filename or "").strip()
-    extension = _filename_extension(filename)
-    mime_type = (payload.mime_type or "").strip().lower()
-
-    logger.info(
-        "Schedule draft from file: group_id=%s filename=%r mime_type=%r "
-        "size=%s bytes schedule_mode=%s",
-        group.id,
-        filename,
-        mime_type,
-        len(data),
-        group.schedule_mode,
-    )
-
-    image_mime = _image_mime_type(payload.mime_type, filename)
-    if image_mime is not None:
-        dimensions = _image_dimensions(data)
-        logger.info(
-            "Schedule draft image: filename=%r mime=%s dimensions=%s size=%s",
-            filename,
-            image_mime,
-            dimensions,
-            len(data),
-        )
-        try:
-            return _call_llm(
-                parse_schedule_image,
-                data,
-                image_mime,
-                known_subjects=known_subjects,
-                schedule_mode=group.schedule_mode,
-            )
-        except ValueError as exc:
-            # Битая картинка (Pillow не открыл) — ошибка входа, не 500.
-            logger.warning(
-                "Schedule draft image rejected: filename=%r mime=%s error=%s",
-                filename,
-                image_mime,
-                exc,
-            )
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-    table_extension = _table_extension(payload.mime_type, filename)
-    if table_extension in SUPPORTED_TABLE_EXTENSIONS:
-        # Расширение приводим к решённому: у документа без имени в Telegram
-        # тип определяется по mime, а читалке нужно расширение.
-        table_filename = (
-            filename
-            if _table_extension(None, filename) == table_extension
-            else f"schedule{table_extension}"
-        )
-        try:
-            text = extract_text_from_table(data, table_filename)
-        except ValueError as exc:
-            logger.warning(
-                "Schedule draft table rejected: filename=%r mime=%r size=%s "
-                "error=%s",
-                filename,
-                mime_type,
-                len(data),
-                exc,
-            )
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-        logger.info(
-            "Schedule draft table extracted: filename=%r text_length=%s",
-            filename,
-            len(text),
-        )
-        return _call_llm(
-            parse_schedule_text,
-            text,
-            known_subjects=known_subjects,
-            schedule_mode=group.schedule_mode,
-            fixed_weekday=payload.fixed_weekday,
-        )
-
-    if table_extension == ".xls":
-        detail = (
-            "Формат .xls не поддерживается, пересохраните файл в .xlsx или .csv"
-        )
-        logger.warning(
-            "Schedule draft rejected .xls: filename=%r mime=%r",
+            index,
             filename,
             mime_type,
+            len(data),
+            group.schedule_mode,
         )
-        raise HTTPException(status_code=400, detail=detail)
 
-    logger.warning(
-        "Schedule draft unsupported file: filename=%r mime=%r extension=%r",
-        filename,
-        mime_type,
-        extension,
-    )
-    raise HTTPException(
-        status_code=400,
-        detail=(
-            "Unsupported file format; expected an image (jpeg/png/webp), "
-            "CSV or XLSX"
-        ),
-    )
+        image_mime = _image_mime_type(file.mime_type, filename)
+        if image_mime is not None:
+            # Подготовка (EXIF, 1800 px, RGB-JPEG) — здесь, а не в LLM-слое:
+            # в `parse_schedule_sources` уходят уже готовые к отправке байты.
+            try:
+                prepared, prepared_mime = _prepare_image_for_llm(
+                    data, image_mime
+                )
+            except ValueError as exc:
+                logger.warning(
+                    "Schedule draft image rejected: filename=%r mime=%s "
+                    "size=%s error=%s",
+                    filename,
+                    image_mime,
+                    len(data),
+                    exc,
+                )
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+            logger.info(
+                "Schedule draft image: filename=%r mime=%s dimensions=%s "
+                "prepared_mime=%s size=%s",
+                filename,
+                image_mime,
+                _image_dimensions(data),
+                prepared_mime,
+                len(prepared),
+            )
+            sources.images.append((prepared, prepared_mime))
+            continue
+
+        table_extension = _table_extension(file.mime_type, filename)
+        if table_extension in SUPPORTED_TABLE_EXTENSIONS:
+            # Расширение приводим к решённому: у документа без имени в
+            # Telegram тип определяется по mime, а читалке нужно расширение.
+            table_filename = (
+                filename
+                if _table_extension(None, filename) == table_extension
+                else f"schedule{table_extension}"
+            )
+            try:
+                text = extract_text_from_table(data, table_filename)
+            except ValueError as exc:
+                logger.warning(
+                    "Schedule draft table rejected: filename=%r mime=%r "
+                    "size=%s error=%s",
+                    filename,
+                    mime_type,
+                    len(data),
+                    exc,
+                )
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+            logger.info(
+                "Schedule draft table extracted: filename=%r text_length=%s",
+                filename,
+                len(text),
+            )
+            sources.tables.append((filename or table_filename, text))
+            continue
+
+        if table_extension == ".xls":
+            logger.warning(
+                "Schedule draft rejected .xls: filename=%r mime=%r",
+                filename,
+                mime_type,
+            )
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "Формат .xls не поддерживается, пересохраните файл "
+                    "в .xlsx или .csv"
+                ),
+            )
+
+        logger.warning(
+            "Schedule draft unsupported file: filename=%r mime=%r extension=%r",
+            filename,
+            mime_type,
+            extension,
+        )
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Unsupported file format; expected an image "
+                "(jpeg/png/webp), CSV or XLSX"
+            ),
+        )
+
+    return sources
 
 
 @router.get("", response_model=list[ScheduleEntryOut])
@@ -506,8 +553,10 @@ def add_schedule_entry_endpoint(
     scope="group" — только владелец группы, scope="personal" — любой участник
     в своё личное расписание.
 
-    Повтор того же (weekday, subject, week_type) идемпотентен:
-    `upsert_schedule_entry` вернёт существующий слот, дубль не создаётся.
+    Повтор того же (weekday, subject, week_type) больше не схлопывается
+    (Шаг 22.1): в вузе один предмет в один день бывает дважды — лекция и
+    практика, две пары подряд, разные подгруппы. Отличают такие пары номер,
+    время, аудитория и преподаватель; дубли удаляются точечно по id.
     Предмет ищется/создаётся регистронезависимо (`get_or_create_subject`),
     поэтому «  математика  » попадает в уже существующую «Математика».
 
@@ -538,13 +587,17 @@ def add_schedule_entry_endpoint(
         # Имя из одних пробелов предметом не считается.
         raise HTTPException(status_code=400, detail="Subject name must not be empty")
 
-    entry = crud.upsert_schedule_entry(
+    entry = crud.add_schedule_entry(
         session,
         group.id,
         payload.weekday,
         subject.id,
         payload.week_type,
         user_id=target_user_id,
+        lesson_number=payload.lesson_number,
+        lesson_time=payload.lesson_time,
+        room=payload.room,
+        teacher=payload.teacher,
     )
     # Перепривязка старых ДЗ — только для ОБЩЕГО расписания: личный слот
     # участника не имеет права менять задания группы.
@@ -670,7 +723,12 @@ def draft_schedule_endpoint(
     session: Session = Depends(get_db),
     bearer_id: BearerUserId = None,
 ) -> ScheduleDraftOut:
-    """Разобрать расписание из текста или файла. В БД НИЧЕГО не пишется.
+    """Разобрать расписание из текста и/или файлов. В БД НИЧЕГО не пишется.
+
+    Шаг 22.1: источников может быть несколько — свободный текст и до 10
+    файлов (фото/CSV/XLSX). Все части считаются ОДНИМ расписанием и уходят
+    в LLM одним запросом: расписание вуза часто приходит листами или
+    отдельными фото чётной/нечётной недели.
 
     Ни `commit`, ни `flush`, ни `get_or_create_subject`: предметы только
     ищутся среди существующих (`find_subject_by_name`), а новые попадают в
@@ -686,7 +744,33 @@ def draft_schedule_endpoint(
     )
     known_subjects = _known_subjects(session, group.id)
 
-    parsed = _parse_schedule_source(group, payload, known_subjects)
+    sources = _collect_draft_sources(group, payload)
+    logger.info(
+        "Schedule draft sources: group_id=%s files=%s tables=%s images=%s "
+        "raw_text_length=%s schedule_mode=%s",
+        group.id,
+        sources.file_count,
+        len(sources.tables),
+        len(sources.images),
+        len(sources.raw_text or ""),
+        group.schedule_mode,
+    )
+
+    parsed = _call_llm(
+        parse_schedule_sources,
+        raw_text=sources.raw_text,
+        extracted_tables=sources.tables or None,
+        images=sources.images or None,
+        known_subjects=known_subjects,
+        schedule_mode=group.schedule_mode,
+        fixed_weekday=payload.fixed_weekday,
+    )
+    logger.info(
+        "Schedule draft parsed: group_id=%s files=%s slots=%s",
+        group.id,
+        sources.file_count,
+        len(parsed.slots),
+    )
 
     slots: list[ScheduleDraftSlotOut] = []
     new_subjects: list[str] = []
@@ -701,6 +785,10 @@ def draft_schedule_endpoint(
                 subject=slot.subject,
                 week_type=slot.week_type,
                 is_new_subject=is_new,
+                lesson_number=slot.lesson_number,
+                lesson_time=slot.lesson_time,
+                room=slot.room,
+                teacher=slot.teacher,
             )
         )
 
@@ -747,14 +835,24 @@ def bulk_save_schedule_endpoint(
                 ),
             )
 
-    resolved_slots: list[tuple[int, int, str]] = []
+    resolved_slots: list[crud.ScheduleSlotInput] = []
     for slot in payload.slots:
         subject = crud.get_or_create_subject(session, group, slot.subject)
         if subject is None:
             raise HTTPException(
                 status_code=400, detail="Subject name must not be empty"
             )
-        resolved_slots.append((slot.weekday, subject.id, slot.week_type))
+        resolved_slots.append(
+            crud.ScheduleSlotInput(
+                weekday=slot.weekday,
+                subject_id=subject.id,
+                week_type=slot.week_type,
+                lesson_number=slot.lesson_number,
+                lesson_time=slot.lesson_time,
+                room=slot.room,
+                teacher=slot.teacher,
+            )
+        )
 
     entries = crud.bulk_save_schedule(
         session,

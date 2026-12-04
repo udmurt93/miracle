@@ -2,7 +2,6 @@ from datetime import date, datetime, timedelta
 
 import pytest
 from sqlalchemy import func, select
-from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from backend.app import crud
@@ -214,16 +213,35 @@ def test_grant_can_post_to_all_members(session: Session) -> None:
     assert all(member.can_post for member in members)
 
 
-def test_upsert_schedule_entry_is_idempotent(session: Session) -> None:
+def test_add_schedule_entry_keeps_two_lessons_of_one_subject_in_a_day(
+    session: Session,
+) -> None:
+    """Шаг 22.1: две пары одного предмета в день — две строки, а не одна.
+
+    Раньше добавление было идемпотентным по (weekday, subject, week_type), и
+    вторую пару было невозможно сохранить: в вузе это обычное расписание
+    (лекция + практика, две пары подряд).
+    """
     group, _owner = crud.create_group(session, owner_telegram_user_id=42)
     subject = crud.get_or_create_subject(session, group, "Математика")
     assert subject is not None
 
-    first = crud.upsert_schedule_entry(session, group.id, weekday=0, subject_id=subject.id)
-    second = crud.upsert_schedule_entry(session, group.id, weekday=0, subject_id=subject.id)
+    first = crud.add_schedule_entry(
+        session, group.id, weekday=0, subject_id=subject.id, lesson_number=1
+    )
+    second = crud.add_schedule_entry(
+        session, group.id, weekday=0, subject_id=subject.id, lesson_number=2
+    )
+    # Без деталей тоже можно: две пары, о которых больше ничего не известно.
+    third = crud.add_schedule_entry(session, group.id, weekday=0, subject_id=subject.id)
 
-    assert first.id == second.id
-    assert session.scalar(select(func.count()).select_from(ScheduleEntry)) == 1
+    assert len({first.id, second.id, third.id}) == 3
+    assert session.scalar(select(func.count()).select_from(ScheduleEntry)) == 3
+    # `upsert_schedule_entry` оставлен как старое имя и ведёт себя так же.
+    legacy = crud.upsert_schedule_entry(
+        session, group.id, weekday=0, subject_id=subject.id
+    )
+    assert legacy.id not in {first.id, second.id, third.id}
 
 
 def test_list_schedule_orders_by_weekday_then_id_and_exposes_subject_name(
@@ -234,8 +252,8 @@ def test_list_schedule_orders_by_weekday_then_id_and_exposes_subject_name(
     physics = crud.get_or_create_subject(session, group, "Физика")
     assert math is not None and physics is not None
 
-    # Внутри одного дня порядок — по id слота: «Физика» добавлена раньше
-    # «Математики», хотя её id предмета больше.
+    # Слоты без номера и времени уезжают в конец дня (NULLS LAST) и
+    # сохраняют порядок добавления — по id.
     physics_slot = crud.upsert_schedule_entry(
         session, group.id, weekday=2, subject_id=physics.id
     )
@@ -543,14 +561,13 @@ def test_upsert_schedule_entry_week_types_are_independent(session: Session) -> N
     assert every.week_type == crud.WEEK_TYPE_EVERY  # значение по умолчанию
     assert session.scalar(select(func.count()).select_from(ScheduleEntry)) == 3
 
-    # Идемпотентность — в пределах своего типа недели.
-    assert (
-        crud.upsert_schedule_entry(
-            session, group.id, 0, subject.id, week_type=crud.WEEK_TYPE_ODD
-        ).id
-        == odd.id
+    # Шаг 22.1: повтор не схлопывается — добавляется ещё один слот того же
+    # типа недели (например, вторая пара той же физкультуры в тот же день).
+    repeated = crud.add_schedule_entry(
+        session, group.id, 0, subject.id, week_type=crud.WEEK_TYPE_ODD
     )
-    assert session.scalar(select(func.count()).select_from(ScheduleEntry)) == 3
+    assert repeated.id != odd.id
+    assert session.scalar(select(func.count()).select_from(ScheduleEntry)) == 4
 
 
 def test_upsert_schedule_entry_rejects_unknown_week_type(session: Session) -> None:
@@ -564,33 +581,39 @@ def test_upsert_schedule_entry_rejects_unknown_week_type(session: Session) -> No
     assert session.scalar(select(func.count()).select_from(ScheduleEntry)) == 0
 
 
-def test_list_schedule_orders_by_weekday_then_week_type(session: Session) -> None:
+def test_list_schedule_orders_by_lesson_number_and_time(session: Session) -> None:
+    """Шаг 22.1: пары дня идут хронологически, NULL — в конец дня."""
     group, _owner = crud.create_group(session, owner_telegram_user_id=42)
-    subject = crud.get_or_create_subject(session, group, "Физкультура")
-    assert subject is not None
-
-    # Порядок добавления обратный ожидаемому: сортировка по типу недели
-    # (лексикографически "even" < "every" < "odd") не зависит от id.
-    odd = crud.upsert_schedule_entry(
-        session, group.id, 1, subject.id, week_type=crud.WEEK_TYPE_ODD
-    )
-    every = crud.upsert_schedule_entry(session, group.id, 1, subject.id)
-    even = crud.upsert_schedule_entry(
-        session, group.id, 1, subject.id, week_type=crud.WEEK_TYPE_EVEN
-    )
-
+    math = crud.get_or_create_subject(session, group, "Математика")
+    physics = crud.get_or_create_subject(session, group, "Физика")
     chemistry = crud.get_or_create_subject(session, group, "Химия")
-    assert chemistry is not None
-    other_day_slot = crud.upsert_schedule_entry(session, group.id, 2, chemistry.id)
+    assert math is not None and physics is not None and chemistry is not None
+
+    # Добавлены в обратном порядке: сортировка по деталям пары, а не по id.
+    third = crud.add_schedule_entry(
+        session, group.id, 1, math.id, lesson_number=3, lesson_time="12:20"
+    )
+    first = crud.add_schedule_entry(
+        session, group.id, 1, physics.id, lesson_number=1, lesson_time="08:00"
+    )
+    # Время без номера: такие слоты идут после нумерованных.
+    time_only = crud.add_schedule_entry(
+        session, group.id, 1, chemistry.id, lesson_time="09:45"
+    )
+    bare = crud.add_schedule_entry(session, group.id, 1, math.id)
+    # Другой день всегда ниже, даже с самым ранним номером.
+    other_day = crud.add_schedule_entry(
+        session, group.id, 2, math.id, lesson_number=1
+    )
 
     entries = crud.list_schedule(session, group.id)
 
-    assert [entry.id for entry in entries][:3] == [even.id, every.id, odd.id]
-    assert entries[-1].id == other_day_slot.id
-    assert [entry.week_type for entry in entries][:3] == [
-        crud.WEEK_TYPE_EVEN,
-        crud.WEEK_TYPE_EVERY,
-        crud.WEEK_TYPE_ODD,
+    assert [entry.id for entry in entries] == [
+        first.id,
+        third.id,
+        time_only.id,
+        bare.id,
+        other_day.id,
     ]
 
 
@@ -1283,32 +1306,30 @@ def test_schedule_slots_are_isolated_between_group_and_students(
     assert b_slot.user_id == student_b.id
     assert session.scalar(select(func.count()).select_from(ScheduleEntry)) == 3
 
-    # Идемпотентность — в пределах СВОЕЙ области.
-    assert (
-        crud.upsert_schedule_entry(session, group.id, 1, math.id).id
-        == group_slot.id
+    # Шаг 22.1: повтор больше не схлопывается — в каждой области появляется
+    # ещё по слоту (идемпотентность теперь отвечает не БД, а клиент).
+    extra_group = crud.add_schedule_entry(session, group.id, 1, math.id)
+    extra_a = crud.add_schedule_entry(
+        session, group.id, 1, math.id, user_id=student_a.id
     )
-    assert (
-        crud.upsert_schedule_entry(
-            session, group.id, 1, math.id, user_id=student_a.id
-        ).id
-        == a_slot.id
-    )
-    assert session.scalar(select(func.count()).select_from(ScheduleEntry)) == 3
+    assert extra_group.user_id is None
+    assert extra_a.user_id == student_a.id
+    assert session.scalar(select(func.count()).select_from(ScheduleEntry)) == 5
 
     assert crud.has_group_schedule(session, group.id) is True
     assert crud.has_personal_schedule(session, group.id, student_a.id) is True
     assert crud.has_personal_schedule(session, group.id, 123_456) is False
 
 
-def test_partial_unique_index_blocks_duplicate_group_slot(session: Session) -> None:
+def test_duplicate_group_slots_are_allowed(session: Session) -> None:
+    """Шаг 22.1: два одинаковых слота в общей области — не ошибка БД."""
     group, _student_a, _student_b = _group_with_two_students(session)
     math = crud.get_or_create_subject(session, group, "Математика")
     assert math is not None
     crud.upsert_schedule_entry(session, group.id, 1, math.id)
 
-    # Прямая вставка в обход upsert. Обычный UNIQUE(group_id, user_id, ...)
-    # этого не поймал бы: два NULL в PostgreSQL считаются разными значениями.
+    # Прямая вставка в обход CRUD: раньше её ловил частичный UNIQUE-индекс,
+    # теперь ограничения нет — в один день бывает две пары одного предмета.
     session.add(
         ScheduleEntry(
             group_id=group.id,
@@ -1318,14 +1339,12 @@ def test_partial_unique_index_blocks_duplicate_group_slot(session: Session) -> N
             week_type=crud.WEEK_TYPE_EVERY,
         )
     )
-    with pytest.raises(IntegrityError):
-        session.flush()
-    session.rollback()
+    session.flush()
+
+    assert session.scalar(select(func.count()).select_from(ScheduleEntry)) == 2
 
 
-def test_partial_unique_index_blocks_duplicate_personal_slot(
-    session: Session,
-) -> None:
+def test_duplicate_personal_slots_are_allowed(session: Session) -> None:
     group, student_a, _student_b = _group_with_two_students(session)
     math = crud.get_or_create_subject(session, group, "Математика")
     assert math is not None
@@ -1340,9 +1359,16 @@ def test_partial_unique_index_blocks_duplicate_personal_slot(
             week_type=crud.WEEK_TYPE_EVERY,
         )
     )
-    with pytest.raises(IntegrityError):
-        session.flush()
-    session.rollback()
+    session.flush()
+
+    assert (
+        session.scalar(
+            select(func.count())
+            .select_from(ScheduleEntry)
+            .where(ScheduleEntry.user_id == student_a.id)
+        )
+        == 2
+    )
 
 
 def test_list_schedule_effective_falls_back_personal_then_group_then_empty(
@@ -1471,6 +1497,51 @@ def test_copy_group_schedule_to_personal_and_clear(session: Session) -> None:
     assert session.scalar(select(func.count()).select_from(ScheduleEntry)) == 2
 
 
+def test_copy_group_schedule_to_personal_copies_lesson_details(
+    session: Session,
+) -> None:
+    """Шаг 22.1: копия переносит номер, время, аудиторию и преподавателя."""
+    group, student_a, _student_b = _group_with_two_students(session)
+    math = crud.get_or_create_subject(session, group, "Математика")
+    assert math is not None
+
+    crud.add_schedule_entry(
+        session,
+        group.id,
+        0,
+        math.id,
+        lesson_number=2,
+        lesson_time="09:45–11:15",
+        room="ауд. 305",
+        teacher="Иванов И. И.",
+    )
+    # Две пары одного предмета в день копируются обе.
+    crud.add_schedule_entry(
+        session,
+        group.id,
+        0,
+        math.id,
+        lesson_number=3,
+        lesson_time="11:30",
+        room="ауд. 101",
+    )
+
+    copied = crud.copy_group_schedule_to_personal(session, group.id, student_a.id)
+
+    assert [
+        (
+            entry.lesson_number,
+            entry.lesson_time,
+            entry.room,
+            entry.teacher,
+        )
+        for entry in copied
+    ] == [
+        (2, "09:45–11:15", "ауд. 305", "Иванов И. И."),
+        (3, "11:30", "ауд. 101", None),
+    ]
+
+
 def test_bulk_save_schedule_append_and_replace_are_scoped(session: Session) -> None:
     group, student_a, _student_b = _group_with_two_students(session)
     math = crud.get_or_create_subject(session, group, "Математика")
@@ -1531,10 +1602,14 @@ def test_bulk_save_schedule_append_and_replace_are_scoped(session: Session) -> N
     assert len(crud.list_schedule(session, group.id)) == 1
 
 
-def test_bulk_save_schedule_collapses_duplicates_inside_one_batch(
+def test_bulk_save_schedule_keeps_duplicates_inside_one_batch(
     session: Session,
 ) -> None:
-    """Два одинаковых слота в одной пачке — один слот, а не IntegrityError."""
+    """Шаг 22.1: две одинаковые пары в одной пачке — две строки.
+
+    Распознанное расписание может содержать два раза один предмет в день;
+    молча выбросить вторую пару значило бы потерять половину дня.
+    """
     group, student, _other = _group_with_two_students(session)
     math = crud.get_or_create_subject(session, group, "Математика")
     assert math is not None
@@ -1543,15 +1618,20 @@ def test_bulk_save_schedule_collapses_duplicates_inside_one_batch(
         session,
         group.id,
         [
-            (1, math.id, crud.WEEK_TYPE_EVERY),
-            (1, math.id, crud.WEEK_TYPE_EVERY),
+            crud.ScheduleSlotInput(
+                weekday=1, subject_id=math.id, lesson_number=1, lesson_time="08:00"
+            ),
+            crud.ScheduleSlotInput(
+                weekday=1, subject_id=math.id, lesson_number=2, lesson_time="09:45"
+            ),
         ],
         user_id=student.id,
         replace=True,
     )
 
-    assert [(entry.weekday, entry.week_type) for entry in saved] == [
-        (1, crud.WEEK_TYPE_EVERY)
+    assert [(entry.weekday, entry.lesson_number) for entry in saved] == [
+        (1, 1),
+        (1, 2),
     ]
     assert (
         session.scalar(
@@ -1559,8 +1639,47 @@ def test_bulk_save_schedule_collapses_duplicates_inside_one_batch(
             .select_from(ScheduleEntry)
             .where(ScheduleEntry.user_id == student.id)
         )
-        == 1
+        == 2
     )
+
+
+def test_bulk_save_schedule_keeps_lesson_details_and_legacy_tuples(
+    session: Session,
+) -> None:
+    """Старые тройки продолжают работать, детали пары сохраняются целиком."""
+    group, _student_a, _student_b = _group_with_two_students(session)
+    math = crud.get_or_create_subject(session, group, "Математика")
+    physics = crud.get_or_create_subject(session, group, "Физика")
+    assert math is not None and physics is not None
+
+    saved = crud.bulk_save_schedule(
+        session,
+        group.id,
+        [
+            (0, math.id, crud.WEEK_TYPE_EVERY),
+            crud.ScheduleSlotInput(
+                weekday=0,
+                subject_id=physics.id,
+                lesson_number=2,
+                lesson_time="09:45 - 11:15",
+                room="ауд. 305",
+                teacher="Иванов И. И.",
+            ),
+        ],
+        replace=True,
+    )
+
+    # Слот с номером пары идёт раньше слота без деталей (NULLS LAST).
+    assert [entry.subject_id for entry in saved] == [physics.id, math.id]
+    detail = saved[0]
+    assert detail.lesson_number == 2
+    # CRUD чистит только пробелы; нормализация тире в времени — в парсере
+    # (`_normalize_lesson_time`), потому что оттуда приходит ответ модели.
+    assert detail.lesson_time == "09:45 - 11:15"
+    assert detail.room == "ауд. 305"
+    assert detail.teacher == "Иванов И. И."
+    assert saved[1].lesson_number is None
+    assert saved[1].lesson_time is None
 
 
 def test_bulk_save_schedule_validates_week_types_before_writing(

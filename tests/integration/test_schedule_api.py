@@ -86,15 +86,29 @@ def test_owner_adds_schedule_entries_and_lists_them_by_weekday(client) -> None:
     assert listed.status_code == 200, listed.text
     assert [entry["weekday"] for entry in listed.json()] == [0, 2]
     assert [entry["subject"] for entry in listed.json()] == ["Математика", "Физика"]
-    # В ответе нет лишних полей: subject_id наружу не отдаётся.
-    assert set(listed.json()[0]) == {"id", "weekday", "subject", "week_type"}
+    # В ответе есть все поля слота, но нет subject_id/group_id.
+    assert set(listed.json()[0]) == {
+        "id",
+        "weekday",
+        "subject",
+        "week_type",
+        "lesson_number",
+        "lesson_time",
+        "room",
+        "teacher",
+    }
 
     # Владелец состоит в созданной группе — расписание привязано именно к ней.
     me = client.get("/groups/me", params={"telegram_user_id": 1001})
     assert me.json()["id"] == group["id"]
 
 
-def test_repeated_weekday_and_subject_is_idempotent(client) -> None:
+def test_repeated_weekday_and_subject_creates_second_slot(client) -> None:
+    """Шаг 22.1: повтор пары — это ВТОРАЯ пара, а не тот же слот.
+
+    В вузе один предмет в день бывает дважды (лекция и практика), поэтому
+    идемпотентность по (weekday, subject, week_type) снята и на уровне API.
+    """
     _create_group(client, 1001)
 
     first = _add_entry(client, 1001, weekday=1, subject="Математика")
@@ -102,9 +116,8 @@ def test_repeated_weekday_and_subject_is_idempotent(client) -> None:
 
     assert first.status_code == 200, first.text
     assert second.status_code == 200, second.text
-    # Тот же слот, а не второй: (group_id, weekday, subject_id) уникальны.
-    assert first.json()["id"] == second.json()["id"]
-    assert len(_list_entries(client, 1001).json()) == 1
+    assert first.json()["id"] != second.json()["id"]
+    assert len(_list_entries(client, 1001).json()) == 2
 
 
 def test_subject_name_is_matched_case_insensitively(client) -> None:
@@ -114,19 +127,22 @@ def test_subject_name_is_matched_case_insensitively(client) -> None:
     assert created.status_code == 200, created.text
 
     # Нормализация 9.1: регистр и лишние пробелы не важны, написание остаётся
-    # прежним, дубль слота не создаётся.
+    # прежним, новый предмет не создаётся.
     spaces = _add_entry(client, 1001, weekday=0, subject="  математика  ")
     assert spaces.status_code == 200, spaces.text
     assert spaces.json()["subject"] == "Математика"
-    assert spaces.json()["id"] == created.json()["id"]
 
     upper = _add_entry(client, 1001, weekday=1, subject="МАТЕМАТИКА")
     assert upper.status_code == 200, upper.text
     assert upper.json()["subject"] == "Математика"
 
     listed = _list_entries(client, 1001).json()
-    assert [entry["subject"] for entry in listed] == ["Математика", "Математика"]
-    assert [entry["weekday"] for entry in listed] == [0, 1]
+    assert [entry["subject"] for entry in listed] == [
+        "Математика",
+        "Математика",
+        "Математика",
+    ]
+    assert [entry["weekday"] for entry in listed] == [0, 0, 1]
 
 
 def test_blank_subject_name_returns_400_and_creates_nothing(client) -> None:
@@ -329,14 +345,16 @@ def test_biweekly_allows_odd_and_even_slots_for_same_day_and_subject(client) -> 
     assert odd.json()["week_type"] == "odd"
     assert even.json()["week_type"] == "even"
 
-    # Идемпотентность сохранена в пределах своего типа недели.
+    # Идемпотентность больше не гарантируется: повтор пары того же типа
+    # недели создаёт второй слот (Шаг 22.1).
     repeated = _add_entry(
         client, 1001, weekday=0, subject="Физкультура", week_type="odd"
     )
-    assert repeated.json()["id"] == odd.json()["id"]
+    assert repeated.json()["id"] != odd.json()["id"]
 
     listed = _list_entries(client, 1001).json()
     assert [(entry["weekday"], entry["week_type"]) for entry in listed] == [
+        (0, "odd"),
         (0, "even"),
         (0, "odd"),
     ]
@@ -384,6 +402,15 @@ from backend.app.models import ScheduleEntry, Subject
 from backend.app.routers import schedule as schedule_router
 
 MEMBER_TG_ID = 2001
+
+
+def _png_bytes(size: tuple[int, int] = (40, 30)) -> bytes:
+    """Настоящий PNG через Pillow: роутер готовит фото перед отправкой в LLM."""
+    from PIL import Image
+
+    buffer = io.BytesIO()
+    Image.new("RGB", size, (255, 255, 255)).save(buffer, format="PNG")
+    return buffer.getvalue()
 
 
 def _scoped_entry(
@@ -457,6 +484,16 @@ def _parsed(*slots: tuple[int, str, str]) -> ParsedSchedule:
             for weekday, subject, week_type in slots
         ]
     )
+
+
+def _patch_llm(monkeypatch, handler) -> None:
+    """Подменить LLM-вызов черновика.
+
+    С Шага 22.1 роутер собирает все источники и зовёт ОДНУ функцию
+    `parse_schedule_sources` (текст, таблицы и фото в одном запросе),
+    поэтому подменяется именно она.
+    """
+    monkeypatch.setattr(schedule_router, "parse_schedule_sources", handler)
 
 
 def _make_xlsx(
@@ -651,18 +688,23 @@ def test_draft_from_text_marks_new_subjects_and_writes_nothing(
     before = _schedule_counts(session_factory)
 
     def fake(
-        raw_text,
+        *,
+        raw_text=None,
+        extracted_tables=None,
+        images=None,
         known_subjects=None,
         schedule_mode="weekly",
         client=None,
         fixed_weekday=None,
     ):
         assert raw_text == "пн математика, ср информатика"
+        assert extracted_tables is None
+        assert images is None
         assert known_subjects == ["Математика"]
         assert schedule_mode == "weekly"
         return _parsed((0, "Математика", "every"), (2, "Информатика", "every"))
 
-    monkeypatch.setattr(schedule_router, "parse_schedule_text", fake)
+    _patch_llm(monkeypatch, fake)
 
     response = _draft(client, 1001, raw_text="пн математика, ср информатика")
 
@@ -684,7 +726,10 @@ def test_draft_fixed_weekday_is_passed_to_parser(client, monkeypatch) -> None:
     seen: list[int | None] = []
 
     def fake(
-        raw_text,
+        *,
+        raw_text=None,
+        extracted_tables=None,
+        images=None,
         known_subjects=None,
         schedule_mode="weekly",
         client=None,
@@ -694,7 +739,7 @@ def test_draft_fixed_weekday_is_passed_to_parser(client, monkeypatch) -> None:
         assert raw_text == "Математика, физика"
         return _parsed((2, "Математика", "every"), (2, "Физика", "every"))
 
-    monkeypatch.setattr(schedule_router, "parse_schedule_text", fake)
+    _patch_llm(monkeypatch, fake)
 
     response = _draft(
         client, 1001, raw_text="Математика, физика", fixed_weekday=2
@@ -712,19 +757,22 @@ def test_draft_from_csv_and_xlsx_extracts_table_text_then_parses(
     client, monkeypatch
 ) -> None:
     _create_group(client, 1001)
-    seen: list[str] = []
+    seen: list[list[tuple[str, str]]] = []
 
     def fake(
-        raw_text,
+        *,
+        raw_text=None,
+        extracted_tables=None,
+        images=None,
         known_subjects=None,
         schedule_mode="weekly",
         client=None,
         fixed_weekday=None,
     ):
-        seen.append(raw_text)
+        seen.append(extracted_tables or [])
         return _parsed((0, "Математика", "every"))
 
-    monkeypatch.setattr(schedule_router, "parse_schedule_text", fake)
+    _patch_llm(monkeypatch, fake)
 
     csv_bytes = "День,Предмет\nПонедельник,Математика\n".encode("utf-8-sig")
     csv_response = _draft(
@@ -735,7 +783,9 @@ def test_draft_from_csv_and_xlsx_extracts_table_text_then_parses(
         mime_type="text/csv",
     )
     assert csv_response.status_code == 200, csv_response.text
-    assert "Понедельник | Математика" in seen[-1]
+    # Legacy-одиночный файл приходит как таблица из одного элемента.
+    assert seen[-1][0][0] == "schedule.csv"
+    assert "Понедельник | Математика" in seen[-1][0][1]
 
     xlsx_response = _draft(
         client,
@@ -746,7 +796,7 @@ def test_draft_from_csv_and_xlsx_extracts_table_text_then_parses(
         filename="schedule.xlsx",
     )
     assert xlsx_response.status_code == 200, xlsx_response.text
-    assert "Понедельник | Математика" in seen[-1]
+    assert "Понедельник | Математика" in seen[-1][0][1]
     assert xlsx_response.json()["slots"][0]["subject"] == "Математика"
 
 
@@ -756,12 +806,21 @@ def test_draft_from_image_passes_bytes_and_detects_mime_by_extension(
     _create_group(client, 1001)
     calls: list[dict] = []
 
-    def fake(image_bytes, mime_type, known_subjects=None, schedule_mode="weekly", client=None):
-        calls.append({"data": image_bytes, "mime": mime_type})
+    def fake(
+        *,
+        raw_text=None,
+        extracted_tables=None,
+        images=None,
+        known_subjects=None,
+        schedule_mode="weekly",
+        client=None,
+        fixed_weekday=None,
+    ):
+        calls.append({"raw_text": raw_text, "images": list(images or [])})
         return _parsed((4, "Физика", "every"))
 
-    monkeypatch.setattr(schedule_router, "parse_schedule_image", fake)
-    image = b"\x89PNG\r\n\x1a\nfakeimage"
+    _patch_llm(monkeypatch, fake)
+    image = _png_bytes()
 
     response = _draft(
         client,
@@ -771,22 +830,39 @@ def test_draft_from_image_passes_bytes_and_detects_mime_by_extension(
     )
 
     assert response.status_code == 200, response.text
-    assert calls == [{"data": image, "mime": "image/png"}]
+    assert calls[0]["raw_text"] is None
+    # Роутер отдаёт в LLM уже подготовленное фото: PNG пережат в JPEG.
+    prepared, prepared_mime = calls[0]["images"][0]
+    assert prepared_mime == "image/jpeg"
+    assert prepared.startswith(b"\xff\xd8")
     assert response.json()["slots"][0]["subject"] == "Физика"
 
 
-def test_draft_requires_exactly_one_source(client) -> None:
+def test_draft_requires_at_least_one_source(client, monkeypatch) -> None:
+    """Ни текста, ни файлов — 400; текст ВМЕСТЕ с файлом допустим (Шаг 22.1)."""
     _create_group(client, 1001)
 
     assert _draft(client, 1001).status_code == 400
+
+    seen: list[dict] = []
+
+    def fake(*, raw_text=None, extracted_tables=None, images=None, **kwargs):
+        seen.append({"raw_text": raw_text, "tables": list(extracted_tables or [])})
+        return _parsed((0, "Математика", "every"))
+
+    _patch_llm(monkeypatch, fake)
     both = _draft(
         client,
         1001,
         raw_text="понедельник математика",
-        file_base64=base64.b64encode(b"x").decode(),
+        file_base64=base64.b64encode("a,b\n1,2\n".encode("utf-8")).decode(),
         filename="a.csv",
+        mime_type="text/csv",
     )
-    assert both.status_code == 400, both.text
+
+    assert both.status_code == 200, both.text
+    assert seen[0]["raw_text"] == "понедельник математика"
+    assert len(seen[0]["tables"]) == 1
 
 
 def test_draft_rejects_broken_base64_oversized_and_unsupported_files(client) -> None:
@@ -834,17 +910,11 @@ def test_draft_accepts_cp1251_csv_with_semicolons_and_uneven_rows(
     _create_group(client, 1001)
     seen: list[str] = []
 
-    def fake(
-        raw_text,
-        known_subjects=None,
-        schedule_mode="weekly",
-        client=None,
-        fixed_weekday=None,
-    ):
-        seen.append(raw_text)
+    def fake(*, extracted_tables=None, **kwargs):
+        seen.append(extracted_tables[0][1])
         return _parsed((0, "Математика", "every"))
 
-    monkeypatch.setattr(schedule_router, "parse_schedule_text", fake)
+    _patch_llm(monkeypatch, fake)
 
     csv_text = (
         "День;Время;Предмет;Аудитория\n"
@@ -871,17 +941,11 @@ def test_draft_detects_csv_by_mime_when_filename_has_no_extension(
     _create_group(client, 1001)
     seen: list[str] = []
 
-    def fake(
-        raw_text,
-        known_subjects=None,
-        schedule_mode="weekly",
-        client=None,
-        fixed_weekday=None,
-    ):
-        seen.append(raw_text)
+    def fake(*, extracted_tables=None, **kwargs):
+        seen.append(extracted_tables[0][1])
         return _parsed((1, "Физика", "every"))
 
-    monkeypatch.setattr(schedule_router, "parse_schedule_text", fake)
+    _patch_llm(monkeypatch, fake)
 
     response = _draft(
         client,
@@ -900,17 +964,11 @@ def test_draft_from_xlsx_with_merged_cells(client, monkeypatch) -> None:
     _create_group(client, 1001)
     seen: list[str] = []
 
-    def fake(
-        raw_text,
-        known_subjects=None,
-        schedule_mode="weekly",
-        client=None,
-        fixed_weekday=None,
-    ):
-        seen.append(raw_text)
+    def fake(*, extracted_tables=None, **kwargs):
+        seen.append(extracted_tables[0][1])
         return _parsed((0, "Математика", "every"))
 
-    monkeypatch.setattr(schedule_router, "parse_schedule_text", fake)
+    _patch_llm(monkeypatch, fake)
 
     data = _make_xlsx(
         [
@@ -977,10 +1035,9 @@ def test_draft_group_scope_is_owner_only_and_llm_errors_map_to_5xx(
 
     assert _draft(client, MEMBER_TG_ID, raw_text="пн математика").status_code == 403
     # В свою личную область готовить импорт можно.
-    monkeypatch.setattr(
-        schedule_router,
-        "parse_schedule_text",
-        lambda *args, **kwargs: _parsed((0, "Математика", "every")),
+    _patch_llm(
+        monkeypatch,
+        lambda **kwargs: _parsed((0, "Математика", "every")),
     )
     assert (
         _draft(client, MEMBER_TG_ID, raw_text="пн математика", scope="personal").status_code
@@ -990,14 +1047,181 @@ def test_draft_group_scope_is_owner_only_and_llm_errors_map_to_5xx(
     def unavailable(*args, **kwargs):
         raise LLMUnavailableError("boom")
 
-    monkeypatch.setattr(schedule_router, "parse_schedule_text", unavailable)
+    _patch_llm(monkeypatch, unavailable)
     assert _draft(client, 1001, raw_text="пн математика").status_code == 503
 
     def broken(*args, **kwargs):
         raise LLMParsingError("raw", "bad")
 
-    monkeypatch.setattr(schedule_router, "parse_schedule_text", broken)
+    _patch_llm(monkeypatch, broken)
     assert _draft(client, 1001, raw_text="пн математика").status_code == 502
+
+
+def test_draft_with_multiple_files_merges_slots_and_lesson_details(
+    client, monkeypatch
+) -> None:
+    """Шаг 22.1: 2 файла (CSV + фото) — один запрос, один общий список слотов."""
+    _create_group(client, 1001)
+    seen: dict = {}
+
+    def fake(*, raw_text=None, extracted_tables=None, images=None, **kwargs):
+        seen["raw_text"] = raw_text
+        seen["tables"] = list(extracted_tables or [])
+        seen["images"] = list(images or [])
+        return ParsedSchedule(
+            slots=[
+                ParsedScheduleSlot(
+                    weekday=0,
+                    subject="Математика",
+                    week_type="every",
+                    lesson_number=1,
+                    lesson_time="08:00–09:30",
+                    room="305",
+                    teacher="Иванов И. И.",
+                ),
+                ParsedScheduleSlot(
+                    weekday=5,
+                    subject="Физика",
+                    week_type="every",
+                    lesson_number=2,
+                    lesson_time="09:45",
+                ),
+            ]
+        )
+
+    _patch_llm(monkeypatch, fake)
+
+    csv_bytes = "День,Предмет\nПонедельник,Математика\n".encode("utf-8-sig")
+    response = _draft(
+        client,
+        1001,
+        files=[
+            {
+                "file_base64": base64.b64encode(csv_bytes).decode(),
+                "filename": "budni.csv",
+                "mime_type": "text/csv",
+            },
+            {
+                "file_base64": base64.b64encode(_png_bytes()).decode(),
+                "filename": "subbota.png",
+            },
+        ],
+    )
+
+    assert response.status_code == 200, response.text
+    # Оба файла дошли до LLM вместе: таблица текстом, фото готовым JPEG.
+    assert len(seen["tables"]) == 1
+    assert seen["tables"][0][0] == "budni.csv"
+    assert "Понедельник | Математика" in seen["tables"][0][1]
+    assert len(seen["images"]) == 1
+    assert seen["images"][0][1] == "image/jpeg"
+
+    body = response.json()
+    assert [
+        (
+            slot["weekday"],
+            slot["subject"],
+            slot["lesson_number"],
+            slot["lesson_time"],
+            slot["room"],
+            slot["teacher"],
+        )
+        for slot in body["slots"]
+    ] == [
+        (0, "Математика", 1, "08:00–09:30", "305", "Иванов И. И."),
+        (5, "Физика", 2, "09:45", None, None),
+    ]
+    assert body["new_subjects"] == ["Математика", "Физика"]
+
+
+def test_draft_rejects_too_many_files_and_oversized_file(client) -> None:
+    """Лимиты мультифайлового черновика: >10 файлов — 400, >10 МБ — 413."""
+    _create_group(client, 1001)
+
+    csv_base64 = base64.b64encode("a,b\n1,2\n".encode("utf-8")).decode()
+    too_many = _draft(
+        client,
+        1001,
+        files=[
+            {"file_base64": csv_base64, "filename": f"part{i}.csv"}
+            for i in range(schedule_router.MAX_SCHEDULE_DRAFT_FILES + 1)
+        ],
+    )
+    assert too_many.status_code == 400, too_many.text
+
+    oversized = _draft(
+        client,
+        1001,
+        files=[
+            {
+                "file_base64": base64.b64encode(
+                    b"a" * (schedule_router.MAX_SCHEDULE_FILE_BYTES + 1)
+                ).decode(),
+                "filename": "big.csv",
+                "mime_type": "text/csv",
+            }
+        ],
+    )
+    assert oversized.status_code == 413, oversized.text
+
+
+def test_bulk_and_list_keep_duplicate_subjects_with_lesson_details(client) -> None:
+    """Шаг 22.1: bulk сохраняет две пары одного предмета в день и их детали."""
+    _create_group(client, 1001)
+
+    saved = _bulk(
+        client,
+        1001,
+        [
+            {
+                "weekday": 0,
+                "subject": "Математика",
+                "lesson_number": 2,
+                "lesson_time": "09:45–11:15",
+                "room": "305",
+                "teacher": "Иванов И. И.",
+            },
+            {
+                "weekday": 0,
+                "subject": "Математика",
+                "lesson_number": 1,
+                "lesson_time": "08:00–09:30",
+                "room": "101",
+            },
+            {"weekday": 0, "subject": "Физика"},
+        ],
+        replace=True,
+    )
+
+    assert saved.status_code == 200, saved.text
+    expected = [
+        ("Математика", 1, "08:00–09:30", "101", None),
+        ("Математика", 2, "09:45–11:15", "305", "Иванов И. И."),
+        ("Физика", None, None, None, None),
+    ]
+    assert [
+        (
+            slot["subject"],
+            slot["lesson_number"],
+            slot["lesson_time"],
+            slot["room"],
+            slot["teacher"],
+        )
+        for slot in saved.json()
+    ] == expected
+
+    listed = _scoped_list(client, 1001, "group")
+    assert listed.status_code == 200, listed.text
+    assert [
+        (
+            slot["subject"],
+            slot["lesson_number"],
+            slot["lesson_time"],
+            slot["room"],
+            slot["teacher"],
+        )
+        for slot in listed.json()
+    ] == expected
 
 
 def test_bulk_appends_or_replaces_only_its_own_scope(client) -> None:

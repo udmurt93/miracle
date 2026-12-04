@@ -38,54 +38,39 @@ def test_unique_constraints() -> None:
     assert frozenset({"invite_code"}) in _unique_column_sets("groups")
     assert frozenset({"telegram_user_id"}) in _unique_column_sets("users")
     assert frozenset({"group_id", "name"}) in _unique_column_sets("subjects")
-    # У schedule_entries уникальность теперь живёт в ЧАСТИЧНЫХ индексах
-    # (см. test_schedule_entry_partial_unique_indexes), а не в UniqueConstraint:
-    # обычный UNIQUE не различает NULL и потому не защитил бы общие слоты.
+    # У schedule_entries уникальности нет вовсе: в один день может стоять
+    # несколько пар одного предмета (Шаг 22.1).
     assert _unique_column_sets("schedule_entries") == set()
     assert frozenset({"homework_item_id", "user_id"}) in _unique_column_sets(
         "completions"
     )
 
 
-def test_schedule_entry_partial_unique_indexes() -> None:
+def test_schedule_entry_has_no_unique_slot_indexes() -> None:
+    """Шаг 22.1: уникальности по слоту больше нет — в день бывает 2 пары.
+
+    Два частичных UNIQUE-индекса (общая и личная область) запрещали второй
+    слот того же предмета в тот же день. В вузе это нормальное расписание,
+    поэтому ограничение снято совсем, а не «ослаблено».
+    """
     table = Base.metadata.tables["schedule_entries"]
-    indexes = {index.name: index for index in table.indexes}
 
-    assert set(indexes) == {
-        "uq_schedule_entries_group_slot",
-        "uq_schedule_entries_personal_slot",
-    }
+    assert table.indexes == set()
+    assert _unique_column_sets("schedule_entries") == set()
 
-    group_slot = indexes["uq_schedule_entries_group_slot"]
-    assert group_slot.unique is True
-    assert [column.name for column in group_slot.columns] == [
-        "group_id",
-        "weekday",
-        "subject_id",
-        "week_type",
-    ]
-    # Частичность обязательна в ОБОИХ диалектах: тесты идут на SQLite, а
-    # боевая БД — PostgreSQL, и правило уникальности должно совпадать.
-    assert str(group_slot.dialect_options["postgresql"]["where"]) == "user_id IS NULL"
-    assert str(group_slot.dialect_options["sqlite"]["where"]) == "user_id IS NULL"
 
-    personal_slot = indexes["uq_schedule_entries_personal_slot"]
-    assert personal_slot.unique is True
-    assert [column.name for column in personal_slot.columns] == [
-        "group_id",
-        "user_id",
-        "weekday",
-        "subject_id",
-        "week_type",
-    ]
-    assert (
-        str(personal_slot.dialect_options["postgresql"]["where"])
-        == "user_id IS NOT NULL"
-    )
-    assert (
-        str(personal_slot.dialect_options["sqlite"]["where"])
-        == "user_id IS NOT NULL"
-    )
+def test_schedule_entry_lesson_details_columns() -> None:
+    """Шаг 22.1: номер пары, время, аудитория и преподаватель — nullable."""
+    schedule_entries = Base.metadata.tables["schedule_entries"]
+
+    assert schedule_entries.c.lesson_number.nullable is True
+    assert schedule_entries.c.lesson_number.type.python_type is int
+    assert schedule_entries.c.lesson_time.nullable is True
+    assert schedule_entries.c.lesson_time.type.length == 50
+    assert schedule_entries.c.room.nullable is True
+    assert schedule_entries.c.room.type.length == 100
+    assert schedule_entries.c.teacher.nullable is True
+    assert schedule_entries.c.teacher.type.length == 150
 
 
 def test_schedule_entry_user_id_and_homework_deadline_flag() -> None:

@@ -965,6 +965,7 @@ def _build_schedule_prompt(
     known_subjects: list[str],
     schedule_mode: str,
     fixed_weekday: int | None = None,
+    multiple_sources: bool = False,
 ) -> str:
     """Системный промпт разбора расписания (текст, таблица или фото).
 
@@ -972,6 +973,10 @@ def _build_schedule_prompt(
     знает, какой это день, и просит модель извлечь ВСЕ предметы из сообщения
     без поиска названия дня. День недели всё равно выставляется кодом после
     разбора (`_normalize_parsed_schedule`), чтобы модель не «придумала» другой.
+
+    `multiple_sources` (Шаг 22.1) — в одном запросе несколько частей ОДНОГО
+    расписания (фото будней и субботы, чётная/нечётная неделя, таблица + фото).
+    Модель должна объединить их в один список, а не разбирать по отдельности.
     """
     subjects_text = ", ".join(known_subjects) if known_subjects else "(список пуст)"
     if schedule_mode == SCHEDULE_MODE_BIWEEKLY:
@@ -1002,23 +1007,53 @@ def _build_schedule_prompt(
             "пометки — 'every'. Не добавляй дни и пары, которых нет во входе. "
         )
 
+    sources_rule = ""
+    if multiple_sources:
+        sources_rule = (
+            "ВХОД СОСТОИТ ИЗ НЕСКОЛЬКИХ ЧАСТЕЙ ОДНОГО РАСПИСАНИЯ (несколько "
+            "файлов/фото: разные дни, разные листы, будни и суббота, чётная и "
+            "нечётная недели). Разбери ВСЕ части и ОБЪЕДИНИ результат в ОДИН "
+            "общий список slots. Не возвращай отдельные списки по частям и не "
+            "теряй слоты из второй и следующих частей. "
+        )
+
     return (
         "Ты помощник, который извлекает расписание занятий из текста, таблицы "
-        "или изображения и возвращает список пар. Для каждой пары нужны три "
-        "поля. weekday — день недели числом: 0 = понедельник, 1 = вторник, "
+        "или изображения и возвращает список пар. "
+        "Это ПОЛНОЦЕННОЕ университетское расписание, а не список уникальных "
+        "предметов: если один и тот же предмет стоит в один день дважды "
+        "(1-я и 2-я пара, лекция и практика, разные подгруппы), верни "
+        "ОТДЕЛЬНЫЙ слот на КАЖДУЮ пару. Никогда не склеивай две пары одного "
+        "предмета в один слот и не выбрасывай «повтор»: в вузе две пары "
+        "одного предмета в день — норма. "
+        "Поля каждой пары: "
+        "weekday — день недели числом: 0 = понедельник, 1 = вторник, "
         "2 = среда, 3 = четверг, 4 = пятница, 5 = суббота, 6 = воскресенье "
-        "(название дня в ответ не переноси, только число). subject — название "
-        "предмета в каноническом написании (первая буква заглавная). "
+        "(название дня в ответ не переноси, только число). "
+        "subject — название предмета в каноническом написании (первая буква "
+        "заглавная). "
         "week_type — на какой неделе проходит пара: 'every' — каждую неделю; "
         "'odd' — только нечётная неделя (во входе может называться 'нечётная', "
         "'первая', 'верхняя', 'числитель'); 'even' — только чётная ('чётная', "
         "'вторая', 'нижняя', 'знаменатель'). "
+        "lesson_number — номер пары в дне целым числом (1, 2, 3…), если он "
+        "явно указан во входе (колонка «№», «пара», «1 пара»). "
+        "lesson_time — время начала или интервал пары строкой, как во входе, "
+        "например '08:00' или '08:00–09:30'. "
+        "room — аудитория/кабинет ('305', 'ауд. 12', 'online'). "
+        "teacher — преподаватель (фамилия и инициалы), если указан. "
+        "СТРОГОЕ ПРАВИЛО: lesson_number, lesson_time, room и teacher заполняй "
+        "ТОЛЬКО если эти данные ЯВНО присутствуют в тексте, таблице или на "
+        "фото. НИКОГДА не выдумывай время, номера пар, аудитории и фамилии, "
+        "не угадывай их по типу предмета и не восстанавливай по порядку строк. "
+        "Если данных нет — верни null (или не указывай поле). "
         f"Вот список предметов этой группы: {subjects_text}. "
         "Список — подсказка ТОЛЬКО про написание уже существующего предмета "
         "ТОЙ ЖЕ общности: не сужай предмет до вузовской специализации "
         "('матан' — это 'Математика', а не 'Математический анализ') и не "
         "объединяй разные предметы. Если предмета в списке нет — это "
         "нормально, верни его в разумной короткой форме. "
+        f"{sources_rule}"
         f"{day_rule}"
         f"{mode_rule} "
         "Не выдумывай пары: бери только то, что есть во входе. Если во входе "
@@ -1030,8 +1065,17 @@ def _build_schedule_prompt(
 SCHEDULE_IMAGE_INSTRUCTION = (
     "Распознай расписание занятий на этом изображении (фотография доски, "
     "скриншот таблицы или снимок расписания) и верни слоты расписания: день "
-    "недели, предмет и тип недели. Если на изображении нет расписания или не "
-    "видно ни одного предмета — верни пустой список slots=[]."
+    "недели, предмет, тип недели, а также номер пары, время, аудиторию и "
+    "преподавателя — но только те, что реально видны на изображении. Если "
+    "на изображении нет расписания или не видно ни одного предмета — верни "
+    "пустой список slots=[]."
+)
+
+# Дописывается к запросу, когда частей несколько: модель видит общий промпт,
+# но напоминание про объединение лишним не бывает.
+SCHEDULE_MULTI_SOURCE_INSTRUCTION = (
+    "Выше и ниже — части ОДНОГО расписания. Разбери все части и верни один "
+    "общий список slots без потерь."
 )
 
 
@@ -1046,6 +1090,45 @@ def _canonical_subject(name: str) -> str:
     if not trimmed:
         return ""
     return trimmed[0].upper() + trimmed[1:]
+
+
+# Тире в строке времени: любое типографское приводим к короткому «–», а
+# пробелы вокруг него убираем — иначе сортировка по lesson_time сравнивала бы
+# "08:00 - 09:30" и "08:00–09:30" как разные строки.
+_LESSON_TIME_DASH = re.compile(r"\s*[-\u2012\u2013\u2014\u2212]\s*")
+
+
+def _clean_slot_text(value: str | None) -> str | None:
+    """Строковая деталь слота: trim, схлопнутые пробелы, пустое → None.
+
+    Модель часто возвращает `""` вместо `null`; в БД и API пустая строка
+    отличалась бы от NULL и ломала сортировку по времени.
+    """
+    if value is None:
+        return None
+    cleaned = " ".join(str(value).split())
+    return cleaned or None
+
+
+def _normalize_lesson_time(value: str | None) -> str | None:
+    """Время пары: строка без лишних пробелов, тире — единое короткое."""
+    cleaned = _clean_slot_text(value)
+    if cleaned is None:
+        return None
+    return _LESSON_TIME_DASH.sub("–", cleaned)
+
+
+def _normalize_lesson_number(value: int | None) -> int | None:
+    """Номер пары 1..20 или None: вне диапазона — считаем, что данных нет."""
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return None
+    if 1 <= number <= 20:
+        return number
+    return None
 
 
 def _normalize_parsed_schedule(
@@ -1063,11 +1146,17 @@ def _normalize_parsed_schedule(
       не должна перенести пару на другой день;
     - в режиме `weekly` week_type принудительно становится 'every': иначе
       бэкенд 13.2 всё равно ответит 400 на odd/even, и весь импорт упадёт;
-    - полные дубликаты (weekday, предмет, week_type) схлопываются с
-      сохранением порядка первых вхождений.
+    - детали пары (Шаг 22.1) чистятся: пустые строки → None, номер вне 1..20
+      → None, тире в времени нормализуется;
+    - дедупликация — ТОЛЬКО точные накладки: два перекрывающихся скриншота
+      одного и того же дня дают один слот. Если у слотов нет ни номера, ни
+      времени, они неотличимы от двух разных пар, поэтому НЕ схлопываются:
+      «Математика, Математика» в один день — это две пары.
     """
     slots: list[ParsedScheduleSlot] = []
-    seen: set[tuple[int, str, str]] = set()
+    # Ключ точной накладки → уже добавленный слот (нужен, чтобы добрать
+    # непустые room/teacher из дубля).
+    seen: dict[tuple, ParsedScheduleSlot] = {}
 
     forced_weekday = (
         fixed_weekday
@@ -1090,17 +1179,161 @@ def _normalize_parsed_schedule(
         if schedule_mode == SCHEDULE_MODE_WEEKLY:
             week_type = WEEK_TYPE_EVERY
 
-        key = (weekday, subject, week_type)
-        if key in seen:
-            continue
-        seen.add(key)
-        slots.append(
-            ParsedScheduleSlot(
-                weekday=weekday, subject=subject, week_type=week_type
+        lesson_number = _normalize_lesson_number(slot.lesson_number)
+        lesson_time = _normalize_lesson_time(slot.lesson_time)
+        room = _clean_slot_text(slot.room)
+        teacher = _clean_slot_text(slot.teacher)
+
+        if lesson_number is None and lesson_time is None:
+            # Нечем отличить две пары одного предмета в один день — значит
+            # это и есть две пары. Дубликаты не схлопываем.
+            slots.append(
+                ParsedScheduleSlot(
+                    weekday=weekday,
+                    subject=subject,
+                    week_type=week_type,
+                    lesson_number=lesson_number,
+                    lesson_time=lesson_time,
+                    room=room,
+                    teacher=teacher,
+                )
             )
+            continue
+
+        key = (
+            weekday,
+            week_type,
+            lesson_number,
+            lesson_time,
+            subject.casefold(),
         )
+        existing = seen.get(key)
+        if existing is not None:
+            # Точная накладка (один и тот же слот с двух фото): оставляем
+            # первый, но добираем детали, которых в нём не было.
+            if existing.room is None and room:
+                existing.room = room
+            if existing.teacher is None and teacher:
+                existing.teacher = teacher
+            continue
+
+        entry = ParsedScheduleSlot(
+            weekday=weekday,
+            subject=subject,
+            week_type=week_type,
+            lesson_number=lesson_number,
+            lesson_time=lesson_time,
+            room=room,
+            teacher=teacher,
+        )
+        seen[key] = entry
+        slots.append(entry)
 
     return ParsedSchedule(slots=slots)
+
+
+def _limit_sources_text(text: str) -> str:
+    """Общий лимит текста нескольких источников (Шаг 22.1).
+
+    Один файл ограничивается в `_limit_table_text`; здесь тот же предел
+    применяется к СУММЕ текста и таблиц в одном запросе, иначе 10 файлов
+    по 30 000 символов раздуют промпт сверх лимитов модели.
+    """
+    if len(text) <= MAX_TABLE_TEXT_LENGTH:
+        return text
+    logger.warning(
+        "Schedule sources text truncated: %s -> %s characters",
+        len(text),
+        MAX_TABLE_TEXT_LENGTH,
+    )
+    return text[:MAX_TABLE_TEXT_LENGTH]
+
+
+def parse_schedule_sources(
+    *,
+    raw_text: str | None = None,
+    extracted_tables: list[tuple[str, str]] | None = None,
+    images: list[tuple[bytes, str]] | None = None,
+    known_subjects: list[str] | None = None,
+    schedule_mode: str = SCHEDULE_MODE_WEEKLY,
+    client: genai.Client | None = None,
+    model: str | None = None,
+    fixed_weekday: int | None = None,
+) -> ParsedSchedule:
+    """Разобрать расписание из нескольких источников ОДНИМ запросом к LLM.
+
+    `raw_text` — свободный текст или текст таблицы, `extracted_tables` —
+    готовые тексты файлов (filename, text), `images` — уже подготовленные
+    через `_prepare_image_for_llm` изображения (bytes, mime).
+
+    Все текстовые части склеиваются с заголовком `--- Файл: <filename> ---`,
+    изображения идут отдельными частями того же запроса: модель видит ОДНО
+    расписание, разложенное по частям, и возвращает единый список слотов.
+
+    Пустой вход (ни текста, ни картинок) — пустой результат без вызова LLM.
+    Неподдерживаемый mime/пустые байты картинки — `ValueError` (роутер
+    переводит в 400) ещё до платного запроса.
+    """
+    text_parts: list[str] = []
+    if raw_text and raw_text.strip():
+        text_parts.append(raw_text.strip())
+    for filename, table_text in extracted_tables or []:
+        if not (table_text or "").strip():
+            continue
+        title = (filename or "").strip() or "таблица"
+        text_parts.append(f"--- Файл: {title} ---\n{table_text.strip()}")
+
+    combined_text = _limit_sources_text("\n\n".join(text_parts))
+
+    prepared_images: list[tuple[bytes, str]] = []
+    for image_bytes, mime_type in images or []:
+        normalized_mime = (mime_type or "").strip().lower()
+        if normalized_mime not in SUPPORTED_IMAGE_MIME_TYPES:
+            raise ValueError(f"Unsupported image mime type: {mime_type!r}")
+        if not image_bytes:
+            raise ValueError("Image data is empty")
+        prepared_images.append((image_bytes, normalized_mime))
+
+    if not combined_text and not prepared_images:
+        return ParsedSchedule(slots=[])
+
+    multiple_sources = len(text_parts) + len(prepared_images) > 1
+    system_instruction = _build_schedule_prompt(
+        known_subjects or [],
+        schedule_mode,
+        fixed_weekday=fixed_weekday,
+        multiple_sources=multiple_sources,
+    )
+
+    if prepared_images:
+        intro = combined_text or SCHEDULE_IMAGE_INSTRUCTION
+        if multiple_sources:
+            intro = f"{intro}\n\n{SCHEDULE_MULTI_SOURCE_INSTRUCTION}"
+        contents = [
+            intro,
+            *(
+                types.Part.from_bytes(data=data, mime_type=mime)
+                for data, mime in prepared_images
+            ),
+        ]
+    else:
+        # Текст без картинок уходит строкой, как раньше: контракт
+        # `parse_schedule_text` не меняется.
+        contents = combined_text
+
+    if client is None:
+        client = get_llm_client()
+
+    parsed = _call_llm_and_parse(
+        client,
+        contents=contents,
+        system_instruction=system_instruction,
+        response_schema=ParsedSchedule,
+        model=model,
+    )
+    return _normalize_parsed_schedule(
+        parsed, schedule_mode, fixed_weekday=fixed_weekday
+    )
 
 
 def parse_schedule_text(
@@ -1113,6 +1346,9 @@ def parse_schedule_text(
 ) -> ParsedSchedule:
     """Разобрать расписание из свободного текста или текста таблицы.
 
+    Тонкая обёртка над `parse_schedule_sources` (Шаг 22.1): один источник —
+    тот же промпт и тот же разбор, что и у мультифайлового импорта.
+
     Пустой текст — пустой результат без вызова LLM: просить модель разобрать
     ничего не значит, а платный вызов тратится.
 
@@ -1120,23 +1356,13 @@ def parse_schedule_text(
     все извлечённые предметы получают этот день недели (промпт просит модель
     вернуть его же, а нормализация выставляет день кодом).
     """
-    if not raw_text or not raw_text.strip():
-        return ParsedSchedule(slots=[])
-
-    if client is None:
-        client = get_llm_client()
-
-    parsed = _call_llm_and_parse(
-        client,
-        contents=raw_text,
-        system_instruction=_build_schedule_prompt(
-            known_subjects or [], schedule_mode, fixed_weekday=fixed_weekday
-        ),
-        response_schema=ParsedSchedule,
+    return parse_schedule_sources(
+        raw_text=raw_text,
+        known_subjects=known_subjects,
+        schedule_mode=schedule_mode,
+        client=client,
         model=model,
-    )
-    return _normalize_parsed_schedule(
-        parsed, schedule_mode, fixed_weekday=fixed_weekday
+        fixed_weekday=fixed_weekday,
     )
 
 
@@ -1243,6 +1469,7 @@ def parse_schedule_image(
     schedule_mode: str = SCHEDULE_MODE_WEEKLY,
     client: genai.Client | None = None,
     model: str | None = None,
+    fixed_weekday: int | None = None,
 ) -> ParsedSchedule:
     """Распознать расписание на фото/скриншоте.
 
@@ -1252,6 +1479,10 @@ def parse_schedule_image(
 
     Перед отправкой изображение нормализуется (`_prepare_image_for_llm`):
     ориентация по EXIF, уменьшение до 1800 px, RGB-JPEG для PNG/CMYK.
+
+    Шаг 22.1: это тонкая обёртка над `parse_schedule_sources` — одиночное
+    фото разбирается тем же промптом и тем же путём, что и мультифайловый
+    импорт.
     """
     normalized_mime = (mime_type or "").strip().lower()
     if normalized_mime not in SUPPORTED_IMAGE_MIME_TYPES:
@@ -1263,23 +1494,14 @@ def parse_schedule_image(
         image_bytes, normalized_mime
     )
 
-    if client is None:
-        client = get_llm_client()
-
-    contents = [
-        SCHEDULE_IMAGE_INSTRUCTION,
-        types.Part.from_bytes(data=image_bytes, mime_type=normalized_mime),
-    ]
-    parsed = _call_llm_and_parse(
-        client,
-        contents=contents,
-        system_instruction=_build_schedule_prompt(
-            known_subjects or [], schedule_mode
-        ),
-        response_schema=ParsedSchedule,
+    return parse_schedule_sources(
+        images=[(image_bytes, normalized_mime)],
+        known_subjects=known_subjects,
+        schedule_mode=schedule_mode,
+        client=client,
         model=model,
+        fixed_weekday=fixed_weekday,
     )
-    return _normalize_parsed_schedule(parsed, schedule_mode)
 
 
 # --- Чтение таблиц: CSV и XLSX --------------------------------------------
