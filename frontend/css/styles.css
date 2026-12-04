@@ -588,6 +588,12 @@ a:focus-visible {
   box-shadow: var(--shadow-pill);
 }
 
+/* Недоступный вариант области (нет права публикации) — приглушённый. */
+.pill:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
 .chip-row {
   display: flex;
   gap: 8px;
@@ -728,6 +734,85 @@ a:focus-visible {
   gap: 3px;
   color: var(--muted);
   font-weight: 500;
+}
+
+/* --- Личные задания (Шаг 23.2) --- */
+
+.personal-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 8px;
+  border: 1px solid var(--divider);
+  border-radius: 999px;
+  color: var(--muted);
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+
+.personal-badge--compact {
+  padding: 2px 5px;
+}
+
+.personal-badge-icon {
+  display: inline-flex;
+  align-items: center;
+}
+
+.scope-block {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  margin-bottom: 12px;
+}
+
+.scope-hint {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+/* Ряд действий карточки задания: изменить/удалить. */
+.task-actions {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 14px;
+}
+
+.task-action-btn {
+  flex: 1;
+  gap: 7px;
+}
+
+.modal-title--with-badge {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+}
+
+.modal-title-text {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.modal-footer--split {
+  display: flex;
+  gap: 10px;
+}
+
+.modal-footer--split > * {
+  flex: 1;
+}
+
+.deadline-block {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
 }
 
 .task-chevron {
@@ -1579,11 +1664,19 @@ a:focus-visible {
 }
 
 .result-title {
+  display: flex;
+  align-items: center;
+  gap: 7px;
   overflow: hidden;
   font-size: 14px;
   font-weight: 600;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.result-title > span:first-child {
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .result-subtitle {

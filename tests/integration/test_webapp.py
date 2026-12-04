@@ -223,3 +223,144 @@ def test_styles_css_braces_are_balanced(client, webapp_env) -> None:
     assert ".pill-switch--periods" in css
     assert ".pair-number" in css
     assert ".file-chip" in css
+
+
+# --- Шаг 23.2: личные ДЗ, правка, удаление и вложения в Mini App ---
+
+
+def test_api_client_has_personal_homework_methods(client, webapp_env) -> None:
+    """API-клиент Mini App знает область, правку, удаление и вложения."""
+    response = client.get("/app/js/api.js")
+    assert response.status_code == 200
+    text = response.text
+
+    assert "export function getHomework(" in text
+    assert "export function updateHomework(" in text
+    assert "export function deleteHomework(" in text
+    assert "export function deleteAttachment(" in text
+    assert "export function draftHomework(rawText, scope = 'group')" in text
+    assert "scope," in text
+
+
+def test_add_sheet_has_scope_switch(client, webapp_env) -> None:
+    """Шторка добавления: выбор «Для группы | Для себя» и подсказка без прав."""
+    response = client.get("/app/js/views/add_sheet.js")
+    assert response.status_code == 200
+    text = response.text
+
+    assert "canPostHomework" in text
+    assert "SCOPE_GROUP" in text
+    assert "SCOPE_PERSONAL" in text
+    assert "Для группы" in text
+    assert "Для себя" in text
+    assert "задание сохранится как личное" in text
+    # Область уходит и в черновик, и в сохранение.
+    assert "draftHomework(text, state.scope)" in text
+    assert "scope: state.scope" in text
+
+
+def test_home_view_has_personal_filter_and_badge(client, webapp_env) -> None:
+    response = client.get("/app/js/views/home.js")
+    assert response.status_code == 200
+    text = response.text
+
+    assert "FILTER_PERSONAL" in text
+    assert "personalBadge" in text
+    assert "Личные" in text
+
+
+def test_task_modal_has_edit_delete_and_attachment_management(
+    client, webapp_env
+) -> None:
+    """Карточка задания: правка, удаление с подтверждением, вложения."""
+    response = client.get("/app/js/views/task_modal.js")
+    assert response.status_code == 200
+    text = response.text
+
+    # Режим правки и PATCH.
+    assert "editPayload" in text
+    assert "updateHomework" in text
+    assert "Редактирование" in text
+    assert "Задание обновлено" in text
+
+    # Удаление с подтверждением и очисткой blobUrl.
+    assert "deleteHomework" in text
+    assert "Удалить задание?" in text
+    assert "Все прикреплённые файлы также будут удалены" in text
+    assert "revokeObjectURL" in text
+    assert "Задание удалено" in text
+
+    # Управление вложениями: удаление по одному и добавление с лимитом.
+    assert "deleteAttachment" in text
+    assert "addAttachment" in text
+    assert "MAX_FILES" in text
+    assert "personalBadge" in text
+
+
+def test_styles_have_personal_badge_and_actions(client, webapp_env) -> None:
+    css = (FRONTEND_DIR / "css" / "styles.css").read_text(encoding="utf-8")
+
+    assert ".personal-badge" in css
+    assert ".personal-badge--compact" in css
+    assert ".scope-hint" in css
+    assert ".task-actions" in css
+    assert ".modal-footer--split" in css
+
+
+def test_dev_bearer_creates_edits_and_deletes_personal_homework(
+    client, webapp_env, monkeypatch
+) -> None:
+    """Сквозной Bearer-сценарий: личное ДЗ → PATCH → DELETE.
+
+    LLM не вызывается: подтверждение (`POST /homework`) сохраняет готовые
+    поля. `telegram_user_id` не передаётся — личность определяется токеном.
+    """
+    monkeypatch.setenv("WEBAPP_DEV_MODE", "true")
+    get_settings.cache_clear()
+
+    auth = client.post(
+        "/auth/dev", json={"telegram_user_id": 2302, "username": "hw-dev"}
+    )
+    assert auth.status_code == 200, auth.text
+    headers = {"Authorization": f"Bearer {auth.json()['access_token']}"}
+
+    created_group = client.post(
+        "/groups", headers=headers, json={"full_name": "HW Dev"}
+    )
+    assert created_group.status_code == 200, created_group.text
+
+    created = client.post(
+        "/homework",
+        headers=headers,
+        json={
+            "raw_text": "матан №5",
+            "subject": "Математика",
+            "description": "№5, стр. 12",
+            "deadline": "2026-12-15",
+            "scope": "personal",
+        },
+    )
+    assert created.status_code == 200, created.text
+    item = created.json()
+    assert item["is_personal"] is True
+    assert item["can_edit"] is True
+
+    personal = client.get("/homework", headers=headers, params={"scope": "personal"})
+    assert personal.status_code == 200, personal.text
+    assert [entry["id"] for entry in personal.json()] == [item["id"]]
+
+    updated = client.patch(
+        f"/homework/{item['id']}",
+        headers=headers,
+        json={"description": "№5, стр. 12–14", "deadline": None},
+    )
+    assert updated.status_code == 200, updated.text
+    updated_item = updated.json()
+    assert updated_item["description"] == "№5, стр. 12–14"
+    assert updated_item["deadline"] is None
+
+    deleted = client.delete(f"/homework/{item['id']}", headers=headers)
+    assert deleted.status_code == 204
+
+    missing = client.get(f"/homework/{item['id']}", headers=headers)
+    assert missing.status_code == 404

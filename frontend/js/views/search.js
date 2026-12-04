@@ -4,7 +4,7 @@
  */
 
 import * as icons from '../icons.js';
-import { el, icon, skeletonList } from '../ui.js';
+import { el, icon, personalBadge, skeletonList } from '../ui.js';
 
 const WEEKDAYS = [
   'Понедельник',
@@ -30,7 +30,12 @@ function taskRow(item, ctx) {
     el(
       'div',
       { class: 'result-body' },
-      el('div', { class: 'result-title', text: item.subject || 'Без предмета' }),
+      el(
+        'div',
+        { class: 'result-title' },
+        el('span', { text: item.subject || 'Без предмета' }),
+        personalBadge(item),
+      ),
       el('div', { class: 'result-subtitle', text: item.description || 'Без описания' }),
     ),
     icon(icons.chevron(18)),

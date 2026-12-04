@@ -12,7 +12,7 @@
  */
 
 import * as icons from '../icons.js';
-import { el, fileToBase64, formatBytes, icon, skeletonList } from '../ui.js';
+import { el, fileToBase64, formatBytes, icon, personalBadge, skeletonList } from '../ui.js';
 
 const WEEKDAYS_FULL = [
   'Понедельник',
@@ -320,6 +320,8 @@ function homeworkRow(item, ctx, rerender, { compact = false } = {}) {
     },
     checkbox,
     el('span', { class: 'sched-hw-text', text: item.description || 'Без описания' }),
+    // Личное задание в компактной строке расписания — только замок (Шаг 23.2).
+    personalBadge(item, { compact: true }),
   );
 }
 

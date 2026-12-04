@@ -109,6 +109,27 @@ export const info = (size = 18) => svg(
   size,
 );
 
+/** Контурный замок: пометка личного задания (Шаг 23.2). */
+export const lock = (size = 14) => svg(
+  '<rect x="5.5" y="10.5" width="13" height="9" rx="2.2"/>' +
+  '<path d="M8.5 10.5V8a3.5 3.5 0 0 1 7 0v2.5"/>',
+  size,
+);
+
+/** Контурный карандаш: кнопка «Изменить». */
+export const pencil = (size = 20) => svg(
+  '<path d="M4.5 19.5h4l10-10a2.4 2.4 0 0 0-3.4-3.4l-10 10z"/>' +
+  '<path d="M14.5 6.5l3.4 3.4"/>',
+  size,
+);
+
+/** Контурный силуэт пользователя: личная область. */
+export const user = (size = 18) => svg(
+  '<circle cx="12" cy="8.5" r="3.4"/>' +
+  '<path d="M5.5 20c.6-3.8 3-5.8 6.5-5.8s5.9 2 6.5 5.8"/>',
+  size,
+);
+
 export const crown = (size = 14) => svg(
   '<path d="M4 17.5h16l-1.4-8.6-4.1 3.5L12 5.8 8.5 12.4 4.4 8.9z"/>',
   size,

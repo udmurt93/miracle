@@ -10,6 +10,26 @@ import { el, fileToBase64, formatBytes } from '../ui.js';
 
 const MAX_FILES = 5;
 const MAX_FILE_BYTES = 10 * 1024 * 1024;
+const SCOPE_GROUP = 'group';
+const SCOPE_PERSONAL = 'personal';
+
+/**
+ * Есть ли у текущего пользователя право публиковать в группу (Шаг 23.2).
+ *
+ * Источник истины — `can_post` из `GET /groups/me` (лежит в `state.group`).
+ * Если поля нет (старый ответ), смотрим состав участников: право есть
+ * у владельца и у участника с флагом `can_post`.
+ */
+function canPostHomework(ctx) {
+  const group = ctx.state.group || {};
+  if (typeof group.can_post === 'boolean') {
+    return group.can_post;
+  }
+  const myId = ctx.state.myId;
+  const members = Array.isArray(ctx.state.members) ? ctx.state.members : [];
+  const me = members.find((member) => member.telegram_user_id === myId);
+  return Boolean(me && (me.can_post || me.is_owner));
+}
 
 function closeSheet(overlay) {
   overlay.classList.remove('is-open');
@@ -34,6 +54,7 @@ function pills(options, active, onPick) {
 }
 
 export function openAddSheet(ctx) {
+  const canPost = canPostHomework(ctx);
   const state = {
     mode: 'text',
     files: [],
@@ -42,6 +63,8 @@ export function openAddSheet(ctx) {
     manual: false,
     edits: null,
     busy: false,
+    // Без права публикации единственная возможная область — личная.
+    scope: canPost ? SCOPE_GROUP : SCOPE_PERSONAL,
   };
 
   const body = el('div', { class: 'sheet-body' });
@@ -162,6 +185,50 @@ export function openAddSheet(ctx) {
     return el('div', { class: 'files-block' }, input, choose, state.files.length ? list : null);
   };
 
+  const scopeBlock = () => {
+    const options = [
+      { id: SCOPE_GROUP, label: 'Для группы' },
+      { id: SCOPE_PERSONAL, label: 'Для себя' },
+    ];
+    const switchRow = el(
+      'div',
+      { class: 'pill-switch scope-switch', role: 'tablist', 'aria-label': 'Кому видно задание' },
+      ...options.map((option) => {
+        const locked = !canPost && option.id === SCOPE_GROUP;
+        return el('button', {
+          class: `pill${state.scope === option.id ? ' is-active' : ''}`,
+          type: 'button',
+          role: 'tab',
+          disabled: locked,
+          'aria-selected': state.scope === option.id ? 'true' : 'false',
+          text: option.label,
+          onClick: () => {
+            if (locked || state.scope === option.id) {
+              return;
+            }
+            state.scope = option.id;
+            ctx.haptic('selection');
+            render();
+          },
+        });
+      }),
+    );
+
+    return el(
+      'div',
+      { class: 'scope-block' },
+      switchRow,
+      canPost
+        ? null
+        : el('p', {
+            class: 'scope-hint',
+            text:
+              'Публиковать для всей группы могут только участники с правами — ' +
+              'задание сохранится как личное',
+          }),
+    );
+  };
+
   const switchMode = (mode) => {
     state.mode = mode;
     ctx.haptic('selection');
@@ -198,7 +265,7 @@ export function openAddSheet(ctx) {
         recognize.textContent = 'Распознаём…';
         hideError();
         try {
-          state.draft = await ctx.api.draftHomework(text);
+          state.draft = await ctx.api.draftHomework(text, state.scope);
           ctx.haptic('success');
           openPreview(state.draft, false);
         } catch (e) {
@@ -226,6 +293,7 @@ export function openAddSheet(ctx) {
     });
 
     body.replaceChildren(
+      scopeBlock(),
       pills(
         [
           { id: 'text', label: 'Текст' },
@@ -379,7 +447,7 @@ export function openAddSheet(ctx) {
       },
     });
 
-    body.replaceChildren(fields, duplicateBanner, filesBlock(), error);
+    body.replaceChildren(scopeBlock(), fields, duplicateBanner, filesBlock(), error);
     footer.replaceChildren(saveButton, back);
 
     async function save({ forceDuplicate = false } = {}) {
@@ -412,6 +480,9 @@ export function openAddSheet(ctx) {
               ? draft.duplicate_of_id ?? null
               : null,
           attachments,
+          // Область выбирается вверху шторки: групповое задание требует права
+          // публикации, личное сохраняется для одного человека.
+          scope: state.scope,
         };
 
         const saved = await ctx.api.saveHomework(payload);

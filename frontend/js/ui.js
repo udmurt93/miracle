@@ -5,6 +5,8 @@
  * невозможен.
  */
 
+import * as icons from './icons.js';
+
 export function el(tag, props = {}, ...children) {
   const node = document.createElement(tag);
   for (const [key, value] of Object.entries(props || {})) {
@@ -42,6 +44,28 @@ export function clear(node) {
 
 export function icon(html, className = 'icon') {
   return el('span', { class: className, html });
+}
+
+/**
+ * Монохромный бейдж «Личное» для личного задания (Шаг 23.2).
+ *
+ * Контурный замок + текст, без цвета: дизайн-система Mini App монохромная.
+ * Возвращает null для групповых заданий, чтобы вызывающий код мог вставить
+ * результат в список детей без условий.
+ */
+export function personalBadge(item, { compact = false } = {}) {
+  if (!item || item.is_personal !== true) {
+    return null;
+  }
+  return el(
+    'span',
+    {
+      class: `personal-badge${compact ? ' personal-badge--compact' : ''}`,
+      title: 'Личное задание: видно только вам',
+    },
+    el('span', { class: 'personal-badge-icon', html: icons.lock(compact ? 12 : 13) }),
+    compact ? null : el('span', { text: 'Личное' }),
+  );
 }
 
 export function isoToday() {

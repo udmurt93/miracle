@@ -6,10 +6,20 @@
  */
 
 import * as icons from '../icons.js';
-import { deadlineInfo, el, icon, initials, isOverdue, isoToday, skeletonList } from '../ui.js';
+import {
+  deadlineInfo,
+  el,
+  icon,
+  initials,
+  isOverdue,
+  isoToday,
+  personalBadge,
+  skeletonList,
+} from '../ui.js';
 
 const FILTER_ACTIVE = 'active';
 const FILTER_ALL = 'all';
+const FILTER_PERSONAL = 'personal';
 
 function isCompleted(item, myId) {
   return Array.isArray(item.completed_by) && item.completed_by.includes(myId);
@@ -78,6 +88,7 @@ function filterSwitch(ctx, onChange) {
   const options = [
     { id: FILTER_ACTIVE, label: 'Невыполненные' },
     { id: FILTER_ALL, label: 'Все' },
+    { id: FILTER_PERSONAL, label: 'Личные' },
   ];
   return el(
     'div',
@@ -118,6 +129,7 @@ function taskCard(item, ctx, onToggle) {
     'div',
     { class: 'task-meta' },
     el('span', { class: `task-deadline task-deadline--${deadline.tone}`, text: deadline.text }),
+    personalBadge(item),
     attachments
       ? el(
           'span',
@@ -156,18 +168,28 @@ function taskCard(item, ctx, onToggle) {
   );
 }
 
-function emptyState(kind) {
+function emptyState(kind, filter = null) {
   const isArchive = kind === 'archive';
+  const isPersonal = filter === FILTER_PERSONAL;
   return el(
     'div',
     { class: 'empty-state' },
     el('div', { class: 'empty-illustration', html: icons.emptyCat(156) }),
-    el('h2', { class: 'empty-title', text: isArchive ? 'В архиве пусто' : 'Заданий пока нет' }),
+    el('h2', {
+      class: 'empty-title',
+      text: isArchive
+        ? 'В архиве пусто'
+        : isPersonal
+          ? 'Личных заданий нет'
+          : 'Заданий пока нет',
+    }),
     el('p', {
       class: 'empty-text',
       text: isArchive
         ? 'Задания старше 7 дней появятся здесь автоматически.'
-        : 'Добавьте первое задание, и оно появится здесь!',
+        : isPersonal
+          ? 'Задания «Для себя» видны только вам и появятся здесь.'
+          : 'Добавьте первое задание, и оно появится здесь!',
     }),
   );
 }
@@ -211,13 +233,16 @@ function renderContent(container, ctx, items) {
 
   const paint = () => {
     const current = ctx.state.homeFilter || FILTER_ACTIVE;
-    const visible = current === FILTER_ALL
-      ? items
-      : items.filter((item) => !isCompleted(item, ctx.state.myId));
+    let visible = items;
+    if (current === FILTER_ACTIVE) {
+      visible = items.filter((item) => !isCompleted(item, ctx.state.myId));
+    } else if (current === FILTER_PERSONAL) {
+      visible = items.filter((item) => item.is_personal === true);
+    }
     list.replaceChildren(
       ...(visible.length
         ? visible.map((item) => taskCard(item, ctx, () => toggle(item, ctx, paint)))
-        : [emptyState('home')]),
+        : [emptyState('home', current)]),
     );
     bannerSlot.replaceChildren(statusBanner(items, ctx.state.myId));
   };

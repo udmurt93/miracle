@@ -163,11 +163,17 @@ export async function fetchGroupQrBlob() {
 
 /* --- Задания --- */
 
-export function listHomework({ includeArchived = false, sortBy = 'deadline' } = {}) {
+/** Список заданий; scope: "all" | "group" | "personal" (Шаг 23.2). */
+export function listHomework({
+  includeArchived = false,
+  sortBy = 'deadline',
+  scope = null,
+} = {}) {
   return request(
     `/homework${query({
       include_archived: includeArchived ? 'true' : undefined,
       sort_by: sortBy,
+      scope,
     })}`,
   );
 }
@@ -176,15 +182,36 @@ export function searchHomework(q) {
   return request(`/homework/search${query({ q })}`);
 }
 
-export function draftHomework(rawText) {
+/** Черновой разбор текста. scope: "group" (нужно право публикации) | "personal". */
+export function draftHomework(rawText, scope = 'group') {
   return request('/homework/draft', {
     method: 'POST',
-    body: { raw_text: rawText },
+    body: { raw_text: rawText, scope },
   });
 }
 
+/** Сохранение подтверждённого черновика; scope едет в payload от шторки. */
 export function saveHomework(payload) {
   return request('/homework', { method: 'POST', body: payload });
+}
+
+export function getHomework(homeworkId) {
+  return request(`/homework/${homeworkId}`);
+}
+
+/**
+ * Частичное обновление задания. Ключи со значением null отправляются КАК ЕСТЬ:
+ * бэкенд смотрит на факт передачи поля, поэтому `deadline: null` снимает срок.
+ */
+export function updateHomework(homeworkId, payload) {
+  return request(`/homework/${homeworkId}`, {
+    method: 'PATCH',
+    body: payload,
+  });
+}
+
+export function deleteHomework(homeworkId) {
+  return request(`/homework/${homeworkId}`, { method: 'DELETE' });
 }
 
 export function toggleHomework(homeworkId) {
@@ -198,6 +225,10 @@ export function addAttachment(homeworkId, attachment) {
     method: 'POST',
     body: attachment,
   });
+}
+
+export function deleteAttachment(attachmentId) {
+  return request(`/attachments/${attachmentId}`, { method: 'DELETE' });
 }
 
 /* --- Вложения --- */
