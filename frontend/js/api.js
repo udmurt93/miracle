@@ -227,12 +227,59 @@ export function listSchedule(scope = 'effective') {
   return request(`/schedule${query({ scope })}`);
 }
 
-/** Добавить/обновить одну пару. scope: "group" | "personal". */
-export function addScheduleEntry({ weekday, subject, weekType = 'every', scope = 'group' }) {
+/** Добавить/обновить одну пару. scope: "group" | "personal".
+ *
+ * Детали пары (Шаг 22.1) необязательны: номер, время, аудитория,
+ * преподаватель уходят в запрос, только если заданы (null/пустая строка — нет).
+ */
+export function addScheduleEntry({
+  weekday,
+  subject,
+  weekType = 'every',
+  scope = 'group',
+  lessonNumber = null,
+  lessonTime = null,
+  room = null,
+  teacher = null,
+}) {
   return request('/schedule', {
     method: 'POST',
-    body: { weekday, subject, week_type: weekType, scope },
+    body: {
+      scope,
+      ...slotPayload({
+        weekday,
+        subject,
+        week_type: weekType,
+        lesson_number: lessonNumber,
+        lesson_time: lessonTime,
+        room,
+        teacher,
+      }),
+    },
   });
+}
+
+const SLOT_DETAIL_FIELDS = ['lesson_number', 'lesson_time', 'room', 'teacher'];
+
+/**
+ * Слот для API: день/предмет/тип недели + заданные детали пары.
+ *
+ * Пустые детали не отправляются вовсе: бэкенд трактует отсутствие поля как
+ * null, а пустая строка нарисовала бы в карточке пустой разделитель.
+ */
+function slotPayload(slot) {
+  const payload = {
+    weekday: slot.weekday,
+    subject: slot.subject,
+    week_type: slot.week_type || 'every',
+  };
+  for (const field of SLOT_DETAIL_FIELDS) {
+    const value = slot[field];
+    if (value !== undefined && value !== null && value !== '') {
+      payload[field] = value;
+    }
+  }
+  return payload;
 }
 
 export function deleteScheduleEntry({ entryId, scope = 'group' }) {
@@ -264,8 +311,12 @@ export function clearPersonalSchedule() {
 }
 
 /**
- * Черновой разбор расписания из текста или файла. В БД ничего не пишет.
- * Файл едет JSON+base64 (multipart в проекте не подключён).
+ * Черновой разбор расписания из текста и/или файлов. В БД ничего не пишет.
+ *
+ * `files` (Шаг 22.2) — несколько файлов одного расписания: список
+ * `[{ file_base64, filename, mime_type }]`. Одиночные `fileBase64`/
+ * `filename`/`mimeType` оставлены для обратной совместимости. Файлы едут
+ * JSON+base64 (multipart в проекте не подключён).
  */
 export function draftSchedule({
   scope = 'group',
@@ -274,24 +325,34 @@ export function draftSchedule({
   filename = null,
   mimeType = null,
   fixedWeekday = null,
+  files = null,
 }) {
-  return request('/schedule/draft', {
-    method: 'POST',
-    body: {
-      scope,
-      raw_text: rawText,
-      file_base64: fileBase64,
-      filename,
-      mime_type: mimeType,
-      fixed_weekday: fixedWeekday,
-    },
-  });
+  const body = {
+    scope,
+    raw_text: rawText,
+    file_base64: fileBase64,
+    filename,
+    mime_type: mimeType,
+    fixed_weekday: fixedWeekday,
+  };
+  if (Array.isArray(files) && files.length) {
+    body.files = files;
+  }
+  return request('/schedule/draft', { method: 'POST', body });
 }
 
-/** Массовое сохранение пачек слотов; replace=true заменяет выбранную область. */
+/** Массовое сохранение пачек слотов; replace=true заменяет выбранную область.
+ *
+ * Слоты нормализуются, но все заданные детали пары (номер, время, аудитория,
+ * преподаватель) сохраняются: они нужны карточкам Mini App.
+ */
 export function bulkSaveSchedule({ scope = 'group', replace = false, slots = [] }) {
   return request('/schedule/bulk', {
     method: 'POST',
-    body: { scope, replace: Boolean(replace), slots },
+    body: {
+      scope,
+      replace: Boolean(replace),
+      slots: (Array.isArray(slots) ? slots : []).map(slotPayload),
+    },
   });
 }

@@ -12,7 +12,7 @@
  */
 
 import * as icons from '../icons.js';
-import { el, fileToBase64, icon, skeletonList } from '../ui.js';
+import { el, fileToBase64, formatBytes, icon, skeletonList } from '../ui.js';
 
 const WEEKDAYS_FULL = [
   'Понедельник',
@@ -24,9 +24,39 @@ const WEEKDAYS_FULL = [
   'Воскресенье',
 ];
 const WEEKDAYS_SHORT = ['Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб', 'Вс'];
+const MONTHS_SHORT = [
+  'янв',
+  'фев',
+  'мар',
+  'апр',
+  'мая',
+  'июн',
+  'июл',
+  'авг',
+  'сен',
+  'окт',
+  'ноя',
+  'дек',
+];
 const PARITY_LABELS = { odd: 'Нечётная неделя', even: 'Чётная неделя' };
 const MAX_IMPORT_BYTES = 10 * 1024 * 1024;
+const MAX_IMPORT_FILES = 10;
 const IMPORT_EXTENSIONS = ['.jpg', '.jpeg', '.png', '.webp', '.csv', '.xlsx'];
+// Четыре вкладки периода: старый id `week` трактуется как «Эта неделя».
+const PERIODS = ['today', 'tomorrow', 'this_week', 'next_week'];
+const PERIOD_LABELS = {
+  today: 'Сегодня',
+  tomorrow: 'Завтра',
+  this_week: 'Эта неделя',
+  next_week: 'Следующая неделя',
+};
+
+function normalizePeriod(period) {
+  if (period === 'week') {
+    return 'this_week';
+  }
+  return PERIODS.includes(period) ? period : 'today';
+}
 
 /* --- Даты и чётность --- */
 
@@ -77,6 +107,17 @@ function longDate(date) {
   return `${WEEKDAYS_FULL[weekdayIndex(date)]}, ${shortDate(date)}.${date.getFullYear()}`;
 }
 
+/** «7 дек» — реальная дата дня недели в недельной вкладке. */
+function dayDateLabel(date) {
+  return `${date.getDate()} ${MONTHS_SHORT[date.getMonth()]}`;
+}
+
+/** Понедельник выбранной недели: текущей или следующей. */
+function weekMonday(reference, period) {
+  const monday = mondayOf(reference);
+  return period === 'next_week' ? addDays(monday, 7) : monday;
+}
+
 /** Чётность недели целевой даты относительно идущей (по понедельникам). */
 function parityForDate(target, reference, currentParity) {
   if (currentParity !== 'odd' && currentParity !== 'even') {
@@ -93,9 +134,7 @@ function parityForDate(target, reference, currentParity) {
 
 function currentView(ctx) {
   const scope = ctx.state.scheduleScope === 'personal' ? 'personal' : 'group';
-  const period = ['today', 'tomorrow', 'week'].includes(ctx.state.schedulePeriod)
-    ? ctx.state.schedulePeriod
-    : 'today';
+  const period = normalizePeriod(ctx.state.schedulePeriod);
   return { scope, period };
 }
 
@@ -149,28 +188,37 @@ function subjectKey(value) {
 }
 
 /**
- * Разложить задания дня по парам: задание крепится к первой паре с тем же
- * предметом (как в боте), повторная пара не дублирует его.
+ * Разложить задания дня по парам: задание крепится к ПОСЛЕДНЕЙ паре с тем же
+ * предметом (как в боте). Если предмет стоит в дне дважды, ДЗ под первой парой
+ * было бы путаницей, а под каждой — дублем.
  */
 function attachHomework(dayEntries, dayItems) {
+  const lastIndex = new Map();
+  dayEntries.forEach((entry, index) => {
+    const key = subjectKey(entry.subject);
+    if (key) {
+      lastIndex.set(key, index);
+    }
+  });
+
   const used = new Set();
   const attached = new Map();
-  for (const entry of dayEntries) {
+  dayEntries.forEach((entry, index) => {
     const key = subjectKey(entry.subject);
-    if (!key) {
-      continue;
+    if (!key || lastIndex.get(key) !== index) {
+      return;
     }
     const bucket = dayItems.filter(
       (item) => !used.has(item.id) && subjectKey(item.subject) === key,
     );
     if (!bucket.length) {
-      continue;
+      return;
     }
     for (const item of bucket) {
       used.add(item.id);
     }
     attached.set(entry.id, bucket);
-  }
+  });
   return {
     attached,
     outside: dayItems.filter((item) => !used.has(item.id)),
@@ -219,6 +267,30 @@ function parityBadge(parity) {
   return el('span', { class: 'parity-badge', text: PARITY_LABELS[parity] });
 }
 
+/** Монохромный бейдж номера пары: `1`, `2`, … (null, если номера нет). */
+function pairNumberBadge(entry) {
+  const number = Number(entry.lesson_number);
+  if (!Number.isFinite(number) || number <= 0) {
+    return null;
+  }
+  return el('span', { class: 'pair-number', text: String(number) });
+}
+
+/** Время, аудитория, преподаватель — только заполненные поля, без «null». */
+function pairMeta(entry) {
+  const parts = [];
+  for (const value of [entry.lesson_time, entry.room, entry.teacher]) {
+    const text = String(value ?? '').trim();
+    if (text) {
+      parts.push(el('span', { class: 'pair-meta-item', text }));
+    }
+  }
+  if (!parts.length) {
+    return null;
+  }
+  return el('div', { class: 'pair-meta' }, ...parts);
+}
+
 function homeworkRow(item, ctx, rerender, { compact = false } = {}) {
   const completed = isCompleted(item, ctx.state.myId);
   const checkbox = el('button', {
@@ -251,16 +323,17 @@ function homeworkRow(item, ctx, rerender, { compact = false } = {}) {
   );
 }
 
-function pairCard(entry, homeworkItems, ctx, rerender, biweekly) {
+function pairCard(entry, homeworkItems, ctx, rerender) {
   return el(
     'div',
     { class: 'pair-card' },
     el(
       'div',
       { class: 'pair-head' },
+      pairNumberBadge(entry),
       el('span', { class: 'pair-title', text: entry.subject || 'Без предмета' }),
-      weekTypeTag(entry, biweekly),
     ),
+    pairMeta(entry),
     homeworkItems.length
       ? el(
           'div',
@@ -696,9 +769,56 @@ function openSettingsSheet(ctx, view, data, reload) {
     const input = el('input', {
       class: 'input',
       type: 'text',
-      placeholder: 'Математика, физика (чёт)',
+      placeholder: 'Математика',
       autocomplete: 'off',
     });
+
+    // Детали пары — опциональные и компактные: быстро добавить один предмет
+    // должно быть так же легко, как раньше.
+    const details = {
+      number: el('input', {
+        class: 'input input--compact',
+        type: 'number',
+        min: '1',
+        max: '20',
+        placeholder: '№ пары',
+        autocomplete: 'off',
+      }),
+      time: el('input', {
+        class: 'input input--compact',
+        type: 'text',
+        placeholder: 'Время',
+        autocomplete: 'off',
+      }),
+      room: el('input', {
+        class: 'input input--compact',
+        type: 'text',
+        placeholder: 'Аудитория',
+        autocomplete: 'off',
+      }),
+      teacher: el('input', {
+        class: 'input input--compact',
+        type: 'text',
+        placeholder: 'Преподаватель',
+        autocomplete: 'off',
+      }),
+    };
+
+    const readDetails = () => {
+      const number = Number(details.number.value);
+      return {
+        lessonNumber: Number.isFinite(number) && number > 0 ? number : null,
+        lessonTime: details.time.value.trim() || null,
+        room: details.room.value.trim() || null,
+        teacher: details.teacher.value.trim() || null,
+      };
+    };
+
+    const clearDetails = () => {
+      for (const field of Object.values(details)) {
+        field.value = '';
+      }
+    };
 
     const applyDayText = async () => {
       const text = input.value.trim();
@@ -720,6 +840,7 @@ function openSettingsSheet(ctx, view, data, reload) {
           subject: slot.subject,
           weekType: biweekly ? slot.weekType : 'every',
           scope: view.scope,
+          ...readDetails(),
         });
         return;
       }
@@ -749,6 +870,11 @@ function openSettingsSheet(ctx, view, data, reload) {
           weekday,
           subject: String(slot.subject).trim(),
           week_type: biweekly ? slot.week_type || 'every' : 'every',
+          // Детали, которые вернула модель: терять их при сохранении нельзя.
+          lesson_number: slot.lesson_number ?? null,
+          lesson_time: slot.lesson_time || null,
+          room: slot.room || null,
+          teacher: slot.teacher || null,
         }));
 
       if (!payload.length) {
@@ -776,6 +902,7 @@ function openSettingsSheet(ctx, view, data, reload) {
             throw error;
           }
           input.value = '';
+          clearDetails();
           ctx.haptic('success');
           ctx.toast('Расписание обновлено');
           await refresh();
@@ -790,10 +917,23 @@ function openSettingsSheet(ctx, view, data, reload) {
       }),
       el('div', { class: 'settings-block-title', text: WEEKDAYS_FULL[weekday] }),
       list,
-      el('div', { class: 'add-slot-block' }, input, addButton),
+      el(
+        'div',
+        { class: 'add-slot-block' },
+        input,
+        el(
+          'div',
+          { class: 'slot-details' },
+          details.number,
+          details.time,
+          details.room,
+          details.teacher,
+        ),
+        addButton,
+      ),
       el('p', {
         class: 'settings-hint',
-        text: 'Можно ввести один предмет или сразу список: «Математика, физика (чёт)».',
+        text: 'Один предмет или список: «Математика, физика (чёт)». Детали пары (№, время, аудитория, преподаватель) — по желанию.',
       }),
       error,
     );
@@ -817,7 +957,7 @@ function openSettingsSheet(ctx, view, data, reload) {
 
 function openImportSheet(ctx, scope, data, onSaved) {
   let tab = 'file';
-  let file = null;
+  let files = [];
   let rawText = '';
   let draft = null;
   let busy = false;
@@ -875,28 +1015,29 @@ function openImportSheet(ctx, scope, data, onSaved) {
 
   const fileInput = el('input', {
     type: 'file',
+    multiple: true,
     accept: '.jpg,.jpeg,.png,.webp,.csv,.xlsx,image/jpeg,image/png,image/webp,text/csv',
     class: 'visually-hidden',
   });
   fileInput.addEventListener('change', () => {
     error.hidden = true;
-    const picked = (fileInput.files || [])[0];
-    if (!picked) {
-      return;
+    for (const picked of Array.from(fileInput.files || [])) {
+      const name = String(picked.name || '').toLowerCase();
+      const allowed = IMPORT_EXTENSIONS.some((extension) => name.endsWith(extension));
+      if (!allowed) {
+        showError('Поддерживаются фото (jpg, png, webp), CSV и XLSX');
+        continue;
+      }
+      if (picked.size > MAX_IMPORT_BYTES) {
+        showError('Файл больше 10 МБ');
+        continue;
+      }
+      if (files.length >= MAX_IMPORT_FILES) {
+        showError('Можно загрузить не больше 10 файлов');
+        break;
+      }
+      files.push(picked);
     }
-    const name = String(picked.name || '').toLowerCase();
-    const allowed = IMPORT_EXTENSIONS.some((extension) => name.endsWith(extension));
-    if (!allowed) {
-      showError('Поддерживаются фото (jpg, png, webp), CSV и XLSX');
-      fileInput.value = '';
-      return;
-    }
-    if (picked.size > MAX_IMPORT_BYTES) {
-      showError('Файл больше 10 МБ');
-      fileInput.value = '';
-      return;
-    }
-    file = picked;
     fileInput.value = '';
     renderComposer();
   });
@@ -907,13 +1048,23 @@ function openImportSheet(ctx, scope, data, onSaved) {
     }
     const payload = { scope };
     if (tab === 'file') {
-      if (!file) {
+      if (!files.length) {
         showError('Выберите файл с расписанием');
         return;
       }
-      payload.fileBase64 = await fileToBase64(file);
-      payload.filename = file.name;
-      payload.mimeType = file.type || 'application/octet-stream';
+      // Все файлы одного расписания — ОДНИМ запросом: бэкенд разбирает их
+      // как единый источник, а не как несколько независимых расписаний.
+      payload.files = await Promise.all(
+        files.map(async (picked) => ({
+          file_base64: await fileToBase64(picked),
+          filename: picked.name,
+          mime_type: picked.type || 'application/octet-stream',
+        })),
+      );
+      const caption = rawText.trim();
+      if (caption) {
+        payload.rawText = caption;
+      }
     } else {
       const text = rawText.trim();
       if (!text) {
@@ -957,6 +1108,11 @@ function openImportSheet(ctx, scope, data, onSaved) {
         weekday: Number(slot.weekday),
         subject: String(slot.subject).trim(),
         week_type: slot.week_type || 'every',
+        // Все распознанные поля едут целиком: карточки Mini App их показывают.
+        lesson_number: slot.lesson_number ?? null,
+        lesson_time: slot.lesson_time || null,
+        room: slot.room || null,
+        teacher: slot.teacher || null,
       }));
     if (!slots.length) {
       showError('В расписании не нашлось ни одной пары');
@@ -991,15 +1147,44 @@ function openImportSheet(ctx, scope, data, onSaved) {
       el('span', { class: 'attach-row-icon', html: icons.upload(19) }),
       el('span', {
         class: 'attach-row-text',
-        text: file ? file.name : 'Выбрать файл или фото',
+        text: files.length ? 'Добавить ещё файлы' : 'Выбрать файлы или фото',
       }),
-      el('span', { class: 'attach-row-hint', text: 'до 10 МБ' }),
+      el('span', { class: 'attach-row-hint', text: 'до 10 файлов, 10 МБ' }),
     );
+
+    // Список выбранных файлов: можно добавить ещё или убрать любой до отправки.
+    const fileList = files.length
+      ? el(
+          'div',
+          { class: 'file-list' },
+          ...files.map((picked, index) =>
+            el(
+              'div',
+              { class: 'file-chip' },
+              el('span', { class: 'file-chip-name', text: picked.name }),
+              el('span', { class: 'file-chip-size', text: formatBytes(picked.size) }),
+              el('button', {
+                class: 'icon-btn icon-btn--small',
+                type: 'button',
+                'aria-label': 'Убрать файл',
+                html: icons.close(16),
+                onClick: () => {
+                  files = files.filter((_, position) => position !== index);
+                  renderComposer();
+                },
+              }),
+            ),
+          ),
+        )
+      : null;
 
     const textarea = el('textarea', {
       class: 'textarea composer-textarea',
-      rows: '5',
-      placeholder: 'Понедельник: Математика, Физика (нечёт)\nВторник: История',
+      rows: tab === 'file' ? '2' : '5',
+      placeholder:
+        tab === 'file'
+          ? 'Подпись к файлам: группа, семестр (необязательно)'
+          : 'Понедельник: Математика, Физика (нечёт)\nВторник: История',
     });
     textarea.value = rawText;
     textarea.addEventListener('input', () => {
@@ -1017,7 +1202,7 @@ function openImportSheet(ctx, scope, data, onSaved) {
       el(
         'div',
         { class: 'pill-switch' },
-        pillButton('Файл / фото', tab === 'file', () => {
+        pillButton('Файлы / фото', tab === 'file', () => {
           tab = 'file';
           ctx.haptic('selection');
           renderComposer();
@@ -1034,15 +1219,50 @@ function openImportSheet(ctx, scope, data, onSaved) {
             'div',
             { class: 'files-block' },
             chooseButton,
+            fileList,
             el('p', {
               class: 'settings-hint',
-              text: 'Фото доски, CSV или XLSX. Формат .xls не поддерживается.',
+              text: 'Фото доски, CSV или XLSX. Можно выбрать несколько файлов одного расписания. Формат .xls не поддерживается.',
             }),
+            textarea,
           )
         : textarea,
       error,
     );
     footer.replaceChildren(submit);
+  };
+
+  const draftSlotRow = (slot) =>
+    el(
+      'div',
+      { class: 'draft-slot' },
+      pairNumberBadge(slot),
+      el('span', { class: 'draft-subject', text: String(slot.subject || '') }),
+      pairMeta(slot),
+      slot.is_new_subject
+        ? el('span', { class: 'draft-badge', text: 'новый' })
+        : null,
+    );
+
+  const draftDayGroups = (slots) => {
+    const byDay = new Map();
+    for (const slot of slots) {
+      const index = Number(slot.weekday);
+      if (!byDay.has(index)) {
+        byDay.set(index, []);
+      }
+      byDay.get(index).push(slot);
+    }
+    return [...byDay.keys()]
+      .sort((a, b) => a - b)
+      .map((index) =>
+        el(
+          'div',
+          { class: 'draft-day' },
+          el('div', { class: 'draft-day-title', text: WEEKDAYS_FULL[index] || 'День' }),
+          ...byDay.get(index).map(draftSlotRow),
+        ),
+      );
   };
 
   const renderPreview = () => {
@@ -1052,38 +1272,38 @@ function openImportSheet(ctx, scope, data, onSaved) {
     });
 
     const slots = Array.isArray(draft?.slots) ? draft.slots : [];
-    const byDay = new Map();
-    for (const slot of slots) {
-      const index = Number(slot.weekday);
-      if (!byDay.has(index)) {
-        byDay.set(index, []);
-      }
-      byDay.get(index).push(slot);
-    }
+    const hasParity = slots.some(
+      (slot) => slot.week_type === 'odd' || slot.week_type === 'even',
+    );
+    // Двухнедельный формат: две чёткие вкладки-блока вместо хаотичного
+    // смешивания с метками (чёт)/(нечёт). `every`-пары видны в обеих неделях.
+    const sections = hasParity
+      ? [
+          {
+            title: 'Нечётная неделя',
+            slots: slots.filter(
+              (slot) => (slot.week_type || 'every') === 'every' || slot.week_type === 'odd',
+            ),
+          },
+          {
+            title: 'Чётная неделя',
+            slots: slots.filter(
+              (slot) => (slot.week_type || 'every') === 'every' || slot.week_type === 'even',
+            ),
+          },
+        ]
+      : [{ title: null, slots }];
 
-    const groups = [...byDay.keys()]
-      .sort((a, b) => a - b)
-      .map((index) =>
+    const sectionNodes = sections
+      .filter((section) => section.slots.length)
+      .map((section) =>
         el(
           'div',
-          { class: 'draft-day' },
-          el('div', { class: 'draft-day-title', text: WEEKDAYS_FULL[index] || 'День' }),
-          ...byDay.get(index).map((slot) =>
-            el(
-              'div',
-              { class: 'draft-slot' },
-              el('span', { class: 'draft-subject', text: String(slot.subject || '') }),
-              slot.week_type && slot.week_type !== 'every'
-                ? el('span', {
-                    class: 'pair-tag',
-                    text: slot.week_type === 'odd' ? '(нечёт)' : '(чёт)',
-                  })
-                : null,
-              slot.is_new_subject
-                ? el('span', { class: 'draft-badge', text: 'новый' })
-                : null,
-            ),
-          ),
+          { class: 'draft-section' },
+          section.title
+            ? el('div', { class: 'draft-section-title', text: section.title })
+            : null,
+          ...draftDayGroups(section.slots),
         ),
       );
 
@@ -1095,7 +1315,13 @@ function openImportSheet(ctx, scope, data, onSaved) {
     });
 
     body.replaceChildren(
-      el('div', { class: 'draft-list' }, ...(groups.length ? groups : [el('p', { class: 'muted', text: 'Пары не распознаны' })])),
+      el(
+        'div',
+        { class: 'draft-list' },
+        ...(sectionNodes.length
+          ? sectionNodes
+          : [el('p', { class: 'muted', text: 'Пары не распознаны' })]),
+      ),
       newSubjectsNote(draft?.new_subjects),
       el('p', {
         class: 'settings-hint',
@@ -1260,7 +1486,7 @@ function dayView(ctx, view, data, reload) {
     ),
     ...(dayEntries.length
       ? dayEntries.map((entry) =>
-          pairCard(entry, attached.get(entry.id) || [], ctx, rerender, biweekly),
+          pairCard(entry, attached.get(entry.id) || [], ctx, rerender),
         )
       : [
           el('p', {
@@ -1276,8 +1502,12 @@ function weekView(ctx, view, data, reload) {
   const reference = todayDate();
   const biweekly = isBiweekly(data);
   const source = entriesForScope(data, view.scope);
-  const monday = mondayOf(reference);
+  const monday = weekMonday(reference, view.period);
+  const sunday = addDays(monday, 6);
   const rerender = () => paint(ctx.scheduleHost, ctx, data, reload);
+  const weekParity = biweekly
+    ? parityForDate(monday, reference, data.group?.current_week_parity)
+    : null;
 
   const days = Array.from({ length: 7 }, (_, index) => {
     const date = addDays(monday, index);
@@ -1295,7 +1525,7 @@ function weekView(ctx, view, data, reload) {
         'div',
         { class: 'week-day-head' },
         el('span', { class: 'week-day-name', text: WEEKDAYS_SHORT[index] }),
-        el('span', { class: 'week-day-date', text: shortDate(date) }),
+        el('span', { class: 'week-day-date', text: dayDateLabel(date) }),
       ),
       el(
         'div',
@@ -1308,9 +1538,13 @@ function weekView(ctx, view, data, reload) {
                 el(
                   'div',
                   { class: 'week-pair-head' },
-                  el('span', { class: 'week-pair-title', text: entry.subject || 'Без предмета' }),
-                  weekTypeTag(entry, biweekly),
+                  pairNumberBadge(entry),
+                  el('span', {
+                    class: 'week-pair-title',
+                    text: entry.subject || 'Без предмета',
+                  }),
                 ),
+                pairMeta(entry),
                 ...(attached.get(entry.id) || []).map((item) =>
                   homeworkRow(item, ctx, rerender, { compact: true }),
                 ),
@@ -1329,7 +1563,28 @@ function weekView(ctx, view, data, reload) {
     );
   });
 
-  return el('div', { class: 'week-list' }, ...days);
+  return el(
+    'div',
+    { class: 'week-view' },
+    el(
+      'div',
+      { class: 'week-head' },
+      el(
+        'div',
+        { class: 'week-head-titles' },
+        el('div', {
+          class: 'week-title',
+          text: view.period === 'next_week' ? 'Следующая неделя' : 'Эта неделя',
+        }),
+        el('div', {
+          class: 'week-range',
+          text: `${shortDate(monday)} – ${shortDate(sunday)}`,
+        }),
+      ),
+      parityBadge(weekParity),
+    ),
+    el('div', { class: 'week-list' }, ...days),
+  );
 }
 
 function paint(container, ctx, data, reload) {
@@ -1359,26 +1614,14 @@ function paint(container, ctx, data, reload) {
     }),
   );
 
-  const periods = [
-    { id: 'today', label: 'Сегодня' },
-    { id: 'tomorrow', label: 'Завтра' },
-    { id: 'week', label: 'На неделе' },
-  ];
   const periodSwitch = el(
     'div',
-    { class: 'chip-row sched-periods', role: 'tablist', 'aria-label': 'Период' },
-    ...periods.map((option) =>
-      el('button', {
-        class: `chip${view.period === option.id ? ' is-active' : ''}`,
-        type: 'button',
-        role: 'tab',
-        'aria-selected': view.period === option.id ? 'true' : 'false',
-        text: option.label,
-        onClick: () => {
-          ctx.state.schedulePeriod = option.id;
-          ctx.haptic('selection');
-          paint(container, ctx, data, reload);
-        },
+    { class: 'pill-switch pill-switch--periods', role: 'tablist', 'aria-label': 'Период' },
+    ...PERIODS.map((period) =>
+      pillButton(PERIOD_LABELS[period], view.period === period, () => {
+        ctx.state.schedulePeriod = period;
+        ctx.haptic('selection');
+        paint(container, ctx, data, reload);
       }),
     ),
   );
@@ -1400,7 +1643,7 @@ function paint(container, ctx, data, reload) {
         ? emptyCard({
             title: 'Общее расписание пока не настроено',
             text: isOwner
-              ? 'Задания можно вести и без него. Добавьте пары или загрузите файл — они пригодятся для сроков и вкладки «На неделе».'
+              ? 'Задания можно вести и без него. Добавьте пары или загрузите файл — они пригодятся для сроков и вкладок «Эта неделя» / «Следующая неделя».'
               : 'Общее расписание задаёт владелец группы. Своё расписание можно создать в «Личном».',
             actions: emptyActions(ctx, view, data, reload, () =>
               paint(container, ctx, data, reload),
@@ -1415,7 +1658,7 @@ function paint(container, ctx, data, reload) {
               paint(container, ctx, data, reload),
             ),
           });
-  } else if (view.period === 'week') {
+  } else if (view.period === 'this_week' || view.period === 'next_week') {
     content = weekView(ctx, view, data, reload);
   } else {
     content = dayView(ctx, view, data, reload);

@@ -2257,6 +2257,176 @@ a:focus-visible {
   overflow-wrap: anywhere;
 }
 
+/* --- Полное расписание (Шаг 22.2) --- */
+
+/* 4 компактные pill-кнопки периода: 2 × 2, чтобы не сжимались в строку. */
+.pill-switch--periods {
+  grid-auto-flow: row;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  margin-top: 10px;
+  border-radius: 18px;
+}
+
+.pill-switch--periods .pill {
+  min-height: 36px;
+  padding: 6px 10px;
+  border-radius: 14px;
+  font-size: 12.5px;
+}
+
+/* Номер пары: аккуратный монохромный бейдж перед предметом. */
+.pair-number {
+  flex: none;
+  min-width: 22px;
+  padding: 1px 6px;
+  border-radius: 7px;
+  background: var(--card);
+  color: var(--text);
+  font-size: 11.5px;
+  font-weight: 700;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
+.pair-head .pair-number {
+  margin-right: -2px;
+}
+
+.pair-head .pair-title {
+  flex: 1;
+}
+
+/* Время / аудитория / преподаватель — только заполненные поля. */
+.pair-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.35;
+}
+
+.pair-meta-item {
+  overflow-wrap: anywhere;
+}
+
+.pair-meta-item + .pair-meta-item::before {
+  content: '·';
+  margin-right: 6px;
+  color: var(--border-strong);
+}
+
+.week-view {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.week-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 12px 2px 8px;
+}
+
+.week-head-titles {
+  min-width: 0;
+}
+
+.week-title {
+  font-size: 15px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+
+.week-range {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.week-pair .pair-number {
+  min-width: 20px;
+  font-size: 11px;
+}
+
+.week-pair .pair-meta {
+  font-size: 11.5px;
+}
+
+/* Опциональные детали пары в ручном добавлении. */
+.slot-details {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.input--compact {
+  min-height: 38px;
+  padding: 8px 11px;
+  font-size: 13px;
+}
+
+/* Выбранные файлы импорта: список с удалением до отправки. */
+.file-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.file-chip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 8px 8px 12px;
+  border-radius: 12px;
+  background: var(--card);
+}
+
+.file-chip-name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  font-size: 13px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.file-chip-size {
+  flex: none;
+  color: var(--muted);
+  font-size: 11.5px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Двухнедельный предпросмотр импорта: два чётких блока. */
+.draft-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.draft-section + .draft-section {
+  margin-top: 8px;
+  padding-top: 12px;
+  border-top: 1px solid var(--divider);
+}
+
+.draft-section-title {
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: -0.01em;
+}
+
+.draft-slot {
+  flex-wrap: wrap;
+}
+
+.draft-slot .pair-meta {
+  flex-basis: 100%;
+  padding-left: 30px;
+}
+
 /* --- Группа и настройки группы (Шаг 20.2) --- */
 
 .group-section {

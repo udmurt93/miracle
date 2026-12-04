@@ -178,3 +178,48 @@ def test_dev_bearer_reads_members_and_qr(client, webapp_env, monkeypatch) -> Non
     assert qr.status_code == 200, qr.text
     assert qr.headers["content-type"] == "image/png"
     assert qr.content[:8] == b"\x89PNG\r\n\x1a\n"
+
+
+# --- расписание Шага 22.2: 4 вкладки, детали пары, мультифайловый импорт ---
+
+
+def test_schedule_view_has_four_periods_and_pair_details(client, webapp_env) -> None:
+    response = client.get("/app/js/views/schedule.js")
+    assert response.status_code == 200
+    text = response.text
+
+    # Четыре вкладки периода: Сегодня / Завтра / Эта / Следующая неделя.
+    assert "const PERIODS = ['today', 'tomorrow', 'this_week', 'next_week'];" in text
+    assert "pill-switch--periods" in text
+    assert "normalizePeriod" in text
+
+    # Полные данные пары и привязка ДЗ к последней повторяющейся паре.
+    assert "function pairNumberBadge(" in text
+    assert "function pairMeta(" in text
+    assert "lastIndex" in text
+
+    # Импорт: несколько файлов и раздельный двухнедельный предпросмотр.
+    assert "multiple: true" in text
+    assert "MAX_IMPORT_FILES" in text
+    assert "Нечётная неделя" in text
+    assert "Чётная неделя" in text
+
+
+def test_api_client_passes_files_and_lesson_details(client, webapp_env) -> None:
+    response = client.get("/app/js/api.js")
+    assert response.status_code == 200
+    text = response.text
+
+    assert "files = null" in text
+    assert "body.files = files" in text
+    assert "SLOT_DETAIL_FIELDS" in text
+    for field in ("lesson_number", "lesson_time", "room", "teacher"):
+        assert field in text
+
+
+def test_styles_css_braces_are_balanced(client, webapp_env) -> None:
+    css = (FRONTEND_DIR / "css" / "styles.css").read_text(encoding="utf-8")
+    assert css.count("{") == css.count("}"), "несбалансированные скобки в styles.css"
+    assert ".pill-switch--periods" in css
+    assert ".pair-number" in css
+    assert ".file-chip" in css
