@@ -24,6 +24,40 @@ const POLICY_SHORT = {
   everyone: 'все участники',
 };
 
+function memberUsername(member) {
+  return String(member.username || '').trim().replace(/^@+/, '');
+}
+
+function memberPrimary(member) {
+  const firstName = String(member.first_name || '').trim();
+  if (firstName) {
+    return firstName;
+  }
+  const username = memberUsername(member);
+  if (username) {
+    return `@${username}`;
+  }
+  return `Участник #${member.telegram_user_id}`;
+}
+
+function memberSecondary(member) {
+  const firstName = String(member.first_name || '').trim();
+  const username = memberUsername(member);
+  return firstName && username ? `@${username}` : '';
+}
+
+function memberInitial(member) {
+  const firstName = String(member.first_name || '').trim();
+  if (firstName) {
+    return firstName.slice(0, 1).toUpperCase();
+  }
+  const username = memberUsername(member);
+  if (username) {
+    return username.slice(0, 1).toUpperCase();
+  }
+  return '#';
+}
+
 function pluralMembers(count) {
   const mod10 = count % 10;
   const mod100 = count % 100;
@@ -100,16 +134,18 @@ function memberCard(member) {
       ? 'role-badge role-badge--poster'
       : 'role-badge';
 
+  const secondary = memberSecondary(member);
+
   return el(
     'div',
     { class: 'member-card' },
-    el('div', { class: 'member-avatar', text: initials(member.full_name, 'У') }),
+    el('div', { class: 'member-avatar', text: memberInitial(member) }),
     el(
       'div',
       { class: 'member-body' },
-      el('div', { class: 'member-name', text: member.full_name || 'Участник' }),
-      member.username
-        ? el('div', { class: 'member-username', text: `@${member.username}` })
+      el('div', { class: 'member-name', text: memberPrimary(member) }),
+      secondary
+        ? el('div', { class: 'member-username', text: secondary })
         : null,
     ),
     el(
@@ -430,17 +466,23 @@ function renderGroupSettings(container, ctx, group, members) {
         }
       });
 
+      const secondary = memberSecondary(member);
+      const roleText = member.can_post ? 'Может добавлять ДЗ' : 'Только чтение';
+
       return el(
         'label',
         { class: 'settings-member' },
-        el('div', { class: 'member-avatar', text: initials(member.full_name, 'У') }),
+        el('div', { class: 'member-avatar', text: memberInitial(member) }),
         el(
           'div',
           { class: 'member-body' },
-          el('div', { class: 'member-name', text: member.full_name || 'Участник' }),
+          el('div', { class: 'member-name', text: memberPrimary(member) }),
+          secondary
+            ? el('div', { class: 'member-username', text: secondary })
+            : null,
           el('div', {
             class: 'member-role',
-            text: member.can_post ? 'Может добавлять ДЗ' : 'Только чтение',
+            text: roleText,
           }),
         ),
         toggle,

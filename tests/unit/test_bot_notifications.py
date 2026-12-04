@@ -16,6 +16,7 @@ from bot import api_client
 from bot.formatting import (
     NOTIFICATION_DIGEST_HEADER,
     NOTIFICATION_DIGEST_TRUNCATED_TEXT,
+    TEXT_EXPECTED_HINT,
     TEXT_LIMIT,
     format_group_screen,
     format_notification_digest,
@@ -28,7 +29,7 @@ from bot.scheduler import (
     run_notification_scheduler,
 )
 from bot.states import NotificationStates
-from tests.unit.conftest import feed_callback, feed_message
+from tests.unit.conftest import feed_callback, feed_message, photo_sizes
 
 # --- Форматирование: часовой пояс ---
 
@@ -630,3 +631,23 @@ async def test_start_and_stop_notification_scheduler(monkeypatch) -> None:
 
     await bot_main.stop_notification_scheduler()
     assert bot_main._notification_task is None
+
+
+@pytest.mark.anyio
+async def test_photo_in_waiting_for_time_asks_for_text_and_keeps_state(
+    dp, bot, session_fake, monkeypatch
+) -> None:
+    async def fake_update(*args, **kwargs) -> dict:
+        raise AssertionError("не должно уходить в бэкенд")
+
+    _patch_settings(monkeypatch, update_settings=fake_update)
+
+    await feed_callback(dp, bot, "notif:time_custom", 3002)
+    context = dp.fsm.get_context(bot=bot, chat_id=3002, user_id=3002)
+
+    await feed_message(
+        dp, bot, None, 3002, update_id=3, photo=photo_sizes()
+    )
+
+    assert session_fake.sent[-1]["text"] == TEXT_EXPECTED_HINT
+    assert await context.get_state() == NotificationStates.waiting_for_time.state

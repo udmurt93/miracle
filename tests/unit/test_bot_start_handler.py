@@ -16,8 +16,10 @@ from aiogram.types import ReplyKeyboardMarkup, ReplyKeyboardRemove
 from bot import api_client
 from bot.api_client import ApiError
 from bot.config import settings as bot_settings
+from bot.formatting import TEXT_EXPECTED_HINT
 from bot.keyboards import MAIN_MENU_BUTTONS
-from tests.unit.conftest import feed_callback, feed_message
+from bot.states import HomeworkStates, OnboardingStates
+from tests.unit.conftest import feed_callback, feed_message, photo_sizes
 
 
 STATUS = {
@@ -468,3 +470,61 @@ async def test_start_without_webapp_url_has_no_webapp_button(
     await feed_message(dp, bot, "/start", 1031)
 
     assert _webapp_buttons(session_fake.sent) == []
+
+
+# --- Шаг 25.2: /start поверх FSM и медиа в ожидании кода ---
+
+
+@pytest.mark.anyio
+async def test_start_with_active_state_warns_about_cancellation(
+    dp, bot, session_fake, monkeypatch
+) -> None:
+    async def fake_register(*args, **kwargs) -> dict:
+        return {}
+
+    async def fake_get(*args, **kwargs) -> dict:
+        return STATUS
+
+    _patch(monkeypatch, register_user=fake_register, get_my_group=fake_get)
+
+    context = dp.fsm.get_context(bot=bot, chat_id=1040, user_id=1040)
+    await context.set_state(HomeworkStates.waiting_for_clarification)
+
+    await feed_message(dp, bot, "/start", 1040)
+
+    assert session_fake.sent[0]["text"].startswith(
+        "ℹ️ Незавершённое действие отменено.\n\n"
+    )
+    assert await context.get_state() is None
+
+
+@pytest.mark.anyio
+async def test_start_without_state_has_no_cancellation_prefix(
+    dp, bot, session_fake, monkeypatch
+) -> None:
+    async def fake_register(*args, **kwargs) -> dict:
+        return {}
+
+    async def fake_get(*args, **kwargs) -> dict:
+        return STATUS
+
+    _patch(monkeypatch, register_user=fake_register, get_my_group=fake_get)
+
+    await feed_message(dp, bot, "/start", 1041)
+
+    assert "Незавершённое действие отменено" not in session_fake.sent[0]["text"]
+
+
+@pytest.mark.anyio
+async def test_photo_in_invite_code_state_asks_for_text_and_keeps_state(
+    dp, bot, session_fake
+) -> None:
+    context = dp.fsm.get_context(bot=bot, chat_id=1042, user_id=1042)
+    await context.set_state(OnboardingStates.waiting_for_code)
+
+    await feed_message(
+        dp, bot, None, 1042, update_id=3, photo=photo_sizes()
+    )
+
+    assert session_fake.sent[-1]["text"] == TEXT_EXPECTED_HINT
+    assert await context.get_state() == OnboardingStates.waiting_for_code.state

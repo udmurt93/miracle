@@ -61,6 +61,7 @@ from bot.formatting import (
     WEEK_TYPE_EVEN,
     WEEK_TYPE_EVERY,
     WEEK_TYPE_ODD,
+    TEXT_EXPECTED_HINT,
     format_schedule,
     format_schedule_day,
     format_schedule_day_edit,
@@ -1128,6 +1129,24 @@ async def handle_subject_text(message: Message, state: FSMContext) -> None:
 
     await state.clear()
     await _finish_day_fill(message, scope, weekday, count=len(slots))
+
+
+@router.message(
+    F.chat.type == ChatType.PRIVATE,
+    StateFilter(ScheduleStates.waiting_for_subject),
+    ~F.text,
+)
+async def handle_subject_media(message: Message, state: FSMContext) -> None:
+    """Медиа вместо названия предмета: просим текст, состояние сохраняем."""
+    data = await state.get_data()
+    scope = data.get("scope")
+    weekday = data.get("weekday")
+    markup = (
+        schedule_cancel_keyboard()
+        if scope in SCOPES and isinstance(weekday, int)
+        else None
+    )
+    await message.answer(TEXT_EXPECTED_HINT, reply_markup=markup)
 
 
 # --- режим расписания (только владелец) ---

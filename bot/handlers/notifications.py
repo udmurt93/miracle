@@ -26,6 +26,7 @@ from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message
 from bot import api_client
 from bot.api_client import ApiError
 from bot.formatting import (
+    TEXT_EXPECTED_HINT,
     format_notification_settings,
 )
 from bot.handlers import homework as homework_handlers
@@ -333,6 +334,15 @@ async def handle_time_input(message: Message, state: FSMContext) -> None:
 
     await state.clear()
     await _show_settings(message, message.from_user.id)
+
+
+@router.message(NotificationStates.waiting_for_time, ~F.text)
+async def handle_time_media(message: Message) -> None:
+    """Медиа вместо времени: просим текст, состояние сохраняем."""
+    await message.answer(
+        TEXT_EXPECTED_HINT,
+        reply_markup=notification_time_cancel_keyboard(),
+    )
 
 
 @router.callback_query(F.data == NOTIF_TZ_CALLBACK)

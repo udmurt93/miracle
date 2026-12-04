@@ -80,7 +80,20 @@ async def _request(
     ApiError поднимается для любого не-2xx ответа, кроме перечисленных в
     `allowed_statuses` — их вызывающий код обрабатывает сам (404 «не в
     группе» и подобные ожидаемые случаи).
+
+    При заданном `INTERNAL_API_SECRET` заголовок `X-Internal-Secret` уходит
+    со ВСЕМИ запросами, а не только с сервисными эндпоинтами рассылки: бот
+    остаётся рабочим клиентом, даже когда legacy-авторизация по
+    `telegram_user_id` закрыта на бэкенде. Явно переданные заголовки не
+    перетираются.
     """
+    had_headers = "headers" in kwargs
+    headers = dict(kwargs.pop("headers", None) or {})
+    for name, value in _internal_headers().items():
+        headers.setdefault(name, value)
+    if had_headers or headers:
+        kwargs["headers"] = headers
+
     client = get_client()
     if method == "GET":
         response = await client.get(path, **kwargs)
@@ -117,6 +130,26 @@ async def register_user(telegram_user_id: int, full_name: str | None = None) -> 
         "POST",
         "/users/register",
         json={"telegram_user_id": telegram_user_id, "full_name": full_name},
+    )
+    return response.json()
+
+
+async def update_profile(
+    telegram_user_id: int,
+    *,
+    first_name: str | None = None,
+    username: str | None = None,
+) -> dict:
+    """PATCH /users/me — синхронизировать имя и @username из Telegram.
+
+    Вызывается лёгким middleware при каждом апдейте, но реальный запрос
+    уходит только при первом появлении профиля в процессе или его изменении.
+    """
+    response = await _request(
+        "PATCH",
+        "/users/me",
+        params={"telegram_user_id": telegram_user_id},
+        json={"first_name": first_name, "username": username},
     )
     return response.json()
 

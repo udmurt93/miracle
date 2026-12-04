@@ -33,6 +33,7 @@ from bot.formatting import (
     format_homework_draft,
     format_homework_edit_menu,
     format_homework_list,
+    format_member_name,
     format_members,
     format_schedule_day,
     format_schedule_day_edit,
@@ -441,7 +442,7 @@ def test_members_missing_name_uses_placeholder() -> None:
 
     text, keyboard = format_members(members, "owner_only")
 
-    assert "1. Участник 1001 (владелец)" in text
+    assert "1. ID 1001 (владелец)" in text
     # Владелец без кнопки: в клавиатуре только кнопка политики.
     assert len(keyboard.inline_keyboard) == 1
 
@@ -1733,3 +1734,75 @@ def test_draft_personal_scope_for_non_poster_has_explanation() -> None:
     )
 
     assert "👤 Личное задание (видно только вам)" in text
+
+
+# --- Шаг 25.2: имена и @username участников ---
+
+
+@pytest.mark.parametrize(
+    ("member", "expected"),
+    [
+        ({"first_name": "Иван", "username": "ivan"}, "Иван (@ivan)"),
+        ({"first_name": "Иван"}, "Иван"),
+        ({"username": "ivan"}, "@ivan"),
+        ({"telegram_user_id": 1001}, "ID 1001"),
+        ({"username": "@ivan"}, "@ivan"),
+        ({"telegram_user_id": 1001, "full_name": "Старое Имя"}, "Старое Имя"),
+    ],
+)
+def test_format_member_name_combinations(member: dict, expected: str) -> None:
+    assert format_member_name(member) == expected
+
+
+def test_format_member_name_escapes_html_when_asked() -> None:
+    member = {"first_name": "<b>Иван & Co</b>", "username": "iv&an"}
+
+    result = format_member_name(member, escape_html=True)
+
+    assert result == "&lt;b&gt;Иван &amp; Co&lt;/b&gt; (@iv&amp;an)"
+
+
+def test_group_screen_shows_first_name_and_username() -> None:
+    members = [
+        {
+            "telegram_user_id": 1001,
+            "full_name": "Иван Иванов",
+            "first_name": "Иван",
+            "username": "ivan",
+            "is_owner": True,
+            "can_post": True,
+        },
+        {
+            "telegram_user_id": 1002,
+            "full_name": None,
+            "first_name": None,
+            "username": "petr",
+            "is_owner": False,
+            "can_post": False,
+        },
+    ]
+
+    text, _ = format_group_screen(_status(), members, "miracle_bot")
+
+    assert "1. Иван (@ivan) — 👑 владелец" in text
+    assert "2. @petr — участник" in text
+
+
+def test_members_button_uses_username_and_truncates() -> None:
+    members = [
+        _member(1001, "Иван", is_owner=True),
+        {
+            "telegram_user_id": 1002,
+            "full_name": None,
+            "first_name": "Оченьдлинноеимя" * 5,
+            "username": "long_user",
+            "is_owner": False,
+            "can_post": False,
+        },
+    ]
+
+    _, keyboard = format_members(members, "owner_only")
+
+    label = keyboard.inline_keyboard[0][0].text
+    assert label.startswith("🚫 Оченьдлинноеимя")
+    assert label.endswith("…")

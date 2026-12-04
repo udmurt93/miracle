@@ -91,6 +91,7 @@ from bot.formatting import (
     SCOPE_TOGGLE_CALLBACK,
     SORT_BY_DEADLINE,
     SORT_BY_SUBJECT,
+    TEXT_EXPECTED_HINT,
     edit_cancel_keyboard,
     format_deadline,
     format_homework_attachments_screen,
@@ -1165,8 +1166,18 @@ async def handle_files(callback: CallbackQuery) -> None:
 
 @router.callback_query(F.data.startswith("toggle:"))
 async def handle_toggle(callback: CallbackQuery) -> None:
-    """Отметить/снять отметку выполнения и обновить сообщение со списком."""
-    homework_id = int(callback.data.split(":", 1)[1])
+    """Отметить/снять отметку выполнения и обновить сообщение со списком.
+
+    Старый callback `toggle:<id>` означает актуальные задания. Кнопки в
+    архиве несут суффикс `:<archive>:<sort>`: после переключения бот
+    перерисовывает именно тот список, из которого пришло нажатие.
+    """
+    parts = callback.data.split(":")
+    homework_id = int(parts[1])
+    include_archived = parts[2] == "1" if len(parts) > 2 else False
+    sort_by = parts[3] if len(parts) > 3 else SORT_BY_DEADLINE
+    if sort_by not in (SORT_BY_SUBJECT, SORT_BY_DEADLINE):
+        sort_by = SORT_BY_DEADLINE
     try:
         result = await api_client.toggle_completion(
             homework_id, callback.from_user.id
@@ -1183,15 +1194,16 @@ async def handle_toggle(callback: CallbackQuery) -> None:
     await callback.answer("Отмечено ✅" if completed else "Отметка снята")
 
     items = await api_client.list_homework(
-        callback.from_user.id, sort_by=SORT_BY_DEADLINE
+        callback.from_user.id, include_archived, sort_by=sort_by
     )
     if items is None:
         return
     text, keyboard = format_homework_list(
         items,
         callback.from_user.id,
+        include_archived=include_archived,
         show_archive_toggle=True,
-        sort_by=SORT_BY_DEADLINE,
+        sort_by=sort_by,
         show_sort_toggle=True,
     )
     try:
@@ -1707,6 +1719,76 @@ async def handle_edit_deadline_text(message: Message, state: FSMContext) -> None
         homework_id,
         {"deadline": parsed.isoformat(), "deadline_from_schedule": False},
     )
+
+
+# --- Нетекстовые сообщения в текстовых FSM-шагах ---
+# Состояния, где бот ждёт именно текст, не должны молча игнорировать фото,
+# стикер или голосовое: подсказываем формат, НЕ сбрасывая состояние, чтобы
+# пользователь мог просто повторить ввод. Состояния, принимающие файлы
+# (импорт расписания, вложение, новое ДЗ), сюда не входят.
+
+
+@router.message(
+    F.chat.type == ChatType.PRIVATE,
+    StateFilter(HomeworkStates.waiting_for_clarification),
+    ~F.text,
+)
+async def handle_clarification_media(message: Message) -> None:
+    """Медиа вместо уточнения: просим текст, состояние сохраняем."""
+    await message.answer(TEXT_EXPECTED_HINT)
+
+
+@router.message(
+    F.chat.type == ChatType.PRIVATE,
+    StateFilter(SearchStates.waiting_for_query),
+    ~F.text,
+)
+async def handle_search_media(message: Message) -> None:
+    """Медиа вместо поискового запроса: просим текст, состояние сохраняем."""
+    await message.answer(
+        TEXT_EXPECTED_HINT, reply_markup=search_cancel_keyboard()
+    )
+
+
+@router.message(
+    F.chat.type == ChatType.PRIVATE,
+    StateFilter(HomeworkEditStates.waiting_for_subject),
+    ~F.text,
+)
+async def handle_edit_subject_media(message: Message, state: FSMContext) -> None:
+    """Медиа вместо нового предмета: просим текст, состояние сохраняем."""
+    data = await state.get_data()
+    homework_id = data.get("edit_homework_id")
+    markup = edit_cancel_keyboard(homework_id) if homework_id else None
+    await message.answer(TEXT_EXPECTED_HINT, reply_markup=markup)
+
+
+@router.message(
+    F.chat.type == ChatType.PRIVATE,
+    StateFilter(HomeworkEditStates.waiting_for_description),
+    ~F.text,
+)
+async def handle_edit_description_media(
+    message: Message, state: FSMContext
+) -> None:
+    """Медиа вместо описания: просим текст, состояние сохраняем."""
+    data = await state.get_data()
+    homework_id = data.get("edit_homework_id")
+    markup = edit_cancel_keyboard(homework_id) if homework_id else None
+    await message.answer(TEXT_EXPECTED_HINT, reply_markup=markup)
+
+
+@router.message(
+    F.chat.type == ChatType.PRIVATE,
+    StateFilter(HomeworkEditStates.waiting_for_deadline),
+    ~F.text,
+)
+async def handle_edit_deadline_media(message: Message, state: FSMContext) -> None:
+    """Медиа вместо даты: просим текст, состояние сохраняем."""
+    data = await state.get_data()
+    homework_id = data.get("edit_homework_id")
+    markup = edit_cancel_keyboard(homework_id) if homework_id else None
+    await message.answer(TEXT_EXPECTED_HINT, reply_markup=markup)
 
 
 @router.message(

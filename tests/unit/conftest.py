@@ -21,6 +21,7 @@ from aiogram.enums import ChatType
 from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import CallbackQuery, Chat, Message, Update, User
 
+from bot import api_client
 from bot import main as bot_main
 
 
@@ -158,6 +159,26 @@ def dp() -> Dispatcher:
     # bot_username обычно кладётся в workflow_data при старте polling.
     bot_main.dp.workflow_data["bot_username"] = "miracle_bot"
     return bot_main.dp
+
+
+@pytest.fixture(autouse=True)
+def _offline_profile_sync(request: pytest.FixtureRequest, monkeypatch):
+    """Не пускать middleware профиля в сеть из тестов хендлеров.
+
+    `test_bot_main` вызывает `main()`, который подключает ProfileSyncMiddleware
+    к общему `dp` — и дальше любой апдейт пытался бы сходить в бэкенд.
+    Тесты самого API-клиента и middleware подменяют функцию сами, поэтому
+    для них фикстура ничего не делает.
+    """
+    if request.module.__name__.endswith("test_bot_api_client"):
+        yield
+        return
+
+    async def fake_update_profile(*args, **kwargs) -> dict:
+        return {}
+
+    monkeypatch.setattr(api_client, "update_profile", fake_update_profile)
+    yield
 
 
 @pytest.fixture(autouse=True)

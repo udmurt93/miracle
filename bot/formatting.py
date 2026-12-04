@@ -62,7 +62,13 @@ POSTING_POLICY_EVERYONE = "everyone"
 
 # Список участников: заголовок и лимит длины имени в подписи кнопки.
 MEMBER_LIST_HEADER = "Участники группы"
-MEMBER_NAME_BUTTON_LIMIT = 30
+MEMBER_NAME_BUTTON_LIMIT = 28
+
+# Подсказка в текстовых FSM-шагах, если пришло медиа/стикер вместо текста.
+TEXT_EXPECTED_HINT = (
+    "Сейчас ожидается текстовый ответ. Пожалуйста, отправьте текст "
+    "или нажмите «❌ Отмена»."
+)
 
 # Объединённый экран «👥 Группа» и отдельные настройки (Шаг 19).
 GROUP_SCREEN_HEADER = "👥 <b>Группа</b>"
@@ -382,8 +388,30 @@ def _group_by_subject(
     return [(subject, groups[subject]) for subject in order]
 
 
+def _toggle_callback(
+    item: dict, archive_context: tuple[bool, str] | None
+) -> str:
+    """Callback отметки выполнения с сохранением контекста списка.
+
+    Старый формат `toggle:<id>` означает «актуальные задания» и остаётся
+    рабочим. Суффикс `:<archive>:<sort>` добавляется только для архива:
+    тогда после переключения бот перерисует именно архивный список, а не
+    выбросит пользователя в актуальные задания.
+    """
+    callback = f"toggle:{item['id']}"
+    if archive_context is not None:
+        include_archived, sort_by = archive_context
+        if include_archived:
+            callback += f":{1 if include_archived else 0}:{sort_by}"
+    return callback
+
+
 def _item_buttons(
-    number: int, item: dict, completed: bool, attachments_count: int
+    number: int,
+    item: dict,
+    completed: bool,
+    attachments_count: int,
+    archive_context: tuple[bool, str] | None = None,
 ) -> list[list[InlineKeyboardButton]]:
     """Ряды кнопок одного задания: отметка, файлы и (если можно) правка.
 
@@ -402,7 +430,7 @@ def _item_buttons(
     row = [
         InlineKeyboardButton(
             text=f"{marker} {number}. {button_label}",
-            callback_data=f"toggle:{item['id']}",
+            callback_data=_toggle_callback(item, archive_context),
         )
     ]
     if attachments_count:
@@ -437,6 +465,7 @@ def _render(
     shown: int,
     total: int,
     reference_date: date,
+    archive_context: tuple[bool, str] | None = None,
 ) -> tuple[str, InlineKeyboardMarkup | None]:
     """Собрать текст и клавиатуру для первых `shown` заданий.
 
@@ -478,7 +507,13 @@ def _render(
                 line += f" {PERSONAL_MARK}"
             lines.append(line)
             rows.extend(
-                _item_buttons(number, item, completed, attachments_count)
+                _item_buttons(
+                    number,
+                    item,
+                    completed,
+                    attachments_count,
+                    archive_context,
+                )
             )
 
     if shown < total:
@@ -495,6 +530,7 @@ def _render_urgent(
     shown: int,
     total: int,
     reference_date: date,
+    archive_context: tuple[bool, str] | None = None,
 ) -> tuple[str, InlineKeyboardMarkup | None]:
     """Список в порядке необходимости (по сроку) + кнопки действий.
 
@@ -532,7 +568,15 @@ def _render_urgent(
         if item.get("is_personal"):
             line += f" {PERSONAL_MARK}"
         lines.append(line)
-        rows.extend(_item_buttons(number, item, completed, attachments_count))
+        rows.extend(
+            _item_buttons(
+                number,
+                item,
+                completed,
+                attachments_count,
+                archive_context,
+            )
+        )
 
     if shown < total:
         lines.append("")
@@ -632,7 +676,12 @@ def format_homework_list(
     shown = max(1, min(total, limit))
     while True:
         text, keyboard = render(
-            items, telegram_user_id, shown, total, reference_date
+            items,
+            telegram_user_id,
+            shown,
+            total,
+            reference_date,
+            archive_context=(include_archived, sort_by),
         )
         if len(text) <= TEXT_LIMIT or shown <= 1:
             break
@@ -1078,10 +1127,10 @@ def format_members(
     for number, member in enumerate(members[:shown], start=1):
         telegram_user_id = member["telegram_user_id"]
         # Имя приходит из Telegram, поэтому экранируем его для HTML.
-        raw_name = member.get("full_name") or f"Участник {telegram_user_id}"
+        display_name = format_member_name(member, escape_html=True)
         is_owner = bool(member.get("is_owner"))
 
-        line = f"{number}. {_escape(raw_name)}"
+        line = f"{number}. {display_name}"
         if is_owner:
             lines.append(f"{line} (владелец)")
             continue
@@ -1091,7 +1140,7 @@ def format_members(
         marker = "✅" if can_post else "🚫"
         # В подписи кнопки имя не экранируем: Telegram не разбирает HTML в
         # тексте инлайн-кнопок, и «&amp;» показался бы пользователю буквально.
-        button_name = _truncate(raw_name, MEMBER_NAME_BUTTON_LIMIT)
+        button_name = _truncate(format_member_name(member), MEMBER_NAME_BUTTON_LIMIT)
         rows.append(
             [
                 InlineKeyboardButton(
@@ -1128,9 +1177,31 @@ def format_members(
     return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
 
 
-def _member_display_name(member: dict) -> str:
-    """Имя участника или заглушка по telegram_user_id (как в format_members)."""
-    return member.get("full_name") or f"Участник {member['telegram_user_id']}"
+def format_member_name(member: dict, *, escape_html: bool = False) -> str:
+    """Человекочитаемое имя участника: `Иван (@ivan)`, `@ivan` или `ID N`.
+
+    Основные поля — `first_name` и `username` из Telegram (без ведущего `@`).
+    `full_name` оставлен как legacy-фолбэк для старых записей: он есть у
+    пользователей, зарегистрированных до Шага 25.1. Если нет ничего —
+    `ID <telegram_user_id>`, чтобы строка не была пустой.
+    """
+    first_name = (member.get("first_name") or "").strip()
+    username = (member.get("username") or "").strip().lstrip("@")
+    if escape_html:
+        first_name = _escape(first_name) if first_name else ""
+        username = _escape(username) if username else ""
+
+    if first_name and username:
+        return f"{first_name} (@{username})"
+    if first_name:
+        return first_name
+    if username:
+        return f"@{username}"
+
+    legacy_name = (member.get("full_name") or "").strip()
+    if legacy_name:
+        return _escape(legacy_name) if escape_html else legacy_name
+    return f"ID {member.get('telegram_user_id')}"
 
 
 def _member_role_mark(member: dict) -> str:
@@ -1171,7 +1242,7 @@ def format_group_screen(
     lines.append("")
     lines.append(GROUP_MEMBERS_HEADER_TEMPLATE.format(count=total))
     for number, member in enumerate(members[:shown], start=1):
-        name = _escape(_member_display_name(member))
+        name = format_member_name(member, escape_html=True)
         lines.append(f"{number}. {name} — {_member_role_mark(member)}")
     if shown < total:
         lines.append(f"Показаны первые {shown} из {total}")
@@ -1210,14 +1281,14 @@ def format_group_settings(
     rows: list[list[InlineKeyboardButton]] = []
 
     for number, member in enumerate(members[:shown], start=1):
-        name = _escape(_member_display_name(member))
+        name = format_member_name(member, escape_html=True)
         lines.append(f"{number}. {name} — {_member_role_mark(member)}")
         if member.get("is_owner"):
             # Право владельца снять нельзя — кнопки для него нет.
             continue
         can_post = bool(member.get("can_post"))
         marker = "✅" if can_post else "🚫"
-        button_name = _truncate(_member_display_name(member), MEMBER_NAME_BUTTON_LIMIT)
+        button_name = _truncate(format_member_name(member), MEMBER_NAME_BUTTON_LIMIT)
         rows.append(
             [
                 InlineKeyboardButton(

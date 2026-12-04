@@ -1271,3 +1271,68 @@ async def test_mark_notification_sent_posts_payload_and_secret(
     assert call["url"] == "/notifications/mark-sent"
     assert call["kwargs"]["headers"] == {"X-Internal-Secret": "s3cret"}
     assert call["kwargs"]["json"] == {"user_id": 1, "local_date": "2026-12-04"}
+
+
+# --- Шаг 25.2: сервисный секрет на всех запросах и синхронизация профиля ---
+
+
+@pytest.mark.anyio
+async def test_internal_secret_is_sent_on_regular_requests(
+    fake_http: _Recorder, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """При заданном секрете заголовок уходит и на обычные (не сервисные) запросы."""
+    monkeypatch.setattr(api_client.settings, "internal_api_secret", "s3cret")
+    fake_http.queue(_json_response(200, {"invite_code": "ABCDEFG"}))
+    fake_http.queue(_json_response(200, []))
+    fake_http.queue(_json_response(200, {"telegram_user_id": 555}))
+
+    await api_client.get_my_group(telegram_user_id=555)
+    await api_client.list_homework(telegram_user_id=555)
+    await api_client.update_profile(
+        telegram_user_id=555, first_name="Иван", username="ivan"
+    )
+
+    assert [call["kwargs"]["headers"] for call in fake_http.calls] == [
+        {"X-Internal-Secret": "s3cret"},
+        {"X-Internal-Secret": "s3cret"},
+        {"X-Internal-Secret": "s3cret"},
+    ]
+
+
+@pytest.mark.anyio
+async def test_internal_secret_is_not_sent_when_empty(
+    fake_http: _Recorder, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Пустой секрет — заголовка нет вовсе, локальный запуск не зависит от env."""
+    monkeypatch.setattr(api_client.settings, "internal_api_secret", "")
+    fake_http.queue(_json_response(200, {"invite_code": "ABCDEFG"}))
+    fake_http.queue(_json_response(200, []))
+
+    await api_client.get_my_group(telegram_user_id=555)
+    await api_client.list_homework(telegram_user_id=555)
+
+    assert all("headers" not in call["kwargs"] for call in fake_http.calls)
+
+
+@pytest.mark.anyio
+async def test_update_profile_patches_users_me(
+    fake_http: _Recorder, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(api_client.settings, "internal_api_secret", "")
+    fake_http.queue(
+        _json_response(200, {"telegram_user_id": 555, "first_name": "Иван"})
+    )
+
+    result = await api_client.update_profile(
+        telegram_user_id=555, first_name="Иван", username="@ivan"
+    )
+
+    assert result["first_name"] == "Иван"
+    call = fake_http.calls[0]
+    assert call["method"] == "PATCH"
+    assert call["url"] == "/users/me"
+    assert call["kwargs"]["params"] == {"telegram_user_id": 555}
+    assert call["kwargs"]["json"] == {
+        "first_name": "Иван",
+        "username": "@ivan",
+    }

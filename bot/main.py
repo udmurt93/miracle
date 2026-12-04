@@ -15,6 +15,7 @@ from bot.handlers import menu as menu_handlers
 from bot.handlers import notifications as notifications_handlers
 from bot.handlers import schedule as schedule_handlers
 from bot.handlers import start as start_handlers
+from bot.middlewares import ProfileSyncMiddleware
 from bot.scheduler import run_notification_scheduler
 
 logging.basicConfig(
@@ -99,6 +100,23 @@ dp.startup.register(start_notification_scheduler)
 dp.shutdown.register(stop_notification_scheduler)
 
 
+# Синхронизация профиля: один экземпляр на процесс, кэш живёт между
+# апдейтами. Подключается в `main()` перед поллингом, а не на импорте
+# модуля, чтобы тесты хендлеров не делали сетевых вызовов через общий `dp`.
+profile_sync = ProfileSyncMiddleware()
+_profile_sync_registered = False
+
+
+def setup_profile_sync() -> None:
+    """Подключить middleware профиля к сообщениям и callback-кнопкам."""
+    global _profile_sync_registered
+    if _profile_sync_registered:
+        return
+    dp.message.outer_middleware(profile_sync)
+    dp.callback_query.outer_middleware(profile_sync)
+    _profile_sync_registered = True
+
+
 async def main() -> None:
     if not settings.telegram_bot_token:
         raise RuntimeError("TELEGRAM_BOT_TOKEN is not set")
@@ -119,6 +137,7 @@ async def main() -> None:
             )
 
         await setup_bot_commands(bot)
+        setup_profile_sync()
         # bot_username прокидывается в хендлеры для сборки deep-link ссылок.
         await dp.start_polling(
             bot,

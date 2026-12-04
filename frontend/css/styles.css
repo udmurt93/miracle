@@ -1796,6 +1796,9 @@ a:focus-visible {
 .member-name {
   font-size: 14px;
   font-weight: 550;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .member-role {
@@ -2598,11 +2601,15 @@ a:focus-visible {
 
 .member-card .member-body {
   flex: 1;
+  min-width: 0;
 }
 
 .member-username {
   color: var(--muted);
   font-size: 11px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .role-badge {
@@ -2670,6 +2677,7 @@ a:focus-visible {
 
 .settings-member .member-body {
   flex: 1;
+  min-width: 0;
 }
 
 .switch-input--compact {

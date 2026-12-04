@@ -14,7 +14,7 @@ from aiogram.types import CallbackQuery, Message, ReplyKeyboardRemove
 
 from bot import api_client
 from bot.api_client import ApiError
-from bot.formatting import format_group_status
+from bot.formatting import TEXT_EXPECTED_HINT, format_group_status
 from bot.keyboards import (
     group_keyboard,
     leave_confirmation_keyboard,
@@ -41,9 +41,14 @@ def _parse_invite_arg(raw: str) -> str:
 
 MENU_HINT_TEXT = "Меню с разделами — всегда внизу 👇"
 MENU_HIDDEN_TEXT = "Вы вышли из группы. Кнопки меню скрыты — /start начнёт заново."
+# /start поверх незавершённого действия сбрасывает FSM: предупреждаем об этом
+# одной строкой в начале ответа, чтобы отмена не была молчаливой.
+STATE_CANCELLED_PREFIX = "ℹ️ Незавершённое действие отменено.\n\n"
 
 
-async def _show_status(message: Message, status: dict, bot_username: str) -> None:
+async def _show_status(
+    message: Message, status: dict, bot_username: str, prefix: str = ""
+) -> None:
     """Статус группы + постоянное нижнее меню (Шаг 19).
 
     В `/start`, после создания и после вступления inline-кнопки больше не
@@ -51,7 +56,7 @@ async def _show_status(message: Message, status: dict, bot_username: str) -> Non
     клавиатура ведёт во все разделы без слэш-команд.
     """
     await message.answer(
-        format_group_status(status, bot_username),
+        prefix + format_group_status(status, bot_username),
         parse_mode="HTML",
         reply_markup=main_menu_keyboard(),
     )
@@ -66,9 +71,10 @@ async def _show_status(message: Message, status: dict, bot_username: str) -> Non
         )
 
 
-async def _send_onboarding(message: Message) -> None:
+async def _send_onboarding(message: Message, prefix: str = "") -> None:
     await message.answer(
-        "У вас ещё нет группы. Создайте свою или присоединитесь по коду.",
+        prefix
+        + "У вас ещё нет группы. Создайте свою или присоединитесь по коду.",
         reply_markup=onboarding_keyboard(),
     )
 
@@ -81,6 +87,10 @@ async def handle_start(
     bot_username: str,
 ) -> None:
     user = message.from_user
+    # /start всегда начинает заново. Если в FSM было незавершённое действие,
+    # честно предупреждаем об отмене; без состояния ответ прежний байт-в-байт.
+    current_state = await state.get_state()
+    prefix = STATE_CANCELLED_PREFIX if current_state is not None else ""
     # Регистрация идемпотентна: повторный вызов безопасен.
     await api_client.register_user(user.id, user.full_name)
     await state.clear()
@@ -91,7 +101,8 @@ async def handle_start(
         # Deep-link приглашение: join_<code> или старый <code>.
         if current is not None:
             await message.answer(
-                "Вы уже состоите в группе — чтобы перейти в другую, "
+                prefix
+                + "Вы уже состоите в группе — чтобы перейти в другую, "
                 "сначала выйдите из текущей (/leave)."
             )
             await _show_status(message, current, bot_username)
@@ -102,18 +113,19 @@ async def handle_start(
         except ApiError as error:
             if error.status_code == 404:
                 await message.answer(
-                    "Код приглашения не найден — возможно, он устарел.",
+                    prefix
+                    + "Код приглашения не найден — возможно, он устарел.",
                     reply_markup=onboarding_keyboard(),
                 )
                 return
             raise
-        await _show_status(message, status, bot_username)
+        await _show_status(message, status, bot_username, prefix)
         return
 
     if current is not None:
-        await _show_status(message, current, bot_username)
+        await _show_status(message, current, bot_username, prefix)
     else:
-        await _send_onboarding(message)
+        await _send_onboarding(message, prefix)
 
 
 @router.callback_query(F.data == "onboarding:create")
@@ -160,7 +172,7 @@ async def handle_join_request(callback: CallbackQuery, state: FSMContext) -> Non
     await callback.answer()
 
 
-@router.message(OnboardingStates.waiting_for_code)
+@router.message(OnboardingStates.waiting_for_code, F.text)
 async def handle_invite_code(
     message: Message,
     state: FSMContext,
@@ -181,6 +193,12 @@ async def handle_invite_code(
 
     await state.clear()
     await _show_status(message, status, bot_username)
+
+
+@router.message(OnboardingStates.waiting_for_code, ~F.text)
+async def handle_invite_code_media(message: Message) -> None:
+    """Медиа вместо кода приглашения: просим текст, состояние сохраняем."""
+    await message.answer(TEXT_EXPECTED_HINT)
 
 
 @router.message(Command("leave"))

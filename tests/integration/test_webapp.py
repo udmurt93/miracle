@@ -474,3 +474,19 @@ def test_dev_bearer_syncs_timezone_and_updates_notifications(
     assert reset.status_code == 200, reset.text
     assert reset.json()["timezone_offset_minutes"] == 180
     assert reset.json()["timezone_is_manual"] is False
+
+
+def test_group_view_renders_first_name_and_username(client, webapp_env) -> None:
+    """Шаг 25.2: имена и @username участников в Mini App, только textContent."""
+    group = client.get("/app/js/views/group.js")
+    assert group.status_code == 200
+
+    text = group.text
+    assert "memberPrimary" in text
+    assert "memberSecondary" in text
+    assert "memberInitial" in text
+    assert "member.first_name" in text
+    assert "member.username" in text
+    # Данные из Telegram выводятся текстом, а не как HTML.
+    assert "text: memberPrimary(member)" in text
+    assert "text: secondary" in text

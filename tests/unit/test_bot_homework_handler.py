@@ -33,6 +33,7 @@ from bot.formatting import (
     EDIT_DESCRIPTION_EMPTY_TEXT,
     EDIT_DEADLINE_INVALID_TEXT,
     EDIT_NOT_ALLOWED_TEXT,
+    TEXT_EXPECTED_HINT,
 )
 from bot.keyboards import BTN_GROUP, BTN_HOMEWORK, BTN_SCHEDULE, BTN_SEARCH
 from bot.states import HomeworkEditStates, HomeworkStates, SearchStates
@@ -2296,3 +2297,104 @@ async def test_menu_button_resets_edit_state(
     assert await _state(dp, bot, 2117) is None
     # Нажатие меню не стало новым предметом.
     assert editable_api["update"] == []
+
+
+# --- Шаг 25.2: архив и медиа в текстовых FSM-шагах ---
+
+
+@pytest.mark.anyio
+async def test_toggle_in_archive_reloads_archive_not_actual(
+    dp, bot, session_fake, monkeypatch
+) -> None:
+    """Отметка из архива перерисовывает архивный список с той же сортировкой."""
+    list_calls: list[tuple] = []
+
+    async def fake_toggle(*args, **kwargs) -> dict:
+        return {"completed": True}
+
+    async def fake_list(user_id, include_archived=False, **kwargs):
+        list_calls.append((user_id, include_archived, kwargs.get("sort_by")))
+        return HOMEWORK_ITEMS
+
+    _patch(monkeypatch, toggle_completion=fake_toggle, list_homework=fake_list)
+
+    await feed_callback(dp, bot, "toggle:7:1:subject", 2120)
+
+    assert list_calls == [(2120, True, "subject")]
+    callbacks = _buttons(session_fake.edits[-1]["reply_markup"])
+    # Кнопка возврата ведёт к актуальным, значит показан именно архив.
+    assert "list:archive:0:subject" in callbacks
+    assert "toggle:7:1:subject" in callbacks
+
+
+@pytest.mark.anyio
+async def test_toggle_old_callback_still_returns_actual_list(
+    dp, bot, session_fake, monkeypatch
+) -> None:
+    """Старый формат `toggle:<id>` остаётся совместимым: актуальные задания."""
+    list_calls: list[tuple] = []
+
+    async def fake_toggle(*args, **kwargs) -> dict:
+        return {"completed": True}
+
+    async def fake_list(user_id, include_archived=False, **kwargs):
+        list_calls.append((user_id, include_archived, kwargs.get("sort_by")))
+        return HOMEWORK_ITEMS
+
+    _patch(monkeypatch, toggle_completion=fake_toggle, list_homework=fake_list)
+
+    await feed_callback(dp, bot, "toggle:7", 2121)
+
+    assert list_calls == [(2121, False, "deadline")]
+
+
+@pytest.mark.anyio
+async def test_photo_in_search_state_asks_for_text_and_keeps_state(
+    dp, bot, session_fake, monkeypatch
+) -> None:
+    async def fake_group(user_id: int) -> dict:
+        return {"id": 1, "invite_code": "ABC1234", "is_owner": True}
+
+    _patch(monkeypatch, get_my_group=fake_group)
+
+    await feed_message(dp, bot, "/search", 2122)
+    assert await _state(dp, bot, 2122) == SearchStates.waiting_for_query
+
+    await feed_message(
+        dp, bot, None, 2122, update_id=3, photo=photo_sizes()
+    )
+
+    assert session_fake.sent[-1]["text"] == TEXT_EXPECTED_HINT
+    # Подсказка не сбрасывает ожидание запроса.
+    assert await _state(dp, bot, 2122) == SearchStates.waiting_for_query
+
+
+@pytest.mark.anyio
+async def test_photo_in_clarification_state_asks_for_text_and_keeps_state(
+    dp, bot, session_fake, monkeypatch, draft_and_save
+) -> None:
+    _draft_calls, _save_calls = draft_and_save
+
+    await feed_message(dp, bot, "матан №5", 2123)
+    await feed_callback(
+        dp,
+        bot,
+        "hw:clarify",
+        2123,
+        update_id=3,
+        message_id=_draft_message_id(session_fake),
+    )
+    assert (
+        await _state(dp, bot, 2123)
+        == HomeworkStates.waiting_for_clarification
+    )
+
+    await feed_message(
+        dp, bot, None, 2123, update_id=4, photo=photo_sizes()
+    )
+
+    assert session_fake.sent[-1]["text"] == TEXT_EXPECTED_HINT
+    assert (
+        await _state(dp, bot, 2123)
+        == HomeworkStates.waiting_for_clarification
+    )
