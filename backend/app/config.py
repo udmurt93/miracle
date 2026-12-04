@@ -48,6 +48,11 @@ class Settings(BaseSettings):
     # Локальный dev-вход по telegram_user_id без подписи Telegram. Строго
     # выключен по умолчанию: включает только явный WEBAPP_DEV_MODE=true.
     webapp_dev_mode: bool = False
+    # Внутренний секрет сервисных эндпоинтов рассылки уведомлений
+    # (`GET /notifications/due`, `POST /notifications/mark-sent`). Планировщик
+    # передаёт его в заголовке X-Internal-Secret. Пустая строка — проверка
+    # выключена (локальная разработка и тесты).
+    internal_api_secret: str = ""
 
 
 @lru_cache

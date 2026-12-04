@@ -13,6 +13,7 @@ from sqlalchemy import (
     Text,
     UniqueConstraint,
     func,
+    text,
 )
 from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
@@ -97,6 +98,11 @@ class User(Base):
         foreign_keys="HomeworkItem.created_by",
     )
     completions: Mapped[list[Completion]] = relationship(back_populates="user")
+    notification_settings: Mapped[NotificationSettings | None] = relationship(
+        back_populates="user",
+        cascade="all, delete-orphan",
+        uselist=False,
+    )
 
 
 class Subject(Base):
@@ -252,3 +258,53 @@ class Completion(Base):
 
     homework_item: Mapped[HomeworkItem] = relationship(back_populates="completions")
     user: Mapped[User] = relationship(back_populates="completions")
+
+
+class NotificationSettings(Base):
+    """Настройки напоминаний о дедлайнах (Шаг 24.1), 1-к-1 с users.
+
+    Строки может не быть: её отсутствие означает настройки по умолчанию
+    (включено, 19:00, за 1 день, с просроченными, UTC+3). Строка создаётся
+    только при первом изменении настроек или после первой отправки сводки
+    (`last_notified_date`), поэтому у большинства участников её нет.
+
+    Время хранится строкой "HH:MM" и смещением от UTC в минутах, без
+    зависимости от tzdata: `datetime.timezone(timedelta(minutes=offset))`
+    работает в любом окружении. `timezone_is_manual` защищает ручной выбор
+    пояса от автоопределения из Mini App.
+    """
+
+    __tablename__ = "notification_settings"
+
+    user_id: Mapped[int] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), primary_key=True
+    )
+    enabled: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default=text("true")
+    )
+    # "HH:MM" по МЕСТНОМУ времени пользователя.
+    notify_time: Mapped[str] = mapped_column(
+        String(5), nullable=False, default="19:00", server_default="19:00"
+    )
+    # Отсортированный CSV горизонтов из {0, 1, 2, 3, 7}: "1" или "0,1,3".
+    days_before: Mapped[str] = mapped_column(
+        String(50), nullable=False, default="1", server_default="1"
+    )
+    include_overdue: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=True, server_default=text("true")
+    )
+    # Смещение от UTC в минутах; 180 = UTC+3 (МСК).
+    timezone_offset_minutes: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=180, server_default="180"
+    )
+    timezone_is_manual: Mapped[bool] = mapped_column(
+        Boolean, nullable=False, default=False, server_default=text("false")
+    )
+    # Локальная дата пользователя, за которую сводка уже доставлена. Защита
+    # от повторной отправки после рестарта контейнера в том же часовом окне.
+    last_notified_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime, server_default=func.now(), onupdate=func.now(), nullable=False
+    )
+
+    user: Mapped[User] = relationship(back_populates="notification_settings")

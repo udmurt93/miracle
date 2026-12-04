@@ -46,7 +46,9 @@ psycopg 3, aiogram 3, google-genai, pytest.
   по `(weekday, subject, week_type)` (две пары одного предмета в день — норма),
   `POST /schedule/draft` принимает до 10 файлов одного расписания и разбирает
   их ОДНИМ запросом к LLM (`parse_schedule_sources`).
-- Шаги 1–23.2 закоммичены; **Шаг 21 закрыт** — резервный OpenAI-совместимый
+- Шаги 1–24.1 закоммичены; **Шаг 24.1 закрыт** — бэкенд гибких
+  уведомлений о дедлайнах (местное время, окно догона, защита от дублей,
+  `X-Internal-Secret`). Ранее **Шаг 21 закрыт** — резервный OpenAI-совместимый
   LLM-провайдер (NVIDIA NIM и аналоги): при 503 «high demand» у Gemini
   переключение идёт сразу (одна попытка на модель), фото ужимается до
   ~1280 px / JPEG q=75. Ранее **Шаг 20.2 закрыт** — Telegram Mini App завершён (экраны «Расписание» и «Группа», под-экран «Настройки группы», импорт расписания, QR, права публикации). Ранее **Шаг 19 закрыт** (нижнее меню бота вместо
@@ -97,17 +99,18 @@ psycopg 3, aiogram 3, google-genai, pytest.
 
 | Путь | Назначение |
 |---|---|
-| `backend/app/models.py` | 7 таблиц: Group, User, Subject, HomeworkItem, Attachment, Completion, ScheduleEntry |
+| `backend/app/models.py` | 8 таблиц: Group, User, Subject, HomeworkItem, Attachment, Completion, ScheduleEntry, NotificationSettings |
+| `backend/app/notifications.py` | настройки напоминаний, окно срабатывания по местному времени, сборка сводок |
 | `backend/app/schemas.py` | Pydantic-схемы HTTP API |
 | `backend/app/crud.py` | вся работа с БД; `flush()` без `commit()` |
 | `backend/app/storage.py` | локальное хранилище вложений: белый список, save/resolve/delete |
 | `backend/app/auth.py` | initData → JWT, Bearer-dependency, согласование id |
 | `backend/app/invites.py` | сборка deep-link `?start=join_<code>` |
-| `backend/app/routers/` | `auth.py`, `groups.py`, `homework.py`, `attachments.py`, `schedule.py` |
+| `backend/app/routers/` | `auth.py`, `groups.py`, `homework.py`, `attachments.py`, `schedule.py`, `notifications.py` |
 | `backend/app/llm/client.py` | единственная точка вызова провайдера |
 | `backend/app/llm/parser.py` | парсинг ДЗ, дедуп, распознавание расписания, CSV/XLSX |
 | `backend/app/llm/schemas.py` | внутренние схемы LLM (отдельно от API) |
-| `backend/alembic/versions/` | 7 миграций: initial → invite/policy → week modes → personal schedules → attach storage → schedule lesson details → personal homework scope |
+| `backend/alembic/versions/` | 8 миграций: initial → invite/policy → week modes → personal schedules → attach storage → schedule lesson details → personal homework scope → notification settings |
 | `bot/api_client.py` | единственный HTTP-клиент бота к API |
 | `bot/formatting.py` | чистые форматтеры HTML и клавиатур |
 | `bot/handlers/` | `start`, `groups`, `homework`, `members`, `schedule`, `errors` |
@@ -124,6 +127,7 @@ psycopg 3, aiogram 3, google-genai, pytest.
 | ДЗ | `POST /homework/draft`, `POST /homework`, `GET /homework?include_archived=&sort_by=subject|deadline&scope=all|group|personal`, `GET /homework/search?q=`, `GET /homework/{id}`, `PATCH /homework/{id}`, `DELETE /homework/{id}`, `POST /homework/{id}/toggle-completion`, `POST /homework/{id}/attachments` |
 | Вложения | `GET /attachments/{id}` (Bearer или `telegram_user_id`), `DELETE /attachments/{id}` |
 | Расписание | `GET /schedule?scope=`, `POST /schedule`, `POST /schedule/delete`, `POST /schedule/mode`, `POST /schedule/personal/copy`, `POST /schedule/personal/clear`, `POST /schedule/draft`, `POST /schedule/bulk` |
+| Уведомления | `GET /notifications/settings`, `PATCH /notifications/settings` (Bearer или `telegram_user_id`), `GET /notifications/due`, `POST /notifications/mark-sent` (`X-Internal-Secret`) |
 | Служебное | `GET /health` |
 
 Сроки в ответах ДЗ пересчитываются под активное расписание запрашивающего
@@ -164,6 +168,7 @@ psycopg 3, aiogram 3, google-genai, pytest.
 | 22.1 | бэкенд: полноценное расписание — `lesson_number`/`lesson_time`/`room`/`teacher` в модели, схемах, CRUD и LLM; снята уникальность слота (2+ пары одного предмета в день), сортировка дня `(weekday, lesson_number NULLS LAST, lesson_time NULLS LAST, id)`; `parse_schedule_sources` (текст + таблицы + фото одним запросом), мультифайловый `POST /schedule/draft` (до 10 файлов, 400/413), миграция `9f1a2b3c4d5e` |
 | 22.2 | бот + Mini App: 4 вкладки периода с реальными датами Пн–Вс и раздельной чётностью в `biweekly`; ДЗ только под последней повторяющейся парой дня; бот показывает номер пары и предмет (без времени/аудитории/преподавателя), Mini App — все поля; предпросмотр импорта делится на «Нечётная/Чётная неделя»; альбом из до 10 фото/файлов разбирается одним запросом (`files=[...]`), лимиты 10 файлов × 10 МБ; ручное добавление пары с опциональными деталями |
 | 23.1 | бэкенд: личные ДЗ (`personal_user_id`), создание `scope=personal` без права публикации, `PATCH`/`DELETE /homework/{id}` и `DELETE /attachments/{id}`, единая матрица `can_view_homework`/`can_edit_homework` (чужое личное — 404, групповое без права — 403), `is_personal`/`can_edit` в ответе, `scope` в списке, изоляция поиска/дедупликации/отметок/файлов, чистка файлов при удалении и выходе из группы, миграция `a1c4e7d92b30` |
+| 24.1 | бэкенд: таблица `notification_settings` (1-к-1 с `users`), гибкие горизонты `{0,1,2,3,7}`, местное время через смещение от UTC (без `tzdata`), 60-минутное окно догона с переходом через полночь, `last_notified_date` от повторной отправки, `GET/PATCH /notifications/settings`, `GET /notifications/due`, `POST /notifications/mark-sent` за `X-Internal-Secret`, миграция `c5f2a8e13d47` |
 | 23.2 | бот + Mini App: выбор области черновика «Для группы / Для себя» (`hw_scope:toggle`, без права публикации — сразу личное), метка `🔒 Личное` в списке/расписании/поиске, карточка правки (`hw_edit`, предмет/описание/срок 3 режимами/вложения), удаление с подтверждением (`hw_del` → `hw_del_ok`), `PATCH`/`DELETE` в `bot/api_client.py`; Mini App: pill-переключатель области в шторке, бейдж и фильтр «Личные», режим правки в `task_modal.js`, модалка удаления, `deleteAttachment`/`addAttachment` с лимитами 5×10 МБ |
 
 ## Инварианты и ключевые решения
@@ -420,7 +425,7 @@ psycopg 3, aiogram 3, google-genai, pytest.
 
 | Что | Когда |
 |---|---|
-| Нет напоминаний о дедлайнах (нужен планировщик + миграция) | post-MVP |
+| Планировщик рассылки (`/notifications/due`) живёт вне репозитория | при деплое |
 | Поиск: максимум 20 результатов, без постраничности | при росте базы |
 | Отметка выполнения в архиве возвращает список к актуальным | при жалобах |
 | Просрочка считается по локальной дате процесса | при нескольких TZ |
@@ -450,7 +455,8 @@ psycopg 3, aiogram 3, google-genai, pytest.
 
 ## Что дальше
 
-1. **Напоминания о дедлайнах** — планировщик, признак отправки, миграция.
+1. **Шаг 24.2** — бот/планировщик: рассылка по `/notifications/due` и
+   настройки напоминаний в Mini App.
 2. **Post-MVP:** праздники/переносы, полное закрытие API (legacy-путь бота),
    Redis для FSM, постраничность, VK/мини-приложение.
 
@@ -530,3 +536,17 @@ fallback при 503, импорт фото/CSV/XLSX/текста с предпр
 модалка подтверждения удаления и очистка всех `blobUrl` через
 `URL.revokeObjectURL`. Тестов: 805 (`pytest tests -q`), включая сквозной
 Bearer-сценарий «создать личное ДЗ → PATCH → DELETE» без `telegram_user_id`.
+
+Шаг 24.1 (гибкие уведомления о дедлайнах, бэкенд) закрыт: добавлена таблица
+`notification_settings` (1-к-1 с `users`, миграция `c5f2a8e13d47`), настройки
+(вкл/выкл, `HH:MM`, горизонты `{0,1,2,3,7}`, просрочка, смещение UTC в минутах,
+флаг ручного пояса), сборка сводок `collect_due_notifications` с 60-минутным
+окном догона, переходом через полночь и защитой от дублей по локальной дате,
+`mark_notification_sent`, API `GET/PATCH /notifications/settings`,
+`GET /notifications/due`, `POST /notifications/mark-sent` за
+`X-Internal-Secret` (`hmac.compare_digest`, пустой секрет — проверка выключена).
+Задания выбираются той же матрицей видимости, что `GET /homework`: групповые +
+свои личные, не выполненные, не архивные; срок — действующий для пользователя
+(личное расписание перекрывает общее). Пустая сводка = пользователь молчит.
+Тестов: 843 (`pytest tests -q`, строго офлайн), `alembic upgrade head →
+downgrade -1 → upgrade head → check` чистый на локальном Postgres.

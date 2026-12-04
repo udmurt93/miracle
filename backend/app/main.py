@@ -4,7 +4,14 @@ from fastapi import FastAPI
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
-from backend.app.routers import attachments, auth, groups, homework, schedule
+from backend.app.routers import (
+    attachments,
+    auth,
+    groups,
+    homework,
+    notifications,
+    schedule,
+)
 
 # Корень репозитория вычисляем от файла, а не от текущей рабочей директории:
 # uvicorn может быть запущен из любой папки, а frontend/ лежит рядом с backend/.
@@ -17,6 +24,7 @@ app.include_router(homework.router)
 app.include_router(attachments.router)
 app.include_router(groups.router)
 app.include_router(schedule.router)
+app.include_router(notifications.router)
 
 
 @app.get("/health")

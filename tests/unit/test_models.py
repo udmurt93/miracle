@@ -22,6 +22,7 @@ def test_metadata_has_all_tables() -> None:
         "attachments",
         "completions",
         "schedule_entries",
+        "notification_settings",
     }
 
 

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from datetime import date, datetime
 from typing import Literal, get_args
 
@@ -511,3 +512,130 @@ class HomeworkUpdateRequest(BaseModel):
     def _subject_stripped(cls, value: str | None) -> str | None:
         # Пустая строка остаётся пустой и трактуется как «снять предмет».
         return value.strip() if value is not None else None
+
+
+# --- Гибкие уведомления о дедлайнах (Шаг 24.1) ---
+
+# Допустимые горизонты напоминания в днях до срока:
+# 0 — в день сдачи, 1 — за день, 2 — за два, 3 — за три, 7 — за неделю.
+ALLOWED_NOTIFY_DAYS_BEFORE = (0, 1, 2, 3, 7)
+
+# Смещение часового пояса от UTC в минутах: -12:00 … +14:00.
+MIN_TIMEZONE_OFFSET_MINUTES = -720
+MAX_TIMEZONE_OFFSET_MINUTES = 840
+
+# "HH:MM" строго два разряда: "9:00" — невалидно, "09:00" — валидно.
+_NOTIFY_TIME_PATTERN = re.compile(r"^([01][0-9]|2[0-3]):[0-5][0-9]$")
+
+
+def parse_notify_time(value: str) -> str:
+    """Проверить "HH:MM" (00..23, 00..59) и вернуть нормализованную строку."""
+    if not isinstance(value, str) or not _NOTIFY_TIME_PATTERN.match(value):
+        raise ValueError('notify_time must be in "HH:MM" format (00:00..23:59)')
+    return value
+
+
+def normalize_days_before(value: list[int]) -> list[int]:
+    """Оставить допустимые горизонты, убрать повторы и отсортировать."""
+    if not isinstance(value, list):
+        raise ValueError("days_before must be a list of integers")
+    normalized: list[int] = []
+    for item in value:
+        if isinstance(item, bool) or not isinstance(item, int):
+            raise ValueError("days_before must contain integers")
+        if item not in ALLOWED_NOTIFY_DAYS_BEFORE:
+            raise ValueError(
+                "days_before must contain only "
+                f"{sorted(ALLOWED_NOTIFY_DAYS_BEFORE)}"
+            )
+        normalized.append(item)
+    return sorted(set(normalized))
+
+
+class NotificationSettingsOut(BaseModel):
+    """Действующие настройки напоминаний пользователя."""
+
+    enabled: bool
+    notify_time: str
+    # Отсортированный список уникальных горизонтов, например [1, 3].
+    days_before: list[int]
+    include_overdue: bool
+    timezone_offset_minutes: int
+    timezone_is_manual: bool
+
+
+class NotificationSettingsUpdateRequest(BaseModel):
+    """Частичное обновление настроек (PATCH): важны поля из model_fields_set.
+
+    `timezone_offset_minutes` — ручная установка пояса: если `timezone_is_manual`
+    не передан явно, флаг становится True. `auto_timezone_offset_minutes` —
+    автосинхронизация из Mini App: применяется только к пользователям без
+    ручного пояса и никогда не включает флаг ручного режима.
+    """
+
+    enabled: bool | None = None
+    notify_time: str | None = None
+    days_before: list[int] | None = None
+    include_overdue: bool | None = None
+    timezone_offset_minutes: int | None = Field(
+        default=None,
+        ge=MIN_TIMEZONE_OFFSET_MINUTES,
+        le=MAX_TIMEZONE_OFFSET_MINUTES,
+    )
+    timezone_is_manual: bool | None = None
+    auto_timezone_offset_minutes: int | None = Field(
+        default=None,
+        ge=MIN_TIMEZONE_OFFSET_MINUTES,
+        le=MAX_TIMEZONE_OFFSET_MINUTES,
+    )
+
+    @field_validator("notify_time")
+    @classmethod
+    def _notify_time_valid(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return parse_notify_time(value)
+
+    @field_validator("days_before")
+    @classmethod
+    def _days_before_valid(cls, value: list[int] | None) -> list[int] | None:
+        if value is None:
+            return None
+        return normalize_days_before(value)
+
+
+class NotificationHomeworkOut(BaseModel):
+    """Задание в готовой сводке для планировщика/бота."""
+
+    id: int
+    subject: str | None
+    description: str
+    deadline: date
+    is_personal: bool
+    attachments_count: int
+
+
+class NotificationBucketOut(BaseModel):
+    """Корзина «за N дней»: target_date = trigger_date + N."""
+
+    days_before: int
+    target_date: date
+    items: list[NotificationHomeworkOut]
+
+
+class DueNotificationOut(BaseModel):
+    """Сводка одному пользователю за конкретную локальную дату."""
+
+    user_id: int
+    telegram_user_id: int
+    local_date: date
+    timezone_offset_minutes: int
+    overdue: list[NotificationHomeworkOut]
+    upcoming: list[NotificationBucketOut]
+
+
+class NotificationMarkSentRequest(BaseModel):
+    """Отметка «сводка за local_date доставлена» (защита от дублей)."""
+
+    user_id: int
+    local_date: date
