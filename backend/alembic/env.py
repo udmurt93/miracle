@@ -5,7 +5,7 @@ from sqlalchemy import pool
 
 from alembic import context
 
-from backend.app.config import settings
+from backend.app.config import normalize_database_url, settings
 from backend.app.models import Base
 
 # this is the Alembic Config object, which provides
@@ -19,7 +19,10 @@ if config.config_file_name is not None:
 
 # Database URL comes from Settings (.env), never hardcoded in alembic.ini.
 # "%" is escaped because configparser performs interpolation on option values.
-config.set_main_option("sqlalchemy.url", settings.database_url.replace("%", "%%"))
+config.set_main_option(
+    "sqlalchemy.url",
+    normalize_database_url(settings.database_url).replace("%", "%%"),
+)
 
 # Model metadata for 'autogenerate' support.
 target_metadata = Base.metadata

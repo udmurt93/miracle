@@ -600,3 +600,111 @@ def test_valid_magic_bytes_are_accepted(
 
     assert len(item["attachments"]) == 1
     assert item["attachments"][0]["mime_type"] == mime_type
+
+
+# --- S3-режим (Шаг 26.1) ------------------------------------------------
+
+
+@pytest.fixture
+def s3_storage(monkeypatch):
+    """STORAGE_BACKEND=s3 с настоящим S3Client и in-memory транспортом."""
+    import httpx
+
+    from backend.app import storage
+    from backend.app.s3_client import S3Client
+
+    monkeypatch.setenv("STORAGE_BACKEND", "s3")
+    monkeypatch.setenv("S3_ENDPOINT_URL", "https://storage.example")
+    monkeypatch.setenv("S3_BUCKET", "miracle")
+    monkeypatch.setenv("S3_ACCESS_KEY_ID", "key")
+    monkeypatch.setenv("S3_SECRET_ACCESS_KEY", "secret")
+    get_settings.cache_clear()
+
+    store: dict[str, bytes] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        key = request.url.path.split("/", 2)[2]
+        if request.method == "PUT":
+            store[key] = request.content
+            return httpx.Response(200)
+        if request.method == "GET":
+            if key not in store:
+                return httpx.Response(404)
+            return httpx.Response(200, content=store[key])
+        if request.method == "DELETE":
+            store.pop(key, None)
+            return httpx.Response(204)
+        return httpx.Response(405)
+
+    client = S3Client(
+        endpoint_url="https://storage.example",
+        bucket="miracle",
+        access_key_id="key",
+        secret_access_key="secret",
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    storage.set_s3_client(client)
+    try:
+        yield store
+    finally:
+        storage.set_s3_client(None)
+        get_settings.cache_clear()
+
+
+def test_s3_attachment_upload_download_delete(
+    owner_client, session_factory, s3_storage
+) -> None:
+    item = _create_homework(owner_client, [_png_attachment()])
+    attachment = item["attachments"][0]
+    assert attachment["download_url"] == f"/attachments/{attachment['id']}"
+
+    stored = session_factory().get(Attachment, attachment["id"])
+    assert stored.storage_path.startswith("attachments/")
+    assert s3_storage[stored.storage_path] == PNG_BYTES
+
+    headers = _auth_headers(OWNER_TG_ID)
+    response = owner_client.get(
+        f"/attachments/{attachment['id']}", headers=headers
+    )
+    assert response.status_code == 200, response.text
+    assert response.content == PNG_BYTES
+    assert response.headers["content-type"] == "image/png"
+    assert response.headers["content-disposition"].startswith("inline")
+    assert response.headers["x-content-type-options"] == "nosniff"
+
+    delete_response = owner_client.delete(
+        f"/attachments/{attachment['id']}", headers=headers
+    )
+    assert delete_response.status_code == 204
+    assert stored.storage_path not in s3_storage
+
+
+def test_s3_attachment_download_missing_object_returns_404(
+    owner_client, s3_storage
+) -> None:
+    item = _create_homework(owner_client, [_pdf_attachment()])
+    attachment = item["attachments"][0]
+    # Объект пропал из бакета — это тот же 404, что и «нет вложения».
+    s3_storage.clear()
+
+    response = owner_client.get(
+        f"/attachments/{attachment['id']}", headers=_auth_headers(OWNER_TG_ID)
+    )
+    assert response.status_code == 404
+
+
+def test_s3_delete_homework_removes_objects(
+    owner_client, session_factory, s3_storage
+) -> None:
+    item = _create_homework(owner_client, [_png_attachment(), _pdf_attachment()])
+    stored_paths = [
+        session_factory().get(Attachment, attachment["id"]).storage_path
+        for attachment in item["attachments"]
+    ]
+    assert all(path in s3_storage for path in stored_paths)
+
+    response = owner_client.delete(
+        f"/homework/{item['id']}", headers=_auth_headers(OWNER_TG_ID)
+    )
+    assert response.status_code == 204
+    assert all(path not in s3_storage for path in stored_paths)

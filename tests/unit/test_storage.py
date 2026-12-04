@@ -216,3 +216,145 @@ def test_magic_bytes_accept_valid_content(data, mime_type) -> None:
 )
 def test_is_inline_mime(mime_type, expected) -> None:
     assert storage.is_inline_mime(mime_type) is expected
+
+
+# --- S3-режим (Шаг 26.1) ------------------------------------------------
+
+
+@pytest.fixture
+def s3_store(monkeypatch):
+    """S3-режим с настоящим S3Client, но in-memory хранилищем вместо сети."""
+    import httpx
+
+    from backend.app.config import get_settings
+    from backend.app.s3_client import S3Client
+
+    monkeypatch.setenv("STORAGE_BACKEND", "s3")
+    monkeypatch.setenv("S3_ENDPOINT_URL", "https://storage.example")
+    monkeypatch.setenv("S3_BUCKET", "miracle")
+    monkeypatch.setenv("S3_ACCESS_KEY_ID", "key")
+    monkeypatch.setenv("S3_SECRET_ACCESS_KEY", "secret")
+    monkeypatch.setenv("S3_PREFIX", "attachments")
+    get_settings.cache_clear()
+
+    store: dict[str, bytes] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        # path-style: /<bucket>/<key>
+        key = request.url.path.split("/", 2)[2]
+        if request.method == "PUT":
+            store[key] = request.content
+            return httpx.Response(200)
+        if request.method == "GET":
+            if key not in store:
+                return httpx.Response(404)
+            return httpx.Response(200, content=store[key])
+        if request.method == "DELETE":
+            store.pop(key, None)
+            return httpx.Response(204)
+        return httpx.Response(405)
+
+    client = S3Client(
+        endpoint_url="https://storage.example",
+        bucket="miracle",
+        access_key_id="key",
+        secret_access_key="secret",
+        client=httpx.Client(transport=httpx.MockTransport(handler)),
+    )
+    storage.set_s3_client(client)
+    try:
+        yield store
+    finally:
+        storage.set_s3_client(None)
+        get_settings.cache_clear()
+
+
+def test_s3_roundtrip_save_read_delete(tmp_path, s3_store) -> None:
+    key, mime_type, size = storage.save_attachment_bytes(
+        tmp_path,
+        12,
+        PDF_BYTES,
+        filename="task.pdf",
+        mime_type="application/pdf",
+    )
+
+    assert key.startswith("attachments/12/")
+    assert key.endswith(".pdf")
+    assert mime_type == "application/pdf"
+    assert size == len(PDF_BYTES)
+    assert s3_store[key] == PDF_BYTES
+    # В режиме s3 на диск ничего не пишется.
+    assert list(tmp_path.iterdir()) == []
+
+    assert storage.read_attachment_bytes(tmp_path, key) == PDF_BYTES
+
+    storage.delete_attachment_file(tmp_path, key)
+    assert key not in s3_store
+    # Повторное удаление — идемпотентно.
+    storage.delete_attachment_file(tmp_path, key)
+
+
+def test_s3_read_missing_object_raises_file_not_found(tmp_path, s3_store) -> None:
+    with pytest.raises(FileNotFoundError):
+        storage.read_attachment_bytes(tmp_path, "attachments/12/missing.pdf")
+
+
+def test_s3_checks_magic_bytes_before_upload(tmp_path, s3_store) -> None:
+    """Подмена содержимого отклоняется ДО отправки в бакет."""
+    with pytest.raises(storage.InvalidFileContentError):
+        storage.save_attachment_bytes(
+            tmp_path,
+            1,
+            PNG_BYTES,
+            filename="fake.pdf",
+            mime_type="application/pdf",
+        )
+    assert s3_store == {}
+
+
+def test_s3_checks_type_before_upload(tmp_path, s3_store) -> None:
+    with pytest.raises(storage.UnsupportedFileTypeError):
+        storage.save_attachment_bytes(
+            tmp_path,
+            1,
+            b"<html></html>",
+            filename="evil.html",
+            mime_type="text/html",
+        )
+    assert s3_store == {}
+
+
+def test_s3_missing_configuration_raises_value_error(monkeypatch) -> None:
+    from backend.app.config import get_settings
+
+    monkeypatch.setenv("STORAGE_BACKEND", "s3")
+    monkeypatch.setenv("S3_ENDPOINT_URL", "https://storage.example")
+    monkeypatch.setenv("S3_BUCKET", "")
+    monkeypatch.setenv("S3_ACCESS_KEY_ID", "")
+    monkeypatch.setenv("S3_SECRET_ACCESS_KEY", "")
+    get_settings.cache_clear()
+    try:
+        with pytest.raises(ValueError):
+            storage.get_s3_client()
+    finally:
+        storage.set_s3_client(None)
+        get_settings.cache_clear()
+
+
+@pytest.mark.parametrize(
+    "relative_key", ["../secret.pdf", "12/../../secret.pdf", "/12/a.pdf"]
+)
+def test_build_s3_key_strips_leading_slash_and_rejects_traversal(
+    relative_key: str,
+) -> None:
+    if relative_key == "/12/a.pdf":
+        assert storage.build_s3_key("attachments", relative_key) == (
+            "attachments/12/a.pdf"
+        )
+        return
+    with pytest.raises(ValueError):
+        storage.build_s3_key("attachments", relative_key)
+
+
+def test_build_s3_key_handles_empty_prefix() -> None:
+    assert storage.build_s3_key("", "12/a.pdf") == "12/a.pdf"

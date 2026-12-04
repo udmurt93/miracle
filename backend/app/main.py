@@ -1,9 +1,13 @@
+import logging
 from pathlib import Path
 
-from fastapi import FastAPI
-from fastapi.responses import FileResponse
+from fastapi import Depends, FastAPI
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
+from sqlalchemy import text
+from sqlalchemy.orm import Session
 
+from backend.app.db import get_db
 from backend.app.routers import (
     attachments,
     auth,
@@ -12,6 +16,8 @@ from backend.app.routers import (
     notifications,
     schedule,
 )
+
+logger = logging.getLogger("miracle.api.health")
 
 # Корень репозитория вычисляем от файла, а не от текущей рабочей директории:
 # uvicorn может быть запущен из любой папки, а frontend/ лежит рядом с backend/.
@@ -28,7 +34,20 @@ app.include_router(notifications.router)
 
 
 @app.get("/health")
-def health() -> dict[str, str]:
+def health(session: Session = Depends(get_db)):
+    """Лёгкий healthcheck: процесс жив И БД отвечает на `SELECT 1`.
+
+    Railway (и любой балансировщик) должен видеть 503, пока БД недоступна:
+    иначе трафик идёт в инстанс, который не может обслужить запросы.
+    """
+    try:
+        session.execute(text("SELECT 1"))
+    except Exception:  # noqa: BLE001 — любой сбой БД = 503, а не 500
+        logger.exception("Healthcheck failed: database is unavailable")
+        return JSONResponse(
+            status_code=503,
+            content={"status": "error", "detail": "database unavailable"},
+        )
     return {"status": "ok"}
 
 

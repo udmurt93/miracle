@@ -6,13 +6,13 @@
 
 ## Текущее состояние
 
-- **Шаг 25 закрыт.** 25.1 — профиль пользователя (`first_name`/`username`),
-  `PATCH /users/me`, `X-Internal-Secret` для legacy-пути, magic-bytes и лимиты
-  длины. 25.2 — бот шлёт `X-Internal-Secret` на все запросы, синхронизирует
-  профиль middleware, показывает имена/`@username` в группе, три UX-фикса
-  (архив, медиа в текстовых FSM, `/start` поверх черновика) и Mini App с
-  именами/инициалами участников.
-- **Тесты:** `pytest tests -q` → **938 passed**, строго офлайн (без Telegram API
+- **Шаг 26.1 закрыт.** Поддержка Railway Bucket / любого S3-совместимого
+  хранилища вложений: свой клиент на stdlib + httpx с подписью AWS SigV4
+  (`backend/app/s3_client.py`), режимы `STORAGE_BACKEND=local|s3`,
+  `normalize_database_url` для `postgres://`/`postgresql://` от Railway
+  (приложение, `db.py`, `alembic/env.py`), `GET /health` с `SELECT 1` (503 при
+  недоступной БД). Схема БД не менялась.
+- **Тесты:** `pytest tests -q` → **983 passed**, строго офлайн (без Telegram API
   и Gemini).
 - **Alembic head:** `d7a1b2c3e4f5` (Шаг 25.1).
 - **Стек:** Python 3.12, FastAPI, SQLAlchemy 2.0 (sync), Alembic, PostgreSQL 15 +
@@ -31,7 +31,8 @@
 | `backend/app/schemas.py` | Pydantic-схемы HTTP API |
 | `backend/app/auth.py` | initData → JWT, Bearer-dependency, согласование id |
 | `backend/app/notifications.py` | местное время, окно срабатывания, сборка сводок |
-| `backend/app/storage.py` | локальные вложения: белый список, save/resolve/delete |
+| `backend/app/storage.py` | вложения: белый список, magic bytes, save/read/delete; `local` или `s3` |
+| `backend/app/s3_client.py` | S3-совместимое хранилище: path-style URL, подпись AWS SigV4 (stdlib + httpx) |
 | `backend/app/routers/` | `auth`, `groups`, `homework`, `attachments`, `schedule`, `notifications` |
 | `backend/app/llm/client.py` | единственная точка вызова LLM-провайдера |
 | `backend/app/llm/parser.py` | ДЗ, дедуп, расписание, CSV/XLSX, мультифайлы |
@@ -69,6 +70,14 @@
 - Mini App — монохромный стиль, только системный шрифт и inline SVG; данные
   Telegram выводятся через `textContent`, не как HTML.
 - Все тесты офлайн; `pytest tests -q` не должен ходить в сеть.
+- `DATABASE_URL` нормализуется (`normalize_database_url`): Railway отдаёт
+  `postgres://`/`postgresql://`, приложение работает с `postgresql+psycopg://`.
+- Вложения: `STORAGE_BACKEND=local` — файлы в `ATTACHMENTS_DIR`, `s3` — ключи
+  `<S3_PREFIX>/<group_id>/<uuid><ext>` в бакете; `storage_path` в БД
+  интерпретируется по активному backend'у. Отдача — всегда через
+  `storage.read_attachment_bytes`, не `FileResponse`.
+- `GET /health` проверяет БД (`SELECT 1`): 200 `{"status": "ok"}` или 503
+  `{"status": "error", "detail": "database unavailable"}`.
 - Один шаг — один коммит; после значимой фичи — минимум один тест.
 - `reply_markup=None` не убирает клавиатуру Telegram — нужна `empty_keyboard()`.
 - Ошибки LLM: `LLMParsingError` (не разобралось) → 502, `LLMUnavailableError`
@@ -80,8 +89,9 @@
 
 ## Технический долг (открыто, post-MVP)
 
-- `storage/` без квоты и ротации; бэкап только вместе с диском. К деплою на
-  Railway нужен постоянный volume (Free/Trial не гарантирует диск).
+- `storage/` без квоты и ротации; бэкап только вместе с диском. Для деплоя
+  на Railway используйте `STORAGE_BACKEND=s3` (Railway Bucket): локальный
+  диск Free/Trial не гарантирован.
 - Поиск: максимум 20 результатов, без постраничности; не смотрит `raw_text`.
 - Просрочка считается по локальной дате процесса — при нескольких TZ нужен
   явный пояс.
@@ -113,11 +123,14 @@
 | 23 | личные ДЗ и управление заданиями: матрица прав, `PATCH`/`DELETE`, правка в боте и Mini App |
 | 24 | гибкие уведомления о дедлайнах: бэкенд, бот-планировщик и экран настроек, Mini App |
 | 25 | профиль `first_name`/`username`, `X-Internal-Secret` на всех запросах бота, синхронизация профиля, имена в группе и Mini App, UX-фиксы |
+| 26.1 | Railway Bucket/S3 для вложений (SigV4-клиент без boto3), нормализация `DATABASE_URL`, `/health` с проверкой БД |
 
 ## Что дальше
 
 1. **Деплой на Railway:** постоянное хранилище вложений (`storage/`) под
    Free/Trial, переменные окружения, миграции и запуск бота + бэкенда.
+   Хранилище уже умеет `STORAGE_BACKEND=s3` (Railway Bucket), осталось
+   прогнать на живом бакете.
 2. **ВКонтакте:** VK-бот и VK Mini App на том же API (авторизация, экраны
    заданий/расписания/группы), без изменения ядра бэкенда.
 3. **Post-MVP:** праздники/переносы, Redis для FSM и альбомов, постраничность,

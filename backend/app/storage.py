@@ -16,6 +16,9 @@ import mimetypes
 import uuid
 from pathlib import Path
 
+from backend.app.config import get_settings
+from backend.app.s3_client import S3Client, StorageError
+
 # Белый список расширений → канонический MIME. Один источник правды: и
 # проверка, и нормализация mime_type при сохранении идут отсюда.
 MIME_TYPES_BY_EXTENSION: dict[str, str] = {
@@ -201,6 +204,74 @@ def _resolve_extension_and_mime(
     return resolved_extension, normalized_mime
 
 
+# --- выбор хранилища ---------------------------------------------------
+
+# Переопределение для тестов: подменяет клиент, собранный из настроек.
+_s3_client_override: S3Client | None = None
+_s3_client_cache: S3Client | None = None
+_s3_client_cache_key: tuple[str, ...] | None = None
+
+
+def is_s3_storage() -> bool:
+    """Активный backend — S3? Читается из настроек на каждый вызов."""
+    return get_settings().storage_backend == "s3"
+
+
+def set_s3_client(client: S3Client | None) -> None:
+    """Подменить S3-клиент (тесты) или вернуть настройки (client=None)."""
+    global _s3_client_override, _s3_client_cache, _s3_client_cache_key
+    _s3_client_override = client
+    if client is not None:
+        _s3_client_cache = None
+        _s3_client_cache_key = None
+
+
+def get_s3_client() -> S3Client:
+    """Клиент из настроек (кэш сбрасывается при смене настроек).
+
+    Конфигурация проверяется в конструкторе `S3Client`: если выбран режим
+    `s3`, а bucket/ключи пустые — понятная ValueError.
+    """
+    global _s3_client_cache, _s3_client_cache_key
+    if _s3_client_override is not None:
+        return _s3_client_override
+    settings = get_settings()
+    key = (
+        settings.s3_endpoint_url,
+        settings.s3_bucket,
+        settings.s3_access_key_id,
+        settings.s3_secret_access_key,
+        settings.s3_region,
+    )
+    if _s3_client_cache is None or _s3_client_cache_key != key:
+        _s3_client_cache = S3Client(
+            endpoint_url=settings.s3_endpoint_url,
+            bucket=settings.s3_bucket,
+            access_key_id=settings.s3_access_key_id,
+            secret_access_key=settings.s3_secret_access_key,
+            region=settings.s3_region,
+        )
+        _s3_client_cache_key = key
+    return _s3_client_cache
+
+
+def build_s3_key(prefix: str, relative_key: str) -> str:
+    """Ключ объекта `<prefix>/<relative_key>` без `..` и ведущих слешей."""
+    segments: list[str] = []
+    for part in (prefix, relative_key):
+        for segment in (part or "").replace("\\", "/").split("/"):
+            if segment in ("", "."):
+                continue
+            if segment == "..":
+                raise ValueError(
+                    f"Attachment key escapes the storage prefix: {relative_key!r}"
+                )
+            segments.append(segment)
+    if not segments:
+        raise ValueError("Attachment key must not be empty")
+    return "/".join(segments)
+
+
 def save_attachment_bytes(
     base_dir: Path | str,
     group_id: int,
@@ -210,15 +281,16 @@ def save_attachment_bytes(
     mime_type: str | None = None,
     max_bytes: int = 10 * 1024 * 1024,
 ) -> tuple[str, str, int]:
-    """Сохранить байты файла и вернуть (relative_path, mime_type, size).
+    """Сохранить байты файла и вернуть (storage_path, mime_type, size).
 
-    relative_path — POSIX-путь относительно base_dir, его и кладём в
-    `Attachment.storage_path`. Имя файла генерируется (uuid4), поэтому
-    клиентское имя не влияет на путь и path traversal невозможен по
-    построению.
+    При `STORAGE_BACKEND=local` (дефолт) `storage_path` — POSIX-путь
+    относительно base_dir, при `s3` — ключ объекта в бакете. Имя файла
+    генерируется (uuid4), поэтому клиентское имя не влияет на путь и path
+    traversal невозможен по построению.
 
     ValueError — пустые данные; FileTooLargeError — размер;
-    UnsupportedFileTypeError — формат.
+    UnsupportedFileTypeError — формат; InvalidFileContentError — подмена
+    содержимого. Все проверки идут ДО записи на диск или в S3.
     """
     if not data:
         raise ValueError("Attachment data must not be empty")
@@ -230,9 +302,16 @@ def save_attachment_bytes(
     extension, normalized_mime = _resolve_extension_and_mime(filename, mime_type)
     validate_file_magic_bytes(data, normalized_mime)
 
+    stored_name = f"{uuid.uuid4().hex}{extension}"
+    relative_key = f"{group_id}/{stored_name}"
+
+    if is_s3_storage():
+        key = build_s3_key(get_settings().s3_prefix, relative_key)
+        get_s3_client().put_object(key, data, normalized_mime)
+        return key, normalized_mime, len(data)
+
     group_dir = Path(base_dir) / str(group_id)
     group_dir.mkdir(parents=True, exist_ok=True)
-    stored_name = f"{uuid.uuid4().hex}{extension}"
     target = group_dir / stored_name
     target.write_bytes(data)
 
@@ -258,16 +337,36 @@ def resolve_attachment_path(base_dir: Path | str, relative_path: str) -> Path:
     return candidate
 
 
+def read_attachment_bytes(
+    base_dir: Path | str, storage_path: str
+) -> bytes:
+    """Прочитать вложение из активного хранилища.
+
+    `local` — с защитой от path traversal (ValueError) и FileNotFoundError
+    на отсутствующий файл. `s3` — FileNotFoundError на 404 и StorageError
+    на прочие сбои: роутер различает «нет объекта» и «хранилище упало».
+    """
+    if is_s3_storage():
+        return get_s3_client().get_object(storage_path)
+    return resolve_attachment_path(base_dir, storage_path).read_bytes()
+
+
 def delete_attachment_file(
     base_dir: Path | str, relative_path: str | None
 ) -> None:
-    """Тихо удалить файл вложения, если он есть.
+    """Тихо удалить файл/объект вложения, если он есть.
 
     Ошибки пути (traversal, битый относительный путь) и отсутствие файла
     игнорируются: это уборка после сбоя, она не должна маскировать исходную
-    ошибку.
+    ошибку. В режиме `s3` удаление идемпотентно (404 не ошибка).
     """
     if not relative_path:
+        return
+    if is_s3_storage():
+        try:
+            get_s3_client().delete_object(relative_path)
+        except (StorageError, ValueError):
+            return
         return
     try:
         path = resolve_attachment_path(base_dir, relative_path)

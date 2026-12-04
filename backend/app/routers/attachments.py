@@ -11,7 +11,6 @@ from __future__ import annotations
 from pathlib import Path
 
 from fastapi import APIRouter, Depends, HTTPException, Response
-from fastapi.responses import FileResponse
 from sqlalchemy import select
 from sqlalchemy.orm import Session, joinedload
 
@@ -78,7 +77,7 @@ def download_attachment_endpoint(
         raise _not_found()
 
     try:
-        path = storage.resolve_attachment_path(
+        data = storage.read_attachment_bytes(
             _attachments_dir(), attachment.storage_path
         )
     except (ValueError, FileNotFoundError):
@@ -86,14 +85,16 @@ def download_attachment_endpoint(
 
     media_type = attachment.mime_type or "application/octet-stream"
     inline = storage.is_inline_mime(media_type)
-    extension = storage.guess_extension_for_mime_type(media_type) or path.suffix
+    extension = storage.guess_extension_for_mime_type(media_type)
     filename = f"attachment-{attachment.id}{extension}"
     disposition = (
         "inline" if inline else f'attachment; filename="{filename}"'
     )
 
-    return FileResponse(
-        path,
+    # Один путь и для локального диска, и для S3: `FileResponse` требует
+    # локальный файл, которого в режиме `s3` нет.
+    return Response(
+        content=data,
         media_type=media_type,
         headers={**NOSNIFF_HEADER, "Content-Disposition": disposition},
     )
