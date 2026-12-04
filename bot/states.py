@@ -12,6 +12,9 @@
 `confirming_import` — предпросмотр распознанного расписания показан, ждём
 «Дополнить / Заменить целиком».
 `SearchStates` — `/search` без аргументов: ждём слово или фразу для поиска.
+`HomeworkEditStates` — редактирование уже сохранённого задания (Шаг 23.2):
+ждём новый предмет, описание, дату или файл. В каждом состоянии в FSM лежит
+`edit_homework_id`, чтобы шаг не зависел от того, что успело сохраниться.
 """
 
 from aiogram.fsm.state import State, StatesGroup
@@ -37,3 +40,10 @@ class ScheduleStates(StatesGroup):
 
 class SearchStates(StatesGroup):
     waiting_for_query = State()
+
+
+class HomeworkEditStates(StatesGroup):
+    waiting_for_subject = State()
+    waiting_for_description = State()
+    waiting_for_deadline = State()
+    waiting_for_attachment = State()

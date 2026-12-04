@@ -86,6 +86,93 @@ DRAFT_DEADLINE_FROM_SCHEDULE_SUFFIX = " (по расписанию)"
 # у фото из Telegram отсутствуют, а `file_id` пользователю ничего не говорят.
 DRAFT_ATTACHMENTS_PREFIX = "Вложения:"
 
+# --- Личные задания и область черновика (Шаг 23.2) ---
+
+# Пометка личного задания: в списках ДЗ и поиске — полная, в компактных
+# строках расписания — только замок (там каждый символ на счету).
+PERSONAL_MARK = "🔒 Личное"
+PERSONAL_MARK_COMPACT = "🔒"
+
+# Область черновика: групповое задание видно всем, личное — только автору.
+HOMEWORK_SCOPE_GROUP = "group"
+HOMEWORK_SCOPE_PERSONAL = "personal"
+SCOPE_GROUP_LABEL = "👥 Для группы"
+SCOPE_PERSONAL_LABEL = "👤 Только для себя"
+# Пометка для участника без права публикации: переключать нечего, поэтому
+# вместо кнопки — пояснение, что задание сохранится личным.
+SCOPE_PERSONAL_ONLY_HINT = "👤 Личное задание (видно только вам)"
+SCOPE_TOGGLE_TO_PERSONAL_TEXT = "👤 Сделать личным"
+SCOPE_TOGGLE_TO_GROUP_TEXT = "👥 Сделать групповым"
+SCOPE_TOGGLE_CALLBACK = "hw_scope:toggle"
+
+# --- Редактирование и удаление задания (Шаг 23.2) ---
+
+EDIT_BUTTON_TEXT = "✏️ Изменить"
+DELETE_BUTTON_TEXT = "🗑 Удалить"
+EDIT_CALLBACK_PREFIX = "hw_edit:"
+DELETE_CALLBACK_PREFIX = "hw_del:"
+DELETE_CONFIRM_CALLBACK_PREFIX = "hw_del_ok:"
+DELETE_CANCEL_CALLBACK_PREFIX = "hw_del_cancel:"
+EDIT_BACK_CALLBACK = "hw_edit_back"
+EDIT_SUBJECT_CALLBACK_PREFIX = "hw_ed_subj:"
+EDIT_SUBJECT_CLEAR_CALLBACK_PREFIX = "hw_ed_subj_clear:"
+EDIT_DESCRIPTION_CALLBACK_PREFIX = "hw_ed_desc:"
+EDIT_DEADLINE_CALLBACK_PREFIX = "hw_ed_date:"
+EDIT_DEADLINE_SCHEDULE_CALLBACK_PREFIX = "hw_ed_date_sched:"
+EDIT_DEADLINE_NONE_CALLBACK_PREFIX = "hw_ed_date_none:"
+EDIT_DEADLINE_INPUT_CALLBACK_PREFIX = "hw_ed_date_input:"
+EDIT_ATTACHMENTS_CALLBACK_PREFIX = "hw_ed_att:"
+EDIT_ATTACHMENT_DELETE_CALLBACK_PREFIX = "hw_ed_att_del:"
+EDIT_ATTACHMENT_ADD_CALLBACK_PREFIX = "hw_ed_att_add:"
+EDIT_CANCEL_CALLBACK_PREFIX = "hw_ed_cancel:"
+
+EDIT_MENU_HEADER = "✏️ <b>Изменить задание</b>"
+EDIT_SCOPE_GROUP = "👥 Групповое"
+EDIT_SCOPE_PERSONAL = "🔒 Личное"
+EDIT_SUBJECT_BUTTON_TEXT = "📚 Предмет"
+EDIT_DESCRIPTION_BUTTON_TEXT = "📝 Описание"
+EDIT_DEADLINE_BUTTON_TEXT = "📅 Срок"
+EDIT_ATTACHMENTS_BUTTON_TEMPLATE = "📎 Вложения ({count}/{limit})"
+EDIT_BACK_BUTTON_TEXT = "◀️ Назад"
+EDIT_CANCEL_BUTTON_TEXT = "❌ Отмена"
+EDIT_SUBJECT_PROMPT = (
+    "Напишите новый предмет одним сообщением.\n"
+    "Чтобы убрать предмет, отправьте «-»."
+)
+EDIT_DESCRIPTION_PROMPT = "Напишите новое описание задания:"
+EDIT_DEADLINE_PROMPT = (
+    "Введите срок: ДД.ММ.ГГГГ, ДД.ММ или ГГГГ-ММ-ДД (например, 15.12.2026)."
+)
+EDIT_DEADLINE_INVALID_TEXT = (
+    "Не понял дату. Введите её как ДД.ММ.ГГГГ, ДД.ММ или ГГГГ-ММ-ДД."
+)
+EDIT_DESCRIPTION_EMPTY_TEXT = "Описание не может быть пустым. Напишите текст задания."
+EDIT_ATTACHMENT_PROMPT = (
+    "Пришлите фото или документ до 10 МБ — он добавится к заданию."
+)
+EDIT_ATTACHMENT_TOO_LARGE_TEXT = "Файл слишком большой (максимум 10 МБ)."
+EDIT_ATTACHMENTS_LIMIT_TEXT = "К заданию уже приложено 5 файлов."
+EDIT_NOT_ALLOWED_TEXT = "Нет прав на изменение этого задания."
+EDIT_STALE_TEXT = "Задание не найдено или недоступно."
+EDIT_SAVED_TEXT = "✅ Задание обновлено"
+EDIT_CANCELLED_TEXT = "Изменения отменены."
+EDIT_DELETE_CONFIRM_HEADER = "🗑 <b>Удалить задание?</b>"
+EDIT_DELETE_CONFIRM_HINT = "Прикреплённые файлы также будут удалены."
+EDIT_DELETE_CONFIRM_BUTTON_TEXT = "🗑 Да, удалить"
+EDIT_DELETE_DONE_TEXT = "✅ Задание удалено"
+EDIT_DEADLINE_MENU_HEADER = "📅 <b>Срок задания</b>"
+EDIT_DEADLINE_SCHEDULE_BUTTON_TEXT = "📆 По расписанию"
+EDIT_DEADLINE_NONE_BUTTON_TEXT = "🚫 Без срока"
+EDIT_DEADLINE_INPUT_BUTTON_TEXT = "✏️ Ввести дату"
+EDIT_ATTACHMENTS_HEADER_TEMPLATE = "📎 <b>Вложения ({count}/{limit})</b>"
+EDIT_ATTACHMENTS_EMPTY_TEXT = "Файлов пока нет."
+EDIT_ATTACHMENT_ADD_BUTTON_TEXT = "➕ Добавить файл"
+EDIT_ATTACHMENT_NAME_TEMPLATE = "Вложение {number}"
+EDIT_ATTACHMENT_DELETE_BUTTON_TEMPLATE = "❌ {name}"
+EDIT_ATTACHMENT_BUTTON_NAME_LIMIT = 28
+# Сколько вложений принимает одно задание (совпадает с бэкендом).
+MAX_HOMEWORK_ATTACHMENTS = 5
+
 # Вложения в списке ДЗ: пометка в тексте и кнопка отправки файлов (Шаг 12.2).
 ATTACHMENT_MARK_TEMPLATE = " 📎{count}"
 ATTACHMENT_BUTTON_TEMPLATE = "📎 Файлы ({count})"
@@ -297,11 +384,15 @@ def _group_by_subject(
 
 def _item_buttons(
     number: int, item: dict, completed: bool, attachments_count: int
-) -> list[InlineKeyboardButton]:
-    """Ряд кнопок одного задания: отметка выполнения и (если есть) файлы.
+) -> list[list[InlineKeyboardButton]]:
+    """Ряды кнопок одного задания: отметка, файлы и (если можно) правка.
 
     Общий для обоих видов списка (по предметам и по срочности), чтобы нумерация
     и действия не разъезжались между ними.
+
+    Кнопки `✏️ Изменить` / `🗑 Удалить` появляются ТОЛЬКО когда бэкенд сказал
+    `can_edit=True` (Шаг 23.2): матрица прав живёт на бэкенде, бот её не
+    дублирует. Подделанный callback всё равно проверит право и ответит 403/404.
     """
     raw_description = item.get("description") or ""
     marker = "↩️" if completed else "✅"
@@ -323,7 +414,21 @@ def _item_buttons(
                 callback_data=f"{ATTACHMENT_FILES_CALLBACK_PREFIX}{item['id']}",
             )
         )
-    return row
+    rows = [row]
+    if item.get("can_edit"):
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=EDIT_BUTTON_TEXT,
+                    callback_data=f"{EDIT_CALLBACK_PREFIX}{item['id']}",
+                ),
+                InlineKeyboardButton(
+                    text=DELETE_BUTTON_TEXT,
+                    callback_data=f"{DELETE_CALLBACK_PREFIX}{item['id']}",
+                ),
+            ]
+        )
+    return rows
 
 
 def _render(
@@ -367,8 +472,14 @@ def _render(
             attachments_count = len(item.get("attachments") or [])
             if attachments_count:
                 line += ATTACHMENT_MARK_TEMPLATE.format(count=attachments_count)
+            if item.get("is_personal"):
+                # Личное задание видно только автору (Шаг 23.2) — пометка
+                # объясняет, почему его нет у остальных участников.
+                line += f" {PERSONAL_MARK}"
             lines.append(line)
-            rows.append(_item_buttons(number, item, completed, attachments_count))
+            rows.extend(
+                _item_buttons(number, item, completed, attachments_count)
+            )
 
     if shown < total:
         lines.append("")
@@ -418,8 +529,10 @@ def _render_urgent(
         attachments_count = len(item.get("attachments") or [])
         if attachments_count:
             line += ATTACHMENT_MARK_TEMPLATE.format(count=attachments_count)
+        if item.get("is_personal"):
+            line += f" {PERSONAL_MARK}"
         lines.append(line)
-        rows.append(_item_buttons(number, item, completed, attachments_count))
+        rows.extend(_item_buttons(number, item, completed, attachments_count))
 
     if shown < total:
         lines.append("")
@@ -567,7 +680,12 @@ def format_search_results(
     return header + list_text, keyboard
 
 
-def format_homework_draft(draft: dict, attachments_count: int = 0) -> str:
+def format_homework_draft(
+    draft: dict,
+    attachments_count: int = 0,
+    scope: str = HOMEWORK_SCOPE_GROUP,
+    can_toggle_scope: bool = False,
+) -> str:
     """Собрать предпросмотр черновика ДЗ (HTML) для подтверждения.
 
     `draft` — ответ бэкенда (`HomeworkDraftOut`): subject, description, deadline,
@@ -579,6 +697,10 @@ def format_homework_draft(draft: dict, attachments_count: int = 0) -> str:
     (оно живёт в FSM, а не в ответе бэкенда: подтверждение файлы только
     принимает). Ноль — строки о вложениях нет, чтобы предпросмотр текстового
     задания выглядел как раньше.
+
+    `scope`/`can_toggle_scope` (Шаг 23.2) — область будущего задания. Участник
+    с правом публикации видит «👥 Для группы» и может переключить на личное;
+    участник без права видит прямое объяснение, что задание станет личным.
     """
     subject = draft.get("subject")
     description = draft.get("description") or ""
@@ -593,8 +715,16 @@ def format_homework_draft(draft: dict, attachments_count: int = 0) -> str:
         deadline_text = DRAFT_NO_DEADLINE
 
     subject_text = _escape(subject) if subject else DRAFT_NO_SUBJECT
+    if scope == HOMEWORK_SCOPE_PERSONAL:
+        scope_text = (
+            SCOPE_PERSONAL_LABEL if can_toggle_scope else SCOPE_PERSONAL_ONLY_HINT
+        )
+    else:
+        scope_text = SCOPE_GROUP_LABEL
+
     lines = [
         f"<b>{DRAFT_HEADER}</b>",
+        scope_text,
         f"Предмет: {subject_text}",
         # Сначала обрезаем сырой текст, потом экранируем — иначе можно разрезать
         # HTML-сущность (&amp;) пополам.
@@ -619,6 +749,258 @@ def format_homework_draft(draft: dict, attachments_count: int = 0) -> str:
         )
 
     return "\n".join(lines)
+
+
+# --- Карточка редактирования и удаления задания (Шаг 23.2) ---
+
+
+def _scope_label(item: dict) -> str:
+    """Область задания в карточке: групповое или личное."""
+    if item.get("is_personal"):
+        return EDIT_SCOPE_PERSONAL
+    return EDIT_SCOPE_GROUP
+
+
+def _attachments_count(item: dict) -> int:
+    return len(item.get("attachments") or [])
+
+
+def format_homework_edit_menu(item: dict) -> tuple[str, InlineKeyboardMarkup]:
+    """Карточка задания в режиме правки: текущие поля + кнопки разделов.
+
+    Заменяет отсутствующий в боте отдельный экран задания: пользователь видит,
+    что именно он меняет, и попадает в нужный шаг одним тапом. Кнопка правки
+    показывается только при `can_edit=True` (её наличие решает бэкенд).
+    """
+    subject = item.get("subject")
+    description = item.get("description") or ""
+    deadline = format_deadline(item.get("deadline"))
+    if deadline is not None and item.get("deadline_from_schedule"):
+        deadline_text = deadline + DRAFT_DEADLINE_FROM_SCHEDULE_SUFFIX
+    elif deadline is not None:
+        deadline_text = deadline
+    else:
+        deadline_text = DRAFT_NO_DEADLINE
+
+    attachments_count = _attachments_count(item)
+    lines = [
+        EDIT_MENU_HEADER,
+        _scope_label(item),
+        f"Предмет: {_escape(subject) if subject else DRAFT_NO_SUBJECT}",
+        f"Задание: {_escape(_truncate(description, DESCRIPTION_TEXT_LIMIT))}",
+        f"Срок: {deadline_text}",
+        f"Вложения: {attachments_count}/{MAX_HOMEWORK_ATTACHMENTS}",
+    ]
+
+    homework_id = item["id"]
+    rows = [
+        [
+            InlineKeyboardButton(
+                text=EDIT_SUBJECT_BUTTON_TEXT,
+                callback_data=f"{EDIT_SUBJECT_CALLBACK_PREFIX}{homework_id}",
+            ),
+            InlineKeyboardButton(
+                text=EDIT_DESCRIPTION_BUTTON_TEXT,
+                callback_data=f"{EDIT_DESCRIPTION_CALLBACK_PREFIX}{homework_id}",
+            ),
+        ],
+        [
+            InlineKeyboardButton(
+                text=EDIT_DEADLINE_BUTTON_TEXT,
+                callback_data=f"{EDIT_DEADLINE_CALLBACK_PREFIX}{homework_id}",
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                text=EDIT_ATTACHMENTS_BUTTON_TEMPLATE.format(
+                    count=attachments_count, limit=MAX_HOMEWORK_ATTACHMENTS
+                ),
+                callback_data=f"{EDIT_ATTACHMENTS_CALLBACK_PREFIX}{homework_id}",
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                text=EDIT_BACK_BUTTON_TEXT,
+                callback_data=EDIT_BACK_CALLBACK,
+            )
+        ],
+    ]
+    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def format_homework_deadline_menu(item: dict) -> tuple[str, InlineKeyboardMarkup]:
+    """Подменю «Срок»: по расписанию, без срока или своя дата."""
+    deadline = format_deadline(item.get("deadline"))
+    current = deadline if deadline is not None else DRAFT_NO_DEADLINE
+    lines = [EDIT_DEADLINE_MENU_HEADER, f"Сейчас: {current}"]
+    homework_id = item["id"]
+    rows = [
+        [
+            InlineKeyboardButton(
+                text=EDIT_DEADLINE_SCHEDULE_BUTTON_TEXT,
+                callback_data=(
+                    f"{EDIT_DEADLINE_SCHEDULE_CALLBACK_PREFIX}{homework_id}"
+                ),
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                text=EDIT_DEADLINE_NONE_BUTTON_TEXT,
+                callback_data=f"{EDIT_DEADLINE_NONE_CALLBACK_PREFIX}{homework_id}",
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                text=EDIT_DEADLINE_INPUT_BUTTON_TEXT,
+                callback_data=f"{EDIT_DEADLINE_INPUT_CALLBACK_PREFIX}{homework_id}",
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                text=EDIT_BACK_BUTTON_TEXT,
+                callback_data=f"{EDIT_CALLBACK_PREFIX}{homework_id}",
+            )
+        ],
+    ]
+    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def _attachment_label(attachment: dict, number: int) -> str:
+    """Имя вложения: бэкенд не хранит клиентское имя, поэтому «Вложение N»."""
+    return EDIT_ATTACHMENT_NAME_TEMPLATE.format(number=number)
+
+
+def format_homework_attachments_screen(
+    item: dict,
+) -> tuple[str, InlineKeyboardMarkup]:
+    """Экран управления вложениями: список файлов и кнопки удаления/добавления.
+
+    `callback_data` несёт и id задания, и id вложения: удалять можно только
+    файл ИМЕННО этого задания, а после удаления экран перерисовывается тем же
+    обработчиком.
+    """
+    homework_id = item["id"]
+    attachments = list(item.get("attachments") or [])
+    lines = [
+        EDIT_ATTACHMENTS_HEADER_TEMPLATE.format(
+            count=len(attachments), limit=MAX_HOMEWORK_ATTACHMENTS
+        )
+    ]
+    if not attachments:
+        lines.append(EDIT_ATTACHMENTS_EMPTY_TEXT)
+
+    rows: list[list[InlineKeyboardButton]] = []
+    for number, attachment in enumerate(attachments, start=1):
+        label = _attachment_label(attachment, number)
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=EDIT_ATTACHMENT_DELETE_BUTTON_TEMPLATE.format(
+                        name=_truncate(label, EDIT_ATTACHMENT_BUTTON_NAME_LIMIT)
+                    ),
+                    callback_data=(
+                        f"{EDIT_ATTACHMENT_DELETE_CALLBACK_PREFIX}"
+                        f"{homework_id}:{attachment['id']}"
+                    ),
+                )
+            ]
+        )
+
+    if len(attachments) < MAX_HOMEWORK_ATTACHMENTS:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=EDIT_ATTACHMENT_ADD_BUTTON_TEXT,
+                    callback_data=(
+                        f"{EDIT_ATTACHMENT_ADD_CALLBACK_PREFIX}{homework_id}"
+                    ),
+                )
+            ]
+        )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text=EDIT_BACK_BUTTON_TEXT,
+                callback_data=f"{EDIT_CALLBACK_PREFIX}{homework_id}",
+            )
+        ]
+    )
+    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def format_homework_delete_confirm(
+    item: dict,
+) -> tuple[str, InlineKeyboardMarkup]:
+    """Подтверждение удаления: описание задания и две кнопки.
+
+    Удаление необратимо (файлы уходят с диска), поэтому спрашиваем отдельным
+    экраном, а не удаляем по первому тапу.
+    """
+    description = item.get("description") or ""
+    lines = [
+        EDIT_DELETE_CONFIRM_HEADER,
+        f"«{_escape(_truncate(description, DESCRIPTION_TEXT_LIMIT))}»",
+        EDIT_DELETE_CONFIRM_HINT,
+    ]
+    homework_id = item["id"]
+    rows = [
+        [
+            InlineKeyboardButton(
+                text=EDIT_DELETE_CONFIRM_BUTTON_TEXT,
+                callback_data=f"{DELETE_CONFIRM_CALLBACK_PREFIX}{homework_id}",
+            )
+        ],
+        [
+            InlineKeyboardButton(
+                text=EDIT_CANCEL_BUTTON_TEXT,
+                callback_data=f"{DELETE_CANCEL_CALLBACK_PREFIX}{homework_id}",
+            )
+        ],
+    ]
+    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def edit_cancel_keyboard(homework_id: int) -> InlineKeyboardMarkup:
+    """Одна кнопка «Отмена» для шагов ввода текста/файла."""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=EDIT_CANCEL_BUTTON_TEXT,
+                    callback_data=f"{EDIT_CANCEL_CALLBACK_PREFIX}{homework_id}",
+                )
+            ]
+        ]
+    )
+
+
+# Форматы ввода срока в боте: «15.12.2026», «15.12» и «2026-12-15».
+DEADLINE_INPUT_FORMATS = ("%d.%m.%Y", "%d.%m", "%Y-%m-%d")
+
+
+def parse_deadline_input(text: str, today: date | None = None) -> date | None:
+    """Разобрать введённый срок; непонятное — None (хендлер даст подсказку).
+
+    «ДД.ММ» без года — самая частая запись в чате. Год берём текущий, а если
+    такая дата уже прошла — следующий: «15.12» в январе означает будущий
+    декабрь, а не прошедший.
+    """
+    raw = (text or "").strip()
+    if not raw:
+        return None
+    reference = today or date.today()
+    for fmt in DEADLINE_INPUT_FORMATS:
+        try:
+            parsed = datetime.strptime(raw, fmt)
+        except ValueError:
+            continue
+        if fmt == "%d.%m":
+            candidate = parsed.date().replace(year=reference.year)
+            if candidate < reference:
+                candidate = candidate.replace(year=reference.year + 1)
+            return candidate
+        return parsed.date()
+    return None
 
 
 def group_invite_link(status: dict, bot_username: str = "") -> str:
@@ -1004,6 +1386,9 @@ def _homework_day_line(
     attachments_count = len(item.get("attachments") or [])
     if attachments_count:
         line += ATTACHMENT_MARK_TEMPLATE.format(count=attachments_count)
+    if item.get("is_personal"):
+        # В расписании места мало: только замок (Шаг 23.2).
+        line += f" {PERSONAL_MARK_COMPACT}"
     return line
 
 

@@ -11,6 +11,9 @@ from aiogram.types import (
 from bot.config import settings as bot_settings
 
 from bot.formatting import (
+    SCOPE_TOGGLE_CALLBACK,
+    SCOPE_TOGGLE_TO_GROUP_TEXT,
+    SCOPE_TOGGLE_TO_PERSONAL_TEXT,
     SCHEDULE_ENABLE_BIWEEKLY_BUTTON_TEXT,
     SCHEDULE_ENABLE_BIWEEKLY_CALLBACK,
     SCHEDULE_ENABLE_WEEKLY_BUTTON_TEXT,
@@ -165,15 +168,41 @@ def leave_confirmation_keyboard() -> InlineKeyboardMarkup:
     )
 
 
-def homework_confirmation_keyboard(is_duplicate: bool = False) -> InlineKeyboardMarkup:
+def homework_confirmation_keyboard(
+    is_duplicate: bool = False,
+    *,
+    scope: str = "group",
+    can_toggle_scope: bool = False,
+) -> InlineKeyboardMarkup:
     """Клавиатура подтверждения черновика ДЗ.
 
     Для дубликата набор другой: пользователь явно выбирает, пропустить
     существующее задание или всё равно добавить новое.
+
+    `scope`/`can_toggle_scope` (Шаг 23.2): участник с правом публикации видит
+    кнопку переключения области («👤 Сделать личным» ↔ «👥 Сделать групповым»).
+    Участнику без права переключать нечего — кнопки нет.
     """
+    toggle_rows: list[list[InlineKeyboardButton]] = []
+    if can_toggle_scope:
+        toggle_text = (
+            SCOPE_TOGGLE_TO_GROUP_TEXT
+            if scope == "personal"
+            else SCOPE_TOGGLE_TO_PERSONAL_TEXT
+        )
+        toggle_rows.append(
+            [
+                InlineKeyboardButton(
+                    text=toggle_text,
+                    callback_data=SCOPE_TOGGLE_CALLBACK,
+                )
+            ]
+        )
+
     if is_duplicate:
         return InlineKeyboardMarkup(
             inline_keyboard=[
+                *toggle_rows,
                 [
                     InlineKeyboardButton(
                         text="🔁 Это то же самое (не создавать)",
@@ -199,6 +228,7 @@ def homework_confirmation_keyboard(is_duplicate: bool = False) -> InlineKeyboard
 
     return InlineKeyboardMarkup(
         inline_keyboard=[
+            *toggle_rows,
             [
                 InlineKeyboardButton(text="✅ Всё верно", callback_data="hw:confirm"),
                 InlineKeyboardButton(text="❌ Отменить", callback_data="hw:cancel"),

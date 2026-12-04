@@ -56,12 +56,51 @@ from aiogram.types import (
 from bot import api_client
 from bot.api_client import ApiError
 from bot.formatting import (
+    DELETE_CALLBACK_PREFIX,
+    DELETE_CANCEL_CALLBACK_PREFIX,
+    DELETE_CONFIRM_CALLBACK_PREFIX,
+    EDIT_ATTACHMENTS_CALLBACK_PREFIX,
+    EDIT_ATTACHMENTS_LIMIT_TEXT,
+    EDIT_ATTACHMENT_ADD_CALLBACK_PREFIX,
+    EDIT_ATTACHMENT_DELETE_CALLBACK_PREFIX,
+    EDIT_ATTACHMENT_PROMPT,
+    EDIT_ATTACHMENT_TOO_LARGE_TEXT,
+    EDIT_BACK_CALLBACK,
+    EDIT_CALLBACK_PREFIX,
+    EDIT_CANCELLED_TEXT,
+    EDIT_CANCEL_CALLBACK_PREFIX,
+    EDIT_DEADLINE_CALLBACK_PREFIX,
+    EDIT_DEADLINE_INPUT_CALLBACK_PREFIX,
+    EDIT_DEADLINE_INVALID_TEXT,
+    EDIT_DEADLINE_NONE_CALLBACK_PREFIX,
+    EDIT_DEADLINE_PROMPT,
+    EDIT_DEADLINE_SCHEDULE_CALLBACK_PREFIX,
+    EDIT_DELETE_DONE_TEXT,
+    EDIT_DESCRIPTION_CALLBACK_PREFIX,
+    EDIT_DESCRIPTION_EMPTY_TEXT,
+    EDIT_DESCRIPTION_PROMPT,
+    EDIT_NOT_ALLOWED_TEXT,
+    EDIT_SAVED_TEXT,
+    EDIT_STALE_TEXT,
+    EDIT_SUBJECT_CALLBACK_PREFIX,
+    EDIT_SUBJECT_CLEAR_CALLBACK_PREFIX,
+    EDIT_SUBJECT_PROMPT,
+    HOMEWORK_SCOPE_GROUP,
+    HOMEWORK_SCOPE_PERSONAL,
+    MAX_HOMEWORK_ATTACHMENTS,
+    SCOPE_TOGGLE_CALLBACK,
     SORT_BY_DEADLINE,
     SORT_BY_SUBJECT,
+    edit_cancel_keyboard,
     format_deadline,
+    format_homework_attachments_screen,
+    format_homework_deadline_menu,
+    format_homework_delete_confirm,
     format_homework_draft,
+    format_homework_edit_menu,
     format_homework_list,
     format_search_results,
+    parse_deadline_input,
 )
 from bot.keyboards import (
     MAIN_MENU_BUTTONS,
@@ -70,7 +109,7 @@ from bot.keyboards import (
     onboarding_keyboard,
     search_cancel_keyboard,
 )
-from bot.states import HomeworkStates, SearchStates
+from bot.states import HomeworkEditStates, HomeworkStates, SearchStates
 
 logger = logging.getLogger("miracle.bot.homework")
 
@@ -305,7 +344,29 @@ def _extract_attachment(message: Message) -> tuple[dict | None, str | None]:
         # по ним бэкенд проверит белый список форматов.
         "mime_type": mime_type,
         "file_name": file_name,
+        # Размер — чтобы шаги вроде «добавить вложение к заданию» (Шаг 23.2)
+        # отказывали ДО скачивания файла, а не после мегабайт трафика.
+        "file_size": file_size,
     }, None
+
+
+async def _can_post_homework(telegram_user_id: int) -> bool:
+    """Есть ли у участника право публиковать в группе (Шаг 23.2).
+
+    Право решает бэкенд (`GET /groups/me` → `can_post`), бот его не угадывает.
+    Любой сбой запроса трактуется как «права нет»: в худшем случае задание
+    станет личным, а не пропадёт с ошибкой 403. Без группы черновик всё равно
+    ответит 400, и пользователь увидит онбординг.
+    """
+    try:
+        group = await api_client.get_my_group(telegram_user_id)
+    except ApiError as error:
+        _log_api_error(error, "get_my_group")
+        return False
+    except (httpx.ConnectError, httpx.TimeoutException) as error:
+        logger.warning("Backend unavailable on get_my_group: %s", error)
+        return False
+    return bool(group and group.get("can_post"))
 
 
 async def _start_draft(
@@ -314,6 +375,7 @@ async def _start_draft(
     raw_text: str,
     clarifications: list[str],
     attachments: list[dict] | None = None,
+    scope: str | None = None,
 ) -> None:
     """Разобрать текст и показать предпросмотр с кнопками подтверждения.
 
@@ -327,12 +389,26 @@ async def _start_draft(
     `attachments` — уже приложенные файлы. Через повторный разбор (уточнение)
     список приходит ИЗ FSM, иначе приложенное фото молча терялось бы на каждом
     раунде уточнения.
+
+    `scope` (Шаг 23.2): None — решаем по праву публикации (есть право →
+    групповое, нет → личное); явное значение сохраняется при уточнении
+    черновика, чтобы переключение области не сбрасывалось.
     """
     attachments = list(attachments or [])
+    can_toggle_scope = await _can_post_homework(message.from_user.id)
+    if scope is None:
+        scope = (
+            HOMEWORK_SCOPE_GROUP if can_toggle_scope else HOMEWORK_SCOPE_PERSONAL
+        )
+    elif not can_toggle_scope:
+        # Без права публикации групповое задание всё равно отклонят (403),
+        # поэтому держимся личной области, даже если она пришла из FSM.
+        scope = HOMEWORK_SCOPE_PERSONAL
+
     await message.bot.send_chat_action(message.chat.id, ChatAction.TYPING)
     try:
         draft = await api_client.draft_homework(
-            message.from_user.id, raw_text, clarifications
+            message.from_user.id, raw_text, clarifications, scope=scope
         )
     except ApiError as error:
         await state.clear()
@@ -353,10 +429,17 @@ async def _start_draft(
     # кнопки актуального предпросмотра от кнопок предыдущего. Заодно падение
     # отправки не оставит пользователя в `confirming` без предпросмотра.
     sent = await message.answer(
-        format_homework_draft(draft, attachments_count=len(attachments)),
+        format_homework_draft(
+            draft,
+            attachments_count=len(attachments),
+            scope=scope,
+            can_toggle_scope=can_toggle_scope,
+        ),
         parse_mode="HTML",
         reply_markup=homework_confirmation_keyboard(
-            is_duplicate=bool(draft.get("is_duplicate"))
+            is_duplicate=bool(draft.get("is_duplicate")),
+            scope=scope,
+            can_toggle_scope=can_toggle_scope,
         ),
     )
     await state.set_state(HomeworkStates.confirming)
@@ -366,6 +449,8 @@ async def _start_draft(
         draft=draft,
         draft_message_id=sent.message_id,
         attachments=attachments,
+        scope=scope,
+        can_toggle_scope=can_toggle_scope,
     )
 
 
@@ -374,22 +459,28 @@ async def _refresh_draft_preview(
     draft: dict,
     attachments: list[dict],
     draft_message_id: int | None,
+    scope: str = HOMEWORK_SCOPE_GROUP,
+    can_toggle_scope: bool = False,
 ) -> int:
-    """Перерисовать предпросмотр с новым счётчиком вложений.
+    """Перерисовать предпросмотр с новым счётчиком вложений или областью.
 
     Возвращает id сообщения-предпросмотра: обычно тот же, но если id в FSM не
     оказалось (состояние выставлено не этим кодом), присылаем новый
     предпросмотр и запоминаем его id.
     """
-    text = format_homework_draft(draft, attachments_count=len(attachments))
+    text = format_homework_draft(
+        draft,
+        attachments_count=len(attachments),
+        scope=scope,
+        can_toggle_scope=can_toggle_scope,
+    )
+    keyboard = homework_confirmation_keyboard(
+        is_duplicate=bool(draft.get("is_duplicate")),
+        scope=scope,
+        can_toggle_scope=can_toggle_scope,
+    )
     if draft_message_id is None:
-        sent = await message.answer(
-            text,
-            parse_mode="HTML",
-            reply_markup=homework_confirmation_keyboard(
-                is_duplicate=bool(draft.get("is_duplicate"))
-            ),
-        )
+        sent = await message.answer(text, parse_mode="HTML", reply_markup=keyboard)
         return sent.message_id
 
     try:
@@ -398,9 +489,7 @@ async def _refresh_draft_preview(
             chat_id=message.chat.id,
             message_id=draft_message_id,
             parse_mode="HTML",
-            reply_markup=homework_confirmation_keyboard(
-                is_duplicate=bool(draft.get("is_duplicate"))
-            ),
+            reply_markup=keyboard,
         )
     except TelegramBadRequest as error:
         # Повторное добавление того же файла даёт идентичный текст.
@@ -511,11 +600,15 @@ async def _confirm_draft(
     draft: dict,
     raw_text: str,
     attachments: list[dict],
+    scope: str = HOMEWORK_SCOPE_GROUP,
 ) -> None:
     """Сохранить подтверждённый черновик.
 
     При ошибке состояние НЕ сбрасывается: предпросмотр и кнопки остаются на
     месте, поэтому «Всё верно» можно нажать ещё раз.
+
+    `scope` (Шаг 23.2) — выбранная область: `group` (проверит право
+    публикации) или `personal` (личное задание участника).
     """
     # Скачиваем файлы до запроса: если это не удалось, задание всё равно
     # сохранится с telegram_file_id (см. _prepare_attachments_for_save).
@@ -538,6 +631,7 @@ async def _confirm_draft(
             # Срок мог быть подобран по расписанию: подтверждаем флаг вместе с
             # датой, иначе бэкенд зафризит его на сегодняшней дате.
             deadline_from_schedule=bool(draft.get("deadline_from_schedule")),
+            scope=scope,
         )
     except ApiError as error:
         await _handle_callback_api_error(callback, error, "save_homework")
@@ -560,14 +654,18 @@ async def _send_homework_list(
     message: Message,
     include_archived: bool,
     sort_by: str = SORT_BY_DEADLINE,
+    user_id: int | None = None,
 ) -> None:
     """Показать список ДЗ с кнопками архива и переключения сортировки.
 
     По умолчанию порядок по срочности (`sort_by=deadline`): сверху то, что
     нужно сделать раньше. Группировка по предметам остаётся в один тап через
     кнопку `list:sort:subject`.
+
+    `user_id` передаётся явно из callback-хендлеров: `callback.message` — это
+    сообщение БОТА, и его `from_user` — сам бот, а не пользователь.
     """
-    user_id = message.from_user.id
+    user_id = user_id if user_id is not None else message.from_user.id
     try:
         items = await api_client.list_homework(
             user_id, include_archived, sort_by=sort_by
@@ -835,14 +933,15 @@ async def handle_clarification_text(message: Message, state: FSMContext) -> None
         return
 
     clarifications = [*(data.get("clarifications") or []), text]
-    # Вложения переживают уточнение: повторный разбор не должен терять файл,
-    # который пользователь уже приложил к этому заданию.
+    # Вложения и область переживают уточнение: повторный разбор не должен
+    # терять файл или сбрасывать выбранное «только для себя».
     await _start_draft(
         message,
         state,
         raw_text,
         clarifications,
         attachments=data.get("attachments") or [],
+        scope=data.get("scope"),
     )
 
 
@@ -924,7 +1023,12 @@ async def handle_media_for_draft(message: Message, state: FSMContext) -> None:
     attachments.append(attachment)
     await state.update_data(attachments=attachments)
     draft_message_id = await _refresh_draft_preview(
-        message, draft, attachments, data.get("draft_message_id")
+        message,
+        draft,
+        attachments,
+        data.get("draft_message_id"),
+        scope=data.get("scope") or HOMEWORK_SCOPE_GROUP,
+        can_toggle_scope=bool(data.get("can_toggle_scope")),
     )
     if draft_message_id != data.get("draft_message_id"):
         await state.update_data(draft_message_id=draft_message_id)
@@ -966,6 +1070,7 @@ async def handle_homework_callback(callback: CallbackQuery, state: FSMContext) -
             draft,
             raw_text,
             data.get("attachments") or [],
+            scope=data.get("scope") or HOMEWORK_SCOPE_GROUP,
         )
     elif action == "clarify":
         clarifications = data.get("clarifications") or []
@@ -1097,3 +1202,601 @@ async def handle_toggle(callback: CallbackQuery) -> None:
         # Повторное нажатие на ту же кнопку даёт идентичный текст — это не ошибка.
         if "message is not modified" not in str(error):
             raise
+
+
+# --- Личные задания: выбор области черновика (Шаг 23.2) ---
+
+
+@router.callback_query(F.data == SCOPE_TOGGLE_CALLBACK)
+async def handle_scope_toggle(callback: CallbackQuery, state: FSMContext) -> None:
+    """Переключить область черновика: для группы ↔ только для себя.
+
+    Кнопка есть только у участника с правом публикации (`can_toggle_scope` в
+    FSM). Состояние и текст предпросмотра обновляются вместе: пользователь
+    видит, что именно сохранится по «✅ Всё верно».
+    """
+    data = await state.get_data()
+    draft = data.get("draft")
+    if draft is None:
+        await callback.answer(STALE_CONFIRMATION_TEXT, show_alert=True)
+        return
+    if not data.get("can_toggle_scope"):
+        # Участник без права публикации: групповое задание ему всё равно
+        # недоступно, поэтому переключать нечего.
+        await callback.answer(EDIT_NOT_ALLOWED_TEXT, show_alert=True)
+        return
+    if not _is_current_draft_message(callback, data):
+        await callback.answer(STALE_CONFIRMATION_TEXT, show_alert=True)
+        return
+
+    current = data.get("scope") or HOMEWORK_SCOPE_GROUP
+    scope = (
+        HOMEWORK_SCOPE_PERSONAL
+        if current == HOMEWORK_SCOPE_GROUP
+        else HOMEWORK_SCOPE_GROUP
+    )
+    await state.update_data(scope=scope)
+    attachments = list(data.get("attachments") or [])
+    await _refresh_draft_preview(
+        callback.message,
+        draft,
+        attachments,
+        data.get("draft_message_id"),
+        scope=scope,
+        can_toggle_scope=True,
+    )
+    await callback.answer(
+        "👤 Только для себя" if scope == HOMEWORK_SCOPE_PERSONAL else "👥 Для группы"
+    )
+
+
+# --- Редактирование и удаление задания (Шаг 23.2) ---
+
+
+def _edit_error_text(error: ApiError) -> str:
+    """Понятный текст для ошибок правки/удаления задания."""
+    if error.status_code == 404:
+        return EDIT_STALE_TEXT
+    if error.status_code == 403:
+        return EDIT_NOT_ALLOWED_TEXT
+    if error.status_code == 422:
+        return "Проверьте данные: описание не должно быть пустым."
+    if error.status_code >= 500:
+        return SERVICE_UNAVAILABLE_TEXT
+    return GENERIC_ERROR_TEXT
+
+
+async def _edit_card(
+    callback: CallbackQuery, text: str, keyboard: InlineKeyboardMarkup
+) -> None:
+    """Заменить сообщение с кнопками новым экраном правки."""
+    try:
+        await callback.message.edit_text(
+            text, parse_mode="HTML", reply_markup=keyboard
+        )
+    except TelegramBadRequest as error:
+        # Нажатие на ту же кнопку даёт идентичный текст — не ошибка.
+        if "message is not modified" not in str(error):
+            raise
+
+
+async def _fetch_editable_item(
+    callback: CallbackQuery, homework_id: int
+) -> dict | None:
+    """Прочитать задание и проверить `can_edit` ДО любых изменений.
+
+    Кнопки правки/удаления бот рисует только при `can_edit=True`, но callback
+    можно подделать: право перепроверяется здесь, а окончательное решение всё
+    равно за бэкендом (403/404 на сам запрос).
+    """
+    try:
+        item = await api_client.get_homework(callback.from_user.id, homework_id)
+    except ApiError as error:
+        _log_api_error(error, "get_homework")
+        await callback.answer(_edit_error_text(error), show_alert=True)
+        return None
+    except (httpx.ConnectError, httpx.TimeoutException) as error:
+        logger.warning("Backend unavailable on get_homework: %s", error)
+        await callback.answer(SERVICE_UNAVAILABLE_TEXT, show_alert=True)
+        return None
+
+    if item is None:
+        await callback.answer(EDIT_STALE_TEXT, show_alert=True)
+        return None
+    if not item.get("can_edit"):
+        await callback.answer(EDIT_NOT_ALLOWED_TEXT, show_alert=True)
+        return None
+    return item
+
+
+async def _patch_from_callback(
+    callback: CallbackQuery,
+    state: FSMContext,
+    homework_id: int,
+    fields: dict,
+) -> None:
+    """PATCH задания из callback-шага и перерисовка меню правки."""
+    try:
+        item = await api_client.update_homework(
+            callback.from_user.id, homework_id, fields
+        )
+    except ApiError as error:
+        _log_api_error(error, "update_homework")
+        if error.status_code in (403, 404):
+            await state.clear()
+        await callback.answer(_edit_error_text(error), show_alert=True)
+        return
+    except (httpx.ConnectError, httpx.TimeoutException) as error:
+        logger.warning("Backend unavailable on update_homework: %s", error)
+        await callback.answer(SERVICE_UNAVAILABLE_TEXT, show_alert=True)
+        return
+
+    await state.clear()
+    text, keyboard = format_homework_edit_menu(item)
+    await callback.answer(EDIT_SAVED_TEXT)
+    await _edit_card(callback, text, keyboard)
+
+
+async def _patch_from_message(
+    message: Message,
+    state: FSMContext,
+    homework_id: int,
+    fields: dict,
+) -> bool:
+    """PATCH задания из шага ввода текста. False — изменение не применилось."""
+    try:
+        item = await api_client.update_homework(
+            message.from_user.id, homework_id, fields
+        )
+    except ApiError as error:
+        _log_api_error(error, "update_homework")
+        if error.status_code in (403, 404):
+            # Дальше вводить нечего: права/задания больше нет.
+            await state.clear()
+        await message.answer(_edit_error_text(error))
+        return False
+    except (httpx.ConnectError, httpx.TimeoutException) as error:
+        logger.warning("Backend unavailable on update_homework: %s", error)
+        await message.answer(SERVICE_UNAVAILABLE_TEXT)
+        return False
+
+    await state.clear()
+    text, keyboard = format_homework_edit_menu(item)
+    await message.answer(EDIT_SAVED_TEXT)
+    await message.answer(text, parse_mode="HTML", reply_markup=keyboard)
+    return True
+
+
+@router.callback_query(F.data.startswith(EDIT_CALLBACK_PREFIX))
+async def handle_edit_menu(callback: CallbackQuery, state: FSMContext) -> None:
+    """`hw_edit:<id>` — карточка задания в режиме правки."""
+    homework_id = int(callback.data.split(":", 1)[1])
+    item = await _fetch_editable_item(callback, homework_id)
+    if item is None:
+        return
+    await state.clear()
+    text, keyboard = format_homework_edit_menu(item)
+    await callback.answer()
+    await _edit_card(callback, text, keyboard)
+
+
+@router.callback_query(F.data == EDIT_BACK_CALLBACK)
+async def handle_edit_back(callback: CallbackQuery, state: FSMContext) -> None:
+    """`◀️ Назад` из меню правки — вернуться к актуальному списку заданий."""
+    await state.clear()
+    await callback.answer()
+    await _edit_message(callback, EDIT_CANCELLED_TEXT)
+    await _send_homework_list(
+        callback.message, include_archived=False, user_id=callback.from_user.id
+    )
+
+
+@router.callback_query(F.data.startswith(EDIT_SUBJECT_CLEAR_CALLBACK_PREFIX))
+async def handle_edit_subject_clear(
+    callback: CallbackQuery, state: FSMContext
+) -> None:
+    """«Убрать предмет» — сбрасываем предмет без ввода текста."""
+    homework_id = int(callback.data.split(":", 1)[1])
+    item = await _fetch_editable_item(callback, homework_id)
+    if item is None:
+        return
+    await _patch_from_callback(callback, state, homework_id, {"subject": None})
+
+
+@router.callback_query(F.data.startswith(EDIT_SUBJECT_CALLBACK_PREFIX))
+async def handle_edit_subject_prompt(
+    callback: CallbackQuery, state: FSMContext
+) -> None:
+    """`📚 Предмет` — ждём новый предмет текстом."""
+    homework_id = int(callback.data.split(":", 1)[1])
+    item = await _fetch_editable_item(callback, homework_id)
+    if item is None:
+        return
+    await state.set_state(HomeworkEditStates.waiting_for_subject)
+    await state.update_data(edit_homework_id=homework_id)
+    await callback.answer()
+    await callback.message.answer(
+        EDIT_SUBJECT_PROMPT, reply_markup=edit_cancel_keyboard(homework_id)
+    )
+
+
+@router.callback_query(F.data.startswith(EDIT_DESCRIPTION_CALLBACK_PREFIX))
+async def handle_edit_description_prompt(
+    callback: CallbackQuery, state: FSMContext
+) -> None:
+    """`📝 Описание` — ждём новое описание текстом."""
+    homework_id = int(callback.data.split(":", 1)[1])
+    item = await _fetch_editable_item(callback, homework_id)
+    if item is None:
+        return
+    await state.set_state(HomeworkEditStates.waiting_for_description)
+    await state.update_data(edit_homework_id=homework_id)
+    await callback.answer()
+    await callback.message.answer(
+        EDIT_DESCRIPTION_PROMPT, reply_markup=edit_cancel_keyboard(homework_id)
+    )
+
+
+@router.callback_query(F.data.startswith(EDIT_DEADLINE_SCHEDULE_CALLBACK_PREFIX))
+async def handle_edit_deadline_schedule(
+    callback: CallbackQuery, state: FSMContext
+) -> None:
+    """«По расписанию» — плавающий срок пересчитает бэкенд."""
+    homework_id = int(callback.data.split(":", 1)[1])
+    item = await _fetch_editable_item(callback, homework_id)
+    if item is None:
+        return
+    await _patch_from_callback(
+        callback, state, homework_id, {"deadline_from_schedule": True}
+    )
+
+
+@router.callback_query(F.data.startswith(EDIT_DEADLINE_NONE_CALLBACK_PREFIX))
+async def handle_edit_deadline_none(
+    callback: CallbackQuery, state: FSMContext
+) -> None:
+    """«Без срока» — снимаем и дату, и плавающий режим."""
+    homework_id = int(callback.data.split(":", 1)[1])
+    item = await _fetch_editable_item(callback, homework_id)
+    if item is None:
+        return
+    await _patch_from_callback(
+        callback,
+        state,
+        homework_id,
+        {"deadline": None, "deadline_from_schedule": False},
+    )
+
+
+@router.callback_query(F.data.startswith(EDIT_DEADLINE_INPUT_CALLBACK_PREFIX))
+async def handle_edit_deadline_input(
+    callback: CallbackQuery, state: FSMContext
+) -> None:
+    """«Ввести дату» — ждём дату текстом."""
+    homework_id = int(callback.data.split(":", 1)[1])
+    item = await _fetch_editable_item(callback, homework_id)
+    if item is None:
+        return
+    await state.set_state(HomeworkEditStates.waiting_for_deadline)
+    await state.update_data(edit_homework_id=homework_id)
+    await callback.answer()
+    await callback.message.answer(
+        EDIT_DEADLINE_PROMPT, reply_markup=edit_cancel_keyboard(homework_id)
+    )
+
+
+@router.callback_query(F.data.startswith(EDIT_DEADLINE_CALLBACK_PREFIX))
+async def handle_edit_deadline_menu(
+    callback: CallbackQuery, state: FSMContext
+) -> None:
+    """`📅 Срок` — подменю со способами задать срок."""
+    homework_id = int(callback.data.split(":", 1)[1])
+    item = await _fetch_editable_item(callback, homework_id)
+    if item is None:
+        return
+    await state.clear()
+    text, keyboard = format_homework_deadline_menu(item)
+    await callback.answer()
+    await _edit_card(callback, text, keyboard)
+
+
+@router.callback_query(F.data.startswith(EDIT_ATTACHMENT_DELETE_CALLBACK_PREFIX))
+async def handle_edit_attachment_delete(
+    callback: CallbackQuery, state: FSMContext
+) -> None:
+    """`❌ <файл>` — удалить вложение и перерисовать экран вложений."""
+    parts = callback.data.split(":")
+    homework_id = int(parts[1])
+    attachment_id = int(parts[2])
+    item = await _fetch_editable_item(callback, homework_id)
+    if item is None:
+        return
+    try:
+        await api_client.delete_attachment(callback.from_user.id, attachment_id)
+    except ApiError as error:
+        _log_api_error(error, "delete_attachment")
+        await callback.answer(_edit_error_text(error), show_alert=True)
+        return
+    except (httpx.ConnectError, httpx.TimeoutException) as error:
+        logger.warning("Backend unavailable on delete_attachment: %s", error)
+        await callback.answer(SERVICE_UNAVAILABLE_TEXT, show_alert=True)
+        return
+
+    await state.clear()
+    try:
+        refreshed = await api_client.get_homework(callback.from_user.id, homework_id)
+    except ApiError:
+        refreshed = None
+    text, keyboard = format_homework_attachments_screen(refreshed or item)
+    await callback.answer("Файл удалён")
+    await _edit_card(callback, text, keyboard)
+
+
+@router.callback_query(F.data.startswith(EDIT_ATTACHMENT_ADD_CALLBACK_PREFIX))
+async def handle_edit_attachment_add(
+    callback: CallbackQuery, state: FSMContext
+) -> None:
+    """`➕ Добавить файл` — ждём фото или документ до 10 МБ."""
+    homework_id = int(callback.data.split(":", 1)[1])
+    item = await _fetch_editable_item(callback, homework_id)
+    if item is None:
+        return
+    if len(item.get("attachments") or []) >= MAX_HOMEWORK_ATTACHMENTS:
+        await callback.answer(EDIT_ATTACHMENTS_LIMIT_TEXT, show_alert=True)
+        return
+    await state.set_state(HomeworkEditStates.waiting_for_attachment)
+    await state.update_data(edit_homework_id=homework_id)
+    await callback.answer()
+    await callback.message.answer(
+        EDIT_ATTACHMENT_PROMPT, reply_markup=edit_cancel_keyboard(homework_id)
+    )
+
+
+@router.callback_query(F.data.startswith(EDIT_ATTACHMENTS_CALLBACK_PREFIX))
+async def handle_edit_attachments_screen(
+    callback: CallbackQuery, state: FSMContext
+) -> None:
+    """`📎 Вложения (N/5)` — экран управления файлами задания."""
+    homework_id = int(callback.data.split(":", 1)[1])
+    item = await _fetch_editable_item(callback, homework_id)
+    if item is None:
+        return
+    await state.clear()
+    text, keyboard = format_homework_attachments_screen(item)
+    await callback.answer()
+    await _edit_card(callback, text, keyboard)
+
+
+@router.callback_query(F.data.startswith(EDIT_CANCEL_CALLBACK_PREFIX))
+async def handle_edit_cancel(callback: CallbackQuery, state: FSMContext) -> None:
+    """`❌ Отмена` на шаге ввода — вернуться в меню правки без изменений."""
+    await state.clear()
+    homework_id = int(callback.data.split(":", 1)[1])
+    item = await _fetch_editable_item(callback, homework_id)
+    if item is None:
+        return
+    text, keyboard = format_homework_edit_menu(item)
+    await callback.answer(EDIT_CANCELLED_TEXT)
+    await _edit_card(callback, text, keyboard)
+
+
+@router.callback_query(F.data.startswith(DELETE_CONFIRM_CALLBACK_PREFIX))
+async def handle_delete_confirm(callback: CallbackQuery, state: FSMContext) -> None:
+    """`🗑 Да, удалить` — удалить задание и вернуть актуальный список."""
+    homework_id = int(callback.data.split(":", 1)[1])
+    item = await _fetch_editable_item(callback, homework_id)
+    if item is None:
+        return
+    try:
+        await api_client.delete_homework(callback.from_user.id, homework_id)
+    except ApiError as error:
+        _log_api_error(error, "delete_homework")
+        await callback.answer(_edit_error_text(error), show_alert=True)
+        return
+    except (httpx.ConnectError, httpx.TimeoutException) as error:
+        logger.warning("Backend unavailable on delete_homework: %s", error)
+        await callback.answer(SERVICE_UNAVAILABLE_TEXT, show_alert=True)
+        return
+
+    await state.clear()
+    await callback.answer(EDIT_DELETE_DONE_TEXT)
+    await _edit_message(callback, EDIT_DELETE_DONE_TEXT)
+    await _send_homework_list(
+        callback.message, include_archived=False, user_id=callback.from_user.id
+    )
+
+
+@router.callback_query(F.data.startswith(DELETE_CANCEL_CALLBACK_PREFIX))
+async def handle_delete_cancel(callback: CallbackQuery, state: FSMContext) -> None:
+    """`❌ Отмена` на подтверждении удаления — назад в меню правки."""
+    await state.clear()
+    homework_id = int(callback.data.split(":", 1)[1])
+    item = await _fetch_editable_item(callback, homework_id)
+    if item is None:
+        return
+    text, keyboard = format_homework_edit_menu(item)
+    await callback.answer()
+    await _edit_card(callback, text, keyboard)
+
+
+@router.callback_query(F.data.startswith(DELETE_CALLBACK_PREFIX))
+async def handle_delete_prompt(callback: CallbackQuery, state: FSMContext) -> None:
+    """`🗑 Удалить` — экран подтверждения (удаление необратимо)."""
+    homework_id = int(callback.data.split(":", 1)[1])
+    item = await _fetch_editable_item(callback, homework_id)
+    if item is None:
+        return
+    await state.clear()
+    text, keyboard = format_homework_delete_confirm(item)
+    await callback.answer()
+    await _edit_card(callback, text, keyboard)
+
+
+# --- Шаги ввода текста и файла для правки задания ---
+
+
+@router.message(
+    F.chat.type == ChatType.PRIVATE,
+    StateFilter(HomeworkEditStates.waiting_for_subject),
+    F.text,
+    _is_not_command,
+)
+async def handle_edit_subject_text(message: Message, state: FSMContext) -> None:
+    """Новый предмет текстом; «-» убирает предмет."""
+    text = (message.text or "").strip()
+    if not text:
+        return
+    data = await state.get_data()
+    homework_id = data.get("edit_homework_id")
+    if homework_id is None:
+        await state.clear()
+        return
+    subject = None if text in {"-", "—", "–"} else text
+    await _patch_from_message(message, state, homework_id, {"subject": subject})
+
+
+@router.message(
+    F.chat.type == ChatType.PRIVATE,
+    StateFilter(HomeworkEditStates.waiting_for_description),
+    F.text,
+    _is_not_command,
+)
+async def handle_edit_description_text(
+    message: Message, state: FSMContext
+) -> None:
+    """Новое описание задания: пустое — подсказка без сброса состояния."""
+    text = (message.text or "").strip()
+    data = await state.get_data()
+    homework_id = data.get("edit_homework_id")
+    if homework_id is None:
+        await state.clear()
+        return
+    if not text:
+        await message.answer(
+            EDIT_DESCRIPTION_EMPTY_TEXT,
+            reply_markup=edit_cancel_keyboard(homework_id),
+        )
+        return
+    await _patch_from_message(message, state, homework_id, {"description": text})
+
+
+@router.message(
+    F.chat.type == ChatType.PRIVATE,
+    StateFilter(HomeworkEditStates.waiting_for_deadline),
+    F.text,
+    _is_not_command,
+)
+async def handle_edit_deadline_text(message: Message, state: FSMContext) -> None:
+    """Дата текстом; непонятный формат — подсказка без сброса состояния."""
+    text = (message.text or "").strip()
+    data = await state.get_data()
+    homework_id = data.get("edit_homework_id")
+    if homework_id is None:
+        await state.clear()
+        return
+    parsed = parse_deadline_input(text)
+    if parsed is None:
+        await message.answer(
+            EDIT_DEADLINE_INVALID_TEXT,
+            reply_markup=edit_cancel_keyboard(homework_id),
+        )
+        return
+    await _patch_from_message(
+        message,
+        state,
+        homework_id,
+        {"deadline": parsed.isoformat(), "deadline_from_schedule": False},
+    )
+
+
+@router.message(
+    F.chat.type == ChatType.PRIVATE,
+    StateFilter(HomeworkEditStates.waiting_for_attachment),
+    F.photo | F.document,
+)
+async def handle_edit_attachment_media(
+    message: Message, state: FSMContext
+) -> None:
+    """Фото/документ до 10 МБ → новое вложение задания."""
+    data = await state.get_data()
+    homework_id = data.get("edit_homework_id")
+    if homework_id is None:
+        await state.clear()
+        return
+
+    attachment, error_text = _extract_attachment(message)
+    if error_text is not None:
+        await message.answer(error_text)
+        return
+    if attachment is None:
+        await message.answer(UNSUPPORTED_CONTENT_TEXT)
+        return
+
+    payload = await _build_attachment_upload(message.bot, attachment)
+    if payload is None:
+        await message.answer(EDIT_ATTACHMENT_TOO_LARGE_TEXT)
+        return
+
+    try:
+        await api_client.add_attachment(message.from_user.id, homework_id, payload)
+    except ApiError as error:
+        _log_api_error(error, "add_attachment")
+        await message.answer(_edit_error_text(error))
+        return
+    except (httpx.ConnectError, httpx.TimeoutException) as error:
+        logger.warning("Backend unavailable on add_attachment: %s", error)
+        await message.answer(SERVICE_UNAVAILABLE_TEXT)
+        return
+
+    await state.clear()
+    try:
+        item = await api_client.get_homework(message.from_user.id, homework_id)
+    except ApiError:
+        item = None
+    if item is None:
+        await message.answer(EDIT_STALE_TEXT)
+        return
+    text, keyboard = format_homework_attachments_screen(item)
+    await message.answer("Файл добавлен")
+    await message.answer(text, parse_mode="HTML", reply_markup=keyboard)
+
+
+async def _build_attachment_upload(bot, attachment: dict) -> dict | None:
+    """Payload для `POST /homework/{id}/attachments`; None — файл больше 10 МБ.
+
+    Telegram `file_id` остаётся всегда, а байты добавляем только для форматов
+    из белого списка хранилища и в пределах лимита — так файл из бота виден и
+    в Mini App. Сбой скачивания не критичен: вложение сохранится по file_id.
+    """
+    payload: dict = {
+        "telegram_file_id": attachment.get("telegram_file_id"),
+        "file_type": attachment.get("file_type"),
+    }
+    file_size = attachment.get("file_size")
+    if isinstance(file_size, int) and file_size > MAX_STORED_ATTACHMENT_SIZE:
+        return None
+
+    file_id = attachment.get("telegram_file_id")
+    if not file_id or not _is_storable_attachment(attachment):
+        return payload
+
+    try:
+        data = await _download_attachment_bytes(bot, file_id)
+    except Exception:  # noqa: BLE001 — падение скачивания не критично
+        logger.warning(
+            "Failed to download attachment %s, saving file_id only",
+            file_id,
+            exc_info=True,
+        )
+        return payload
+    if not data:
+        return payload
+    if len(data) > MAX_STORED_ATTACHMENT_SIZE:
+        return None
+
+    payload["file_base64"] = base64.b64encode(data).decode("ascii")
+    if attachment.get("mime_type"):
+        payload["mime_type"] = attachment["mime_type"]
+    if attachment.get("file_name"):
+        payload["filename"] = attachment["file_name"]
+    return payload

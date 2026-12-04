@@ -11,6 +11,8 @@ from bot.formatting import (
     EMPTY_ACTUAL_LIST_TEXT,
     EMPTY_LIST_TEXT,
     MEMBER_NAME_BUTTON_LIMIT,
+    PERSONAL_MARK,
+    PERSONAL_MARK_COMPACT,
     SCHEDULE_BIWEEKLY_HEADER,
     SCHEDULE_DAY_EMPTY_TEXT,
     SCHEDULE_EMPTY_HINT_TEXT,
@@ -25,7 +27,11 @@ from bot.formatting import (
     format_deadline,
     format_group_screen,
     format_group_settings,
+    format_homework_attachments_screen,
+    format_homework_deadline_menu,
+    format_homework_delete_confirm,
     format_homework_draft,
+    format_homework_edit_menu,
     format_homework_list,
     format_members,
     format_schedule_day,
@@ -34,6 +40,7 @@ from bot.formatting import (
     format_schedule_empty,
     format_schedule_week,
     format_search_results,
+    parse_deadline_input,
 )
 
 
@@ -1528,3 +1535,196 @@ def test_schedule_week_duplicate_subject_attaches_to_last_pair() -> None:
     assert "3. Математика" in lines
     assert lines.index("3. Математика") < lines.index("└ №5")
 
+
+
+# --- Шаг 23.2: личные ДЗ, правка и удаление ---
+
+
+def test_personal_item_has_mark_in_subject_list() -> None:
+    items = [
+        {**_item(1, "Математика", "№5"), "is_personal": True},
+        _item(2, "Математика", "№6"),
+    ]
+
+    text, _ = format_homework_list(items, telegram_user_id=100)
+
+    assert f"1. №5 {PERSONAL_MARK}" in text
+    # У группового задания пометки нет.
+    assert f"2. №6 {PERSONAL_MARK}" not in text
+
+
+def test_personal_item_has_mark_in_urgent_list() -> None:
+    items = [{**_item(1, "Физика", "параграф 3"), "is_personal": True}]
+
+    text, _ = format_homework_list(
+        items, telegram_user_id=100, sort_by="deadline"
+    )
+
+    assert PERSONAL_MARK in text
+
+
+def test_personal_item_has_compact_mark_in_schedule() -> None:
+    today = date(2026, 11, 25)
+    items = [
+        {**_item(1, "Биология", "доклад"), "deadline": today.isoformat(), "is_personal": True}
+    ]
+
+    text, _ = format_schedule_day(
+        [], items, 100, target_date=today, view_mode="today", is_personal=False
+    )
+
+    assert PERSONAL_MARK_COMPACT in text
+    assert PERSONAL_MARK not in text
+
+
+def test_edit_buttons_only_for_can_edit_items() -> None:
+    items = [
+        {**_item(1, "Математика", "№5"), "can_edit": True},
+        _item(2, "Математика", "№6"),
+    ]
+
+    _, keyboard = format_homework_list(items, telegram_user_id=100)
+
+    rows = keyboard.inline_keyboard
+    # Первое задание: отметка + ряд правки/удаления.
+    assert [button.callback_data for button in rows[0]] == ["toggle:1"]
+    assert [button.callback_data for button in rows[1]] == ["hw_edit:1", "hw_del:1"]
+    # Второе — только отметка: прав чужих заданий у участника нет.
+    assert [button.callback_data for button in rows[2]] == ["toggle:2"]
+
+
+def test_edit_menu_shows_fields_and_actions() -> None:
+    item = {
+        **_item(1, "Математика", "№5", deadline="2026-12-15"),
+        "is_personal": True,
+        "can_edit": True,
+        "attachments": [_attachment(), _attachment("BQAC-doc", "document")],
+    }
+
+    text, keyboard = format_homework_edit_menu(item)
+
+    assert "Изменить задание" in text
+    assert "🔒 Личное" in text
+    assert "Предмет: Математика" in text
+    assert "Задание: №5" in text
+    assert "Срок: 15.12" in text
+    assert "Вложения: 2/5" in text
+
+    callbacks = [
+        button.callback_data for row in keyboard.inline_keyboard for button in row
+    ]
+    assert callbacks == [
+        "hw_ed_subj:1",
+        "hw_ed_desc:1",
+        "hw_ed_date:1",
+        "hw_ed_att:1",
+        "hw_edit_back",
+    ]
+
+
+def test_edit_menu_escapes_user_text() -> None:
+    item = {**_item(1, "<b>x</b>", "5 < 6"), "can_edit": True}
+
+    text, _ = format_homework_edit_menu(item)
+
+    assert "<b>x</b>" not in text
+    assert "&lt;b&gt;x&lt;/b&gt;" in text
+    assert "5 &lt; 6" in text
+
+
+def test_deadline_menu_has_three_modes_and_back() -> None:
+    item = {**_item(1, "Математика", "№5", deadline="2026-12-15"), "can_edit": True}
+
+    text, keyboard = format_homework_deadline_menu(item)
+
+    assert "15.12" in text
+    callbacks = [
+        button.callback_data for row in keyboard.inline_keyboard for button in row
+    ]
+    assert callbacks == [
+        "hw_ed_date_sched:1",
+        "hw_ed_date_none:1",
+        "hw_ed_date_input:1",
+        "hw_edit:1",
+    ]
+
+
+def test_attachments_screen_lists_files_and_hides_add_at_limit() -> None:
+    item = {
+        **_item(1, "Математика", "№5"),
+        "can_edit": True,
+        "attachments": [
+            {**_attachment(f"file-{i}"), "id": i + 1} for i in range(5)
+        ],
+    }
+
+    text, keyboard = format_homework_attachments_screen(item)
+
+    assert "Вложения (5/5)" in text
+    callbacks = [
+        button.callback_data for row in keyboard.inline_keyboard for button in row
+    ]
+    assert "hw_ed_att_add:1" not in callbacks
+    assert callbacks[0] == "hw_ed_att_del:1:1"
+    assert callbacks[-1] == "hw_edit:1"
+
+
+def test_attachments_screen_allows_add_under_limit() -> None:
+    item = {**_item(1, "Математика", "№5"), "can_edit": True, "attachments": []}
+
+    text, keyboard = format_homework_attachments_screen(item)
+
+    assert "Файлов пока нет" in text
+    callbacks = [
+        button.callback_data for row in keyboard.inline_keyboard for button in row
+    ]
+    assert callbacks == ["hw_ed_att_add:1", "hw_edit:1"]
+
+
+def test_delete_confirm_has_warning_and_buttons() -> None:
+    item = {**_item(7, "Математика", "№5"), "can_edit": True}
+
+    text, keyboard = format_homework_delete_confirm(item)
+
+    assert "Удалить задание?" in text
+    assert "№5" in text
+    assert "файлы также будут удалены" in text
+    callbacks = [
+        button.callback_data for row in keyboard.inline_keyboard for button in row
+    ]
+    assert callbacks == ["hw_del_ok:7", "hw_del_cancel:7"]
+
+
+def test_parse_deadline_input_accepts_three_formats() -> None:
+    today = date(2026, 1, 10)
+
+    assert parse_deadline_input("15.12.2026", today) == date(2026, 12, 15)
+    assert parse_deadline_input("2026-12-15", today) == date(2026, 12, 15)
+    # Без года: будущая дата — этот год.
+    assert parse_deadline_input("15.12", today) == date(2026, 12, 15)
+
+
+def test_parse_deadline_input_rolls_past_date_to_next_year() -> None:
+    today = date(2026, 12, 20)
+
+    assert parse_deadline_input("15.12", today) == date(2027, 12, 15)
+
+
+def test_parse_deadline_input_rejects_garbage() -> None:
+    assert parse_deadline_input("", date(2026, 1, 10)) is None
+    assert parse_deadline_input("завтра", date(2026, 1, 10)) is None
+    assert parse_deadline_input("32.13.2026", date(2026, 1, 10)) is None
+
+
+def test_draft_shows_group_scope_and_toggle_can_be_requested() -> None:
+    text = format_homework_draft(_draft(), scope="group", can_toggle_scope=True)
+
+    assert "👥 Для группы" in text
+
+
+def test_draft_personal_scope_for_non_poster_has_explanation() -> None:
+    text = format_homework_draft(
+        _draft(), scope="personal", can_toggle_scope=False
+    )
+
+    assert "👤 Личное задание (видно только вам)" in text

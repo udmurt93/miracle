@@ -25,9 +25,17 @@ from bot.handlers.homework import (
     MAX_ATTACHMENTS,
     MAX_ATTACHMENT_SIZE,
     MAX_CLARIFICATION_ROUNDS,
+    MAX_STORED_ATTACHMENT_SIZE,
+)
+from bot.formatting import (
+    EDIT_ATTACHMENT_TOO_LARGE_TEXT,
+    EDIT_DELETE_DONE_TEXT,
+    EDIT_DESCRIPTION_EMPTY_TEXT,
+    EDIT_DEADLINE_INVALID_TEXT,
+    EDIT_NOT_ALLOWED_TEXT,
 )
 from bot.keyboards import BTN_GROUP, BTN_HOMEWORK, BTN_SCHEDULE, BTN_SEARCH
-from bot.states import HomeworkStates, SearchStates
+from bot.states import HomeworkEditStates, HomeworkStates, SearchStates
 from tests.unit.conftest import (
     document_object,
     feed_callback,
@@ -80,6 +88,28 @@ def _patch(monkeypatch: pytest.MonkeyPatch, **funcs) -> None:
         monkeypatch.setattr(api_client, name, func)
 
 
+@pytest.fixture(autouse=True)
+def _default_group(monkeypatch: pytest.MonkeyPatch):
+    """По умолчанию у участника ЕСТЬ право публикации.
+
+    Хендлеры ДЗ спрашивают `GET /groups/me` перед разбором (Шаг 23.2), чтобы
+    выбрать область черновика. Без этой заглушки любой тест свободного текста
+    уходил бы в сеть. Тесты про личные задания переопределяют её сами.
+    """
+
+    async def fake_group(user_id: int) -> dict:
+        return {
+            "id": 1,
+            "invite_code": "ABCDEFG",
+            "posting_policy": "everyone",
+            "is_owner": False,
+            "can_post": True,
+        }
+
+    _patch(monkeypatch, get_my_group=fake_group)
+    return fake_group
+
+
 async def _state(dp, bot, user_id: int):
     key = StorageKey(bot_id=bot.id, chat_id=user_id, user_id=user_id)
     return await dp.fsm.storage.get_state(key)
@@ -109,7 +139,7 @@ def draft_and_save(monkeypatch):
     draft_calls: list[tuple] = []
     save_calls: list[tuple] = []
 
-    async def fake_draft(user_id, raw_text, clarifications=None):
+    async def fake_draft(user_id, raw_text, clarifications=None, scope="group"):
         draft_calls.append((user_id, raw_text, list(clarifications or [])))
         return DRAFT
 
@@ -122,6 +152,7 @@ def draft_and_save(monkeypatch):
         duplicate_of_id=None,
         attachments=None,
         deadline_from_schedule=False,
+        scope="group",
     ):
         save_calls.append(
             (
@@ -162,7 +193,12 @@ async def test_text_shows_draft_preview_and_saves_nothing(
     assert "Математика" in last["text"]
     assert "№5, стр. 12" in last["text"]
     assert "05.10" in last["text"]
-    assert _buttons(last["reply_markup"]) == ["hw:confirm", "hw:cancel", "hw:clarify"]
+    assert _buttons(last["reply_markup"]) == [
+        "hw_scope:toggle",
+        "hw:confirm",
+        "hw:cancel",
+        "hw:clarify",
+    ]
     # Перед разбором бот показывает «печатает».
     assert session_fake.actions and session_fake.actions[-1]["action"] == "typing"
     assert await _state(dp, bot, 2001) == HomeworkStates.confirming
@@ -221,6 +257,7 @@ async def test_draft_duplicate_warns_about_existing(
     assert "Похоже, это уже было: Стр. 10, №5" in session_fake.sent[-1]["text"]
     # У дубликата — явный выбор: пропустить или добавить ещё одно.
     assert _buttons(session_fake.sent[-1]["reply_markup"]) == [
+        "hw_scope:toggle",
         "hw:dup_skip",
         "hw:confirm",
         "hw:clarify",
@@ -895,7 +932,12 @@ async def test_media_in_confirming_is_added_to_draft(
     edit = session_fake.edits[-1]
     assert "Вложения: 1 шт." in edit["text"]
     # Клавиатура подтверждения остаётся на месте.
-    assert _buttons(edit["reply_markup"]) == ["hw:confirm", "hw:cancel", "hw:clarify"]
+    assert _buttons(edit["reply_markup"]) == [
+        "hw_scope:toggle",
+        "hw:confirm",
+        "hw:cancel",
+        "hw:clarify",
+    ]
 
     await feed_message(
         dp, bot, None, user_id, update_id=4, document=document_object()
@@ -1868,3 +1910,389 @@ async def test_menu_search_button_waits_for_query_and_searches(
     assert "Найдено по запросу «параграф»" in session_fake.sent[-1]["text"]
     # Поиск не превратился в новое задание.
     assert draft_calls == [(2201, "матан №5", [])]
+
+
+# --- Шаг 23.2: личные ДЗ, правка, удаление, вложения ---
+
+EDITABLE_ITEM = {
+    "id": 7,
+    "subject": "Математика",
+    "description": "№5, стр. 12",
+    "deadline": "2026-12-15",
+    "deadline_from_schedule": False,
+    "completed_by": [],
+    "is_personal": False,
+    "can_edit": True,
+    "attachments": [],
+}
+
+
+def _editable(**overrides) -> dict:
+    return {**EDITABLE_ITEM, **overrides}
+
+
+def _button_texts(markup) -> list[str]:
+    return [button.text for row in markup.inline_keyboard for button in row]
+
+
+@pytest.fixture
+def editable_api(monkeypatch):
+    """Моки правки/удаления/вложений + журналы вызовов."""
+    calls = {
+        "get": [],
+        "update": [],
+        "delete": [],
+        "delete_attachment": [],
+        "add_attachment": [],
+        "list": [],
+    }
+    item = _editable()
+
+    async def fake_get(user_id, homework_id):
+        calls["get"].append((user_id, homework_id))
+        return item
+
+    async def fake_update(user_id, homework_id, fields):
+        calls["update"].append((user_id, homework_id, fields))
+        return {**item, **{k: v for k, v in fields.items() if v is not None}}
+
+    async def fake_delete(user_id, homework_id):
+        calls["delete"].append((user_id, homework_id))
+        return True
+
+    async def fake_delete_attachment(user_id, attachment_id):
+        calls["delete_attachment"].append((user_id, attachment_id))
+        return True
+
+    async def fake_add_attachment(user_id, homework_id, attachment):
+        calls["add_attachment"].append((user_id, homework_id, attachment))
+        return {"id": 99, "file_type": "photo"}
+
+    async def fake_list(user_id, include_archived=False, sort_by=None, scope=None):
+        calls["list"].append((user_id, include_archived, sort_by, scope))
+        return [item]
+
+    _patch(
+        monkeypatch,
+        get_homework=fake_get,
+        update_homework=fake_update,
+        delete_homework=fake_delete,
+        delete_attachment=fake_delete_attachment,
+        add_attachment=fake_add_attachment,
+        list_homework=fake_list,
+    )
+    return calls
+
+
+def _no_right_group(monkeypatch) -> None:
+    """Участник без права публикации."""
+
+    async def fake_group(user_id: int) -> dict:
+        return {
+            "id": 1,
+            "invite_code": "ABCDEFG",
+            "posting_policy": "owner_only",
+            "is_owner": False,
+            "can_post": False,
+        }
+
+    _patch(monkeypatch, get_my_group=fake_group)
+
+
+@pytest.mark.anyio
+async def test_participant_without_right_gets_personal_draft(
+    dp, bot, session_fake, monkeypatch
+) -> None:
+    """Нет права публикации — не 403, а автоматический личный черновик."""
+    _no_right_group(monkeypatch)
+    draft_scopes: list[str] = []
+    save_scopes: list[str] = []
+
+    async def fake_draft(user_id, raw_text, clarifications=None, scope="group"):
+        draft_scopes.append(scope)
+        return DRAFT
+
+    async def fake_save(*args, **kwargs):
+        save_scopes.append(kwargs.get("scope"))
+        return SAVED
+
+    _patch(monkeypatch, draft_homework=fake_draft, save_homework=fake_save)
+
+    await feed_message(dp, bot, "матан №5", 2101)
+
+    assert draft_scopes == ["personal"]
+    preview = session_fake.sent[-1]
+    assert "👤 Личное задание (видно только вам)" in preview["text"]
+    # Переключать нечего: кнопки области нет.
+    assert "hw_scope:toggle" not in _buttons(preview["reply_markup"])
+
+    await feed_callback(
+        dp, bot, "hw:confirm", 2101, message_id=preview["message_id"]
+    )
+
+    assert save_scopes == ["personal"]
+
+
+@pytest.mark.anyio
+async def test_scope_toggle_switches_group_and_personal(
+    dp, bot, session_fake, draft_and_save
+) -> None:
+    """Участник с правом публикации переключает область одним тапом."""
+    await feed_message(dp, bot, "матан №5", 2102)
+    preview = session_fake.sent[-1]
+    assert "👥 Для группы" in preview["text"]
+
+    await feed_callback(
+        dp,
+        bot,
+        "hw_scope:toggle",
+        2102,
+        message_id=preview["message_id"],
+        update_id=3,
+    )
+    assert "👤 Только для себя" in session_fake.edits[-1]["text"]
+    assert "👥 Сделать групповым" in _button_texts(
+        session_fake.edits[-1]["reply_markup"]
+    )
+
+    await feed_callback(
+        dp,
+        bot,
+        "hw_scope:toggle",
+        2102,
+        message_id=preview["message_id"],
+        update_id=4,
+    )
+    assert "👥 Для группы" in session_fake.edits[-1]["text"]
+
+
+@pytest.mark.anyio
+async def test_edit_menu_refuses_without_can_edit(
+    dp, bot, session_fake, monkeypatch
+) -> None:
+    """Подделанный callback без права правки — алерт, без изменений."""
+    update_calls: list[tuple] = []
+
+    async def fake_get(user_id, homework_id):
+        return _editable(can_edit=False)
+
+    async def fake_update(*args, **kwargs):
+        update_calls.append((args, kwargs))
+        return _editable()
+
+    _patch(monkeypatch, get_homework=fake_get, update_homework=fake_update)
+
+    await feed_callback(dp, bot, "hw_edit:7", 2103)
+
+    assert update_calls == []
+    assert session_fake.answered[-1]["text"] == EDIT_NOT_ALLOWED_TEXT
+    assert session_fake.answered[-1]["show_alert"] is True
+
+
+@pytest.mark.anyio
+async def test_edit_menu_renders_fields(dp, bot, session_fake, editable_api) -> None:
+    await feed_callback(dp, bot, "hw_edit:7", 2104)
+
+    edit = session_fake.edits[-1]
+    assert "Изменить задание" in edit["text"]
+    assert "Предмет: Математика" in edit["text"]
+    assert "Вложения: 0/5" in edit["text"]
+    assert _buttons(edit["reply_markup"]) == [
+        "hw_ed_subj:7",
+        "hw_ed_desc:7",
+        "hw_ed_date:7",
+        "hw_ed_att:7",
+        "hw_edit_back",
+    ]
+
+
+@pytest.mark.anyio
+async def test_edit_subject_text_patches_item(
+    dp, bot, session_fake, editable_api
+) -> None:
+    await feed_callback(dp, bot, "hw_ed_subj:7", 2105, update_id=3)
+    assert await _state(dp, bot, 2105) == HomeworkEditStates.waiting_for_subject
+
+    await feed_message(dp, bot, "Физика", 2105, update_id=4)
+
+    assert editable_api["update"] == [(2105, 7, {"subject": "Физика"})]
+    assert await _state(dp, bot, 2105) is None
+    assert "Предмет: Физика" in session_fake.sent[-1]["text"]
+
+
+@pytest.mark.anyio
+async def test_edit_subject_dash_clears_subject(
+    dp, bot, session_fake, editable_api
+) -> None:
+    await feed_callback(dp, bot, "hw_ed_subj:7", 2106, update_id=3)
+    await feed_message(dp, bot, "-", 2106, update_id=4)
+
+    assert editable_api["update"] == [(2106, 7, {"subject": None})]
+
+
+@pytest.mark.anyio
+async def test_edit_description_text_patches_item(
+    dp, bot, session_fake, editable_api
+) -> None:
+    await feed_callback(dp, bot, "hw_ed_desc:7", 2107, update_id=3)
+    await feed_message(dp, bot, "Новое описание", 2107, update_id=4)
+
+    assert editable_api["update"] == [(2107, 7, {"description": "Новое описание"})]
+
+
+@pytest.mark.anyio
+async def test_edit_description_empty_keeps_state(
+    dp, bot, session_fake, editable_api
+) -> None:
+    await feed_callback(dp, bot, "hw_ed_desc:7", 2108, update_id=3)
+    await feed_message(dp, bot, "   ", 2108, update_id=4)
+
+    assert editable_api["update"] == []
+    assert session_fake.sent[-1]["text"] == EDIT_DESCRIPTION_EMPTY_TEXT
+    assert await _state(dp, bot, 2108) == HomeworkEditStates.waiting_for_description
+
+
+@pytest.mark.anyio
+async def test_edit_deadline_by_schedule_and_without(
+    dp, bot, session_fake, editable_api
+) -> None:
+    await feed_callback(dp, bot, "hw_ed_date_sched:7", 2109, update_id=3)
+    await feed_callback(dp, bot, "hw_ed_date_none:7", 2109, update_id=4)
+
+    assert editable_api["update"] == [
+        (2109, 7, {"deadline_from_schedule": True}),
+        (2109, 7, {"deadline": None, "deadline_from_schedule": False}),
+    ]
+
+
+@pytest.mark.anyio
+async def test_edit_deadline_input_parses_date(
+    dp, bot, session_fake, editable_api
+) -> None:
+    await feed_callback(dp, bot, "hw_ed_date_input:7", 2110, update_id=3)
+    assert await _state(dp, bot, 2110) == HomeworkEditStates.waiting_for_deadline
+
+    await feed_message(dp, bot, "15.12.2026", 2110, update_id=4)
+
+    assert editable_api["update"] == [
+        (2110, 7, {"deadline": "2026-12-15", "deadline_from_schedule": False})
+    ]
+
+
+@pytest.mark.anyio
+async def test_edit_deadline_invalid_keeps_state(
+    dp, bot, session_fake, editable_api
+) -> None:
+    await feed_callback(dp, bot, "hw_ed_date_input:7", 2111, update_id=3)
+    await feed_message(dp, bot, "завтра", 2111, update_id=4)
+
+    assert editable_api["update"] == []
+    assert session_fake.sent[-1]["text"] == EDIT_DEADLINE_INVALID_TEXT
+    assert await _state(dp, bot, 2111) == HomeworkEditStates.waiting_for_deadline
+
+
+@pytest.mark.anyio
+async def test_edit_attachment_delete_calls_api(
+    dp, bot, session_fake, editable_api, monkeypatch
+) -> None:
+    item = _editable(
+        attachments=[{"id": 3, "telegram_file_id": "AgAC", "file_type": "photo"}]
+    )
+
+    async def fake_get(user_id, homework_id):
+        return item
+
+    _patch(monkeypatch, get_homework=fake_get)
+
+    await feed_callback(dp, bot, "hw_ed_att_del:7:3", 2112, update_id=3)
+
+    assert editable_api["delete_attachment"] == [(2112, 3)]
+    assert "Вложения (1/5)" in session_fake.edits[-1]["text"]
+
+
+@pytest.mark.anyio
+async def test_edit_attachment_add_uploads_photo(
+    dp, bot, session_fake, editable_api, monkeypatch
+) -> None:
+    async def fake_download(bot_instance, file_id):
+        return b"jpeg-bytes"
+
+    monkeypatch.setattr(
+        "bot.handlers.homework._download_attachment_bytes", fake_download
+    )
+
+    await feed_callback(dp, bot, "hw_ed_att_add:7", 2113, update_id=3)
+    assert await _state(dp, bot, 2113) == HomeworkEditStates.waiting_for_attachment
+
+    await feed_message(
+        dp, bot, None, 2113, update_id=4, photo=photo_sizes(file_size=1024)
+    )
+
+    assert len(editable_api["add_attachment"]) == 1
+    user_id, homework_id, payload = editable_api["add_attachment"][0]
+    assert (user_id, homework_id) == (2113, 7)
+    assert payload["telegram_file_id"] == "photo-file-id"
+    assert payload["file_type"] == "photo"
+    assert payload["file_base64"] == base64.b64encode(b"jpeg-bytes").decode("ascii")
+
+
+@pytest.mark.anyio
+async def test_edit_attachment_add_rejects_large_file(
+    dp, bot, session_fake, editable_api
+) -> None:
+    await feed_callback(dp, bot, "hw_ed_att_add:7", 2114, update_id=3)
+    await feed_message(
+        dp,
+        bot,
+        None,
+        2114,
+        update_id=4,
+        photo=photo_sizes(file_size=MAX_STORED_ATTACHMENT_SIZE + 1),
+    )
+
+    assert editable_api["add_attachment"] == []
+    assert session_fake.sent[-1]["text"] == EDIT_ATTACHMENT_TOO_LARGE_TEXT
+
+
+@pytest.mark.anyio
+async def test_delete_requires_confirmation_then_deletes(
+    dp, bot, session_fake, editable_api
+) -> None:
+    await feed_callback(dp, bot, "hw_del:7", 2115, update_id=3)
+
+    confirm = session_fake.edits[-1]
+    assert "Удалить задание?" in confirm["text"]
+    assert _buttons(confirm["reply_markup"]) == ["hw_del_ok:7", "hw_del_cancel:7"]
+    assert editable_api["delete"] == []
+
+    await feed_callback(dp, bot, "hw_del_ok:7", 2115, update_id=4)
+
+    assert editable_api["delete"] == [(2115, 7)]
+    assert session_fake.edits[-1]["text"] == EDIT_DELETE_DONE_TEXT
+    # Актуальный список пришёл новым сообщением.
+    assert editable_api["list"]
+
+
+@pytest.mark.anyio
+async def test_delete_cancel_returns_to_edit_menu(
+    dp, bot, session_fake, editable_api
+) -> None:
+    await feed_callback(dp, bot, "hw_del:7", 2116, update_id=3)
+    await feed_callback(dp, bot, "hw_del_cancel:7", 2116, update_id=4)
+
+    assert editable_api["delete"] == []
+    assert "Изменить задание" in session_fake.edits[-1]["text"]
+
+
+@pytest.mark.anyio
+async def test_menu_button_resets_edit_state(
+    dp, bot, session_fake, editable_api
+) -> None:
+    await feed_callback(dp, bot, "hw_ed_subj:7", 2117, update_id=3)
+    assert await _state(dp, bot, 2117) == HomeworkEditStates.waiting_for_subject
+
+    await feed_message(dp, bot, BTN_HOMEWORK, 2117, update_id=4)
+
+    assert await _state(dp, bot, 2117) is None
+    # Нажатие меню не стало новым предметом.
+    assert editable_api["update"] == []

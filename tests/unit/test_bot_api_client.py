@@ -69,8 +69,16 @@ def fake_http(monkeypatch: pytest.MonkeyPatch) -> _Recorder:
     async def fake_post(self, url, **kwargs):
         return recorder.handle("POST", url, kwargs)
 
+    async def fake_patch(self, url, **kwargs):
+        return recorder.handle("PATCH", url, kwargs)
+
+    async def fake_delete(self, url, **kwargs):
+        return recorder.handle("DELETE", url, kwargs)
+
     monkeypatch.setattr(httpx.AsyncClient, "get", fake_get)
     monkeypatch.setattr(httpx.AsyncClient, "post", fake_post)
+    monkeypatch.setattr(httpx.AsyncClient, "patch", fake_patch)
+    monkeypatch.setattr(httpx.AsyncClient, "delete", fake_delete)
     return recorder
 
 
@@ -155,6 +163,7 @@ async def test_draft_homework_sends_text_and_clarifications(
         "telegram_user_id": 555,
         "raw_text": "матан №5",
         "clarifications": ["это математика"],
+        "scope": "group",
     }
 
 
@@ -211,6 +220,7 @@ async def test_save_homework_sends_confirmed_fields(fake_http: _Recorder) -> Non
         "duplicate_of_id": 7,
         "deadline_from_schedule": False,
         "attachments": [],
+        "scope": "group",
     }
 
 
@@ -1022,3 +1032,141 @@ async def test_bulk_save_schedule_keeps_lesson_details(fake_http: _Recorder) -> 
         # Пустые детали не отправляются: бэкенд сам трактует их как None.
         {"weekday": 1, "subject": "Физика", "week_type": "every"},
     ]
+
+
+# --- Шаг 23.2: область ДЗ, правка, удаление, вложения ---
+
+
+@pytest.mark.anyio
+async def test_draft_homework_sends_personal_scope(fake_http: _Recorder) -> None:
+    """Участник без права публикации разбирает черновик как личный."""
+    fake_http.queue(_json_response(200, {"subject": None}))
+
+    await api_client.draft_homework(555, "матан №5", scope="personal")
+
+    assert fake_http.calls[0]["kwargs"]["json"]["scope"] == "personal"
+
+
+@pytest.mark.anyio
+async def test_save_homework_sends_personal_scope(fake_http: _Recorder) -> None:
+    fake_http.queue(_json_response(200, {"id": 42}))
+
+    await api_client.save_homework(
+        555, "матан №5", "Математика", "№5", None, scope="personal"
+    )
+
+    assert fake_http.calls[0]["kwargs"]["json"]["scope"] == "personal"
+
+
+@pytest.mark.anyio
+async def test_list_homework_passes_scope_only_when_given(
+    fake_http: _Recorder,
+) -> None:
+    fake_http.queue(_json_response(200, []))
+    await api_client.list_homework(555)
+    assert "scope" not in fake_http.calls[0]["kwargs"]["params"]
+
+    fake_http.queue(_json_response(200, []))
+    await api_client.list_homework(555, scope="personal")
+    assert fake_http.calls[1]["kwargs"]["params"]["scope"] == "personal"
+
+
+@pytest.mark.anyio
+async def test_update_homework_sends_fields_as_is_including_none(
+    fake_http: _Recorder,
+) -> None:
+    """`None` в fields — это «сбросить поле», а не «не передавать»."""
+    item = {"id": 7, "subject": None, "deadline": None}
+    fake_http.queue(_json_response(200, item))
+
+    result = await api_client.update_homework(
+        555, 7, {"subject": None, "deadline": None, "deadline_from_schedule": False}
+    )
+
+    assert result == item
+    call = fake_http.calls[0]
+    assert call["method"] == "PATCH"
+    assert call["url"] == "/homework/7"
+    assert call["kwargs"]["params"] == {"telegram_user_id": 555}
+    assert call["kwargs"]["json"] == {
+        "subject": None,
+        "deadline": None,
+        "deadline_from_schedule": False,
+    }
+
+
+@pytest.mark.anyio
+async def test_update_homework_propagates_403_and_422(
+    fake_http: _Recorder,
+) -> None:
+    fake_http.queue(_json_response(403, {"detail": "forbidden"}))
+    with pytest.raises(ApiError) as forbidden:
+        await api_client.update_homework(555, 7, {"description": "x"})
+    assert forbidden.value.status_code == 403
+
+    fake_http.queue(_json_response(422, {"detail": "bad"}))
+    with pytest.raises(ApiError) as invalid:
+        await api_client.update_homework(555, 7, {"description": ""})
+    assert invalid.value.status_code == 422
+
+
+@pytest.mark.anyio
+async def test_delete_homework_uses_delete_and_returns_true(
+    fake_http: _Recorder,
+) -> None:
+    fake_http.queue(httpx.Response(204))
+
+    assert await api_client.delete_homework(555, 7) is True
+
+    call = fake_http.calls[0]
+    assert call["method"] == "DELETE"
+    assert call["url"] == "/homework/7"
+    assert call["kwargs"]["params"] == {"telegram_user_id": 555}
+
+
+@pytest.mark.anyio
+async def test_delete_homework_propagates_404(fake_http: _Recorder) -> None:
+    fake_http.queue(_json_response(404, {"detail": "Homework item not found"}))
+
+    with pytest.raises(ApiError) as error:
+        await api_client.delete_homework(555, 7)
+
+    assert error.value.status_code == 404
+
+
+@pytest.mark.anyio
+async def test_delete_attachment_uses_delete_and_returns_true(
+    fake_http: _Recorder,
+) -> None:
+    fake_http.queue(httpx.Response(204))
+
+    assert await api_client.delete_attachment(555, 9) is True
+
+    call = fake_http.calls[0]
+    assert call["method"] == "DELETE"
+    assert call["url"] == "/attachments/9"
+    assert call["kwargs"]["params"] == {"telegram_user_id": 555}
+
+
+@pytest.mark.anyio
+async def test_add_attachment_posts_payload_with_user_id(
+    fake_http: _Recorder,
+) -> None:
+    stored = {"id": 3, "file_type": "photo"}
+    fake_http.queue(_json_response(200, stored))
+
+    result = await api_client.add_attachment(
+        555,
+        7,
+        {"telegram_file_id": "AgAC-photo", "file_type": "photo"},
+    )
+
+    assert result == stored
+    call = fake_http.calls[0]
+    assert call["method"] == "POST"
+    assert call["url"] == "/homework/7/attachments"
+    assert call["kwargs"]["json"] == {
+        "telegram_file_id": "AgAC-photo",
+        "file_type": "photo",
+        "telegram_user_id": 555,
+    }

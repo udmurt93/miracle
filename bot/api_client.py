@@ -86,6 +86,10 @@ async def _request(
         response = await client.get(path, **kwargs)
     elif method == "POST":
         response = await client.post(path, **kwargs)
+    elif method == "PATCH":
+        response = await client.patch(path, **kwargs)
+    elif method == "DELETE":
+        response = await client.delete(path, **kwargs)
     else:  # pragma: no cover — защита от опечатки в вызове
         raise ValueError(f"Unsupported HTTP method: {method}")
 
@@ -229,6 +233,7 @@ async def draft_homework(
     telegram_user_id: int,
     raw_text: str,
     clarifications: list[str] | None = None,
+    scope: str = "group",
 ) -> dict:
     """POST /homework/draft — разобрать ДЗ, НЕ записывая его в базу.
 
@@ -236,6 +241,10 @@ async def draft_homework(
     deadline, needs_clarification, clarification_question, is_duplicate,
     duplicate_description. Уточнения — предыдущие сообщения пользователя к
     тому же заданию (повторный разбор).
+
+    `scope` (Шаг 23.2) — область будущего задания: `group` (нужно право
+    публикации, иначе 403) или `personal` (личное задание, доступно любому
+    участнику). Дефолт `group` сохраняет прежний контракт вызова.
     """
     response = await _request(
         "POST",
@@ -244,6 +253,7 @@ async def draft_homework(
             "telegram_user_id": telegram_user_id,
             "raw_text": raw_text,
             "clarifications": clarifications or [],
+            "scope": scope,
         },
     )
     return response.json()
@@ -258,6 +268,7 @@ async def save_homework(
     duplicate_of_id: int | None = None,
     attachments: list[dict] | None = None,
     deadline_from_schedule: bool = False,
+    scope: str = "group",
 ) -> dict:
     """POST /homework — сохранить подтверждённый черновик.
 
@@ -275,6 +286,9 @@ async def save_homework(
     (`photo`/`document`), приложенный к черновику в боте. Пустое значение
     отправляется явным `[]`: бэкенд принимает поле как необязательное, но
     явный список читается однозначно.
+
+    `scope` (Шаг 23.2) — `group` (по умолчанию, нужно право публикации) или
+    `personal` (личное задание участника).
     """
     response = await _request(
         "POST",
@@ -288,6 +302,7 @@ async def save_homework(
             "duplicate_of_id": duplicate_of_id,
             "deadline_from_schedule": deadline_from_schedule,
             "attachments": attachments or [],
+            "scope": scope,
         },
     )
     return response.json()
@@ -336,10 +351,82 @@ async def get_homework(telegram_user_id: int, homework_id: int) -> dict | None:
     return response.json()
 
 
+async def update_homework(
+    telegram_user_id: int, homework_id: int, fields: dict
+) -> dict:
+    """PATCH /homework/{id} — частично изменить задание (Шаг 23.2).
+
+    `fields` уходит в JSON КАК ЕСТЬ, вместе с ключами со значением `None`:
+    бэкенд смотрит не на значение, а на факт передачи поля, поэтому именно
+    `{"deadline": None}` снимает срок, а `{"subject": None}` — предмет.
+    Фильтровать None здесь нельзя — это сломало бы сброс.
+
+    404 — задания нет или оно чужое личное, 403 — групповое без права
+    публикации, 422 — пустое описание. Всё это `ApiError` для хендлера.
+    """
+    response = await _request(
+        "PATCH",
+        f"/homework/{homework_id}",
+        params={"telegram_user_id": telegram_user_id},
+        json=fields,
+    )
+    return response.json()
+
+
+async def delete_homework(telegram_user_id: int, homework_id: int) -> bool:
+    """DELETE /homework/{id} — удалить задание вместе с вложениями.
+
+    True при успехе (бэкенд отвечает 204 без тела). 404 (нет задания или оно
+    чужое личное) и 403 (групповое без права публикации) — `ApiError`.
+    """
+    response = await _request(
+        "DELETE",
+        f"/homework/{homework_id}",
+        params={"telegram_user_id": telegram_user_id},
+    )
+    return response.is_success
+
+
+async def add_attachment(
+    telegram_user_id: int, homework_id: int, attachment: dict
+) -> dict:
+    """POST /homework/{id}/attachments — добавить вложение к заданию.
+
+    `attachment` — `{telegram_file_id}` и/или `{file_base64, filename,
+    mime_type}` плюс `file_type` (`photo`/`document`). Лимит 5 файлов и
+    права проверяет бэкенд: 400 (лимит/формат), 403, 404 — `ApiError`.
+    """
+    payload = dict(attachment)
+    payload["telegram_user_id"] = telegram_user_id
+    response = await _request(
+        "POST",
+        f"/homework/{homework_id}/attachments",
+        json=payload,
+    )
+    return response.json()
+
+
+async def delete_attachment(
+    telegram_user_id: int, attachment_id: int
+) -> bool:
+    """DELETE /attachments/{id} — удалить вложение задания (Шаг 23.2).
+
+    True при успехе (204). 404 — вложения нет / оно чужое личное, 403 —
+    групповое задание без права публикации.
+    """
+    response = await _request(
+        "DELETE",
+        f"/attachments/{attachment_id}",
+        params={"telegram_user_id": telegram_user_id},
+    )
+    return response.is_success
+
+
 async def list_homework(
     telegram_user_id: int,
     include_archived: bool = False,
     sort_by: str | None = None,
+    scope: str | None = None,
 ) -> list[dict] | None:
     """GET /homework — список ДЗ группы; None, если юзер ещё не в группе.
 
@@ -349,6 +436,9 @@ async def list_homework(
 
     `sort_by` (Шаг 19) — вид порядка: `deadline` (по срочности) или `subject`.
     При None параметр не отправляется вовсе — запрос идентичен прежнему.
+
+    `scope` (Шаг 23.2) — `all` / `group` / `personal`. При None параметр не
+    отправляется: бэкенд отдаст свой дефолт `all`.
     """
     params: dict = {
         "telegram_user_id": telegram_user_id,
@@ -356,6 +446,8 @@ async def list_homework(
     }
     if sort_by is not None:
         params["sort_by"] = sort_by
+    if scope is not None:
+        params["scope"] = scope
     response = await _request(
         "GET",
         "/homework",
