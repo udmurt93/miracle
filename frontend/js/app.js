@@ -48,6 +48,29 @@ const toastRoot = document.getElementById('toast-root');
 
 let authStatus = 'loading';
 let renderSeq = 0;
+// Автосинхронизация часового пояса выполняется один раз за сессию Mini App.
+let timezoneSynced = false;
+
+/**
+ * Тихая автосинхронизация местного пояса (Шаг 24.2).
+ *
+ * Запускается в фоне и никогда не блокирует рендер: бэкенд применяет
+ * `auto_timezone_offset_minutes` только к пользователям без ручного пояса
+ * (`timezone_is_manual === false`), поэтому ручной выбор не затирается.
+ */
+async function syncTimezoneOnce() {
+  if (timezoneSynced) {
+    return;
+  }
+  timezoneSynced = true;
+  try {
+    await api.updateNotificationSettings({
+      auto_timezone_offset_minutes: platform.getLocalTimezoneOffsetMinutes(),
+    });
+  } catch {
+    // Сеть/бэкенд могут не ответить — запуск приложения это не ломает.
+  }
+}
 
 function toast(message) {
   const node = el('div', { class: 'toast', role: 'status', text: message });
@@ -227,6 +250,7 @@ async function finishOnboarding() {
   authStatus = 'ready';
   state.authError = null;
   state.inviteError = null;
+  void syncTimezoneOnce();
   await renderCurrent();
 }
 
@@ -244,6 +268,7 @@ async function bootstrap() {
       state.members = [];
     }
     authStatus = 'ready';
+    void syncTimezoneOnce();
     await renderCurrent();
     return;
   }

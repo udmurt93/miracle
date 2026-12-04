@@ -12,6 +12,7 @@
 import * as icons from '../icons.js';
 import { copyText, haptic } from '../platform.js';
 import { el, icon, initials } from '../ui.js';
+import * as notificationsView from './notifications.js';
 
 const POLICY_LABELS = {
   owner_only: 'Только владелец',
@@ -301,6 +302,22 @@ function renderGroupMain(container, ctx, group, members) {
         icon(icons.users(17)),
         el('span', { text: `Кто может добавлять ДЗ: ${policy}` }),
       ),
+      // Переход в настройки уведомлений доступен ЛЮБОМУ участнику,
+      // включая владельца: это личные настройки, а не группы.
+      el(
+        'button',
+        {
+          class: 'group-nav-item',
+          type: 'button',
+          onClick: () => {
+            ctx.state.groupScreen = 'notifications';
+            renderGroup(container, ctx);
+          },
+        },
+        el('span', { class: 'group-nav-icon', html: icons.bell(19) }),
+        el('span', { class: 'group-nav-label', text: 'Уведомления' }),
+        el('span', { class: 'group-nav-chevron', html: icons.chevron(18) }),
+      ),
       el(
         'section',
         { class: 'group-section' },
@@ -577,6 +594,11 @@ export async function renderGroup(container, ctx) {
     } catch {
       members = [];
     }
+  }
+
+  if (ctx.state.groupScreen === 'notifications') {
+    await notificationsView.renderNotifications(container, ctx);
+    return;
   }
 
   if (ctx.state.groupScreen === 'settings' && group.is_owner) {

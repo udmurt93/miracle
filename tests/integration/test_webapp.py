@@ -364,3 +364,113 @@ def test_dev_bearer_creates_edits_and_deletes_personal_homework(
 
     missing = client.get(f"/homework/{item['id']}", headers=headers)
     assert missing.status_code == 404
+
+
+# --- Шаг 24.2: часовой пояс и экран уведомлений в Mini App ---
+
+
+def test_notifications_view_and_api_are_wired(client, webapp_env) -> None:
+    """Новый экран отдаётся, а клиент/точка входа знают про настройки."""
+    view = client.get("/app/js/views/notifications.js")
+    assert view.status_code == 200
+    assert "renderNotifications" in view.text
+    assert "days_before" in view.text
+    assert "timezone_is_manual" in view.text
+    assert "Определить по устройству" in view.text
+    assert "В день сдачи" in view.text
+    assert "За неделю" in view.text
+
+    api = client.get("/app/js/api.js")
+    assert api.status_code == 200
+    assert "export function getNotificationSettings(" in api.text
+    assert "export function updateNotificationSettings(" in api.text
+    assert "/notifications/settings" in api.text
+
+    app = client.get("/app/js/app.js")
+    assert app.status_code == 200
+    assert "auto_timezone_offset_minutes" in app.text
+    assert "syncTimezoneOnce" in app.text
+
+    platform = client.get("/app/js/platform.js")
+    assert platform.status_code == 200
+    assert "getLocalTimezoneOffsetMinutes" in platform.text
+
+    group = client.get("/app/js/views/group.js")
+    assert group.status_code == 200
+    assert "notificationsView" in group.text
+    assert "Уведомления" in group.text
+
+    css = (FRONTEND_DIR / "css" / "styles.css").read_text(encoding="utf-8")
+    assert css.count("{") == css.count("}")
+    for selector in (".group-nav-item", ".notif-select", ".notif-body.is-dimmed"):
+        assert selector in css
+
+
+def test_dev_bearer_syncs_timezone_and_updates_notifications(
+    client, webapp_env, monkeypatch
+) -> None:
+    """Сквозной сценарий: авто-пояс → ручной режим → снова авто."""
+    monkeypatch.setenv("WEBAPP_DEV_MODE", "true")
+    get_settings.cache_clear()
+
+    auth = client.post(
+        "/auth/dev", json={"telegram_user_id": 2402, "username": "notif-dev"}
+    )
+    assert auth.status_code == 200, auth.text
+    headers = {"Authorization": f"Bearer {auth.json()['access_token']}"}
+
+    created = client.post("/groups", headers=headers, json={"full_name": "Notif Dev"})
+    assert created.status_code == 200, created.text
+
+    initial = client.get("/notifications/settings", headers=headers)
+    assert initial.status_code == 200, initial.text
+    defaults = initial.json()
+    assert defaults["timezone_is_manual"] is False
+    assert defaults["timezone_offset_minutes"] == 180
+
+    # 1. Тихая автосинхронизация из Mini App: пояс применяется.
+    synced = client.patch(
+        "/notifications/settings",
+        headers=headers,
+        json={"auto_timezone_offset_minutes": 240},
+    )
+    assert synced.status_code == 200, synced.text
+    assert synced.json()["timezone_offset_minutes"] == 240
+    assert synced.json()["timezone_is_manual"] is False
+
+    # 2. Ручной выбор: пояс, время и горизонты (0, 1, 3).
+    manual = client.patch(
+        "/notifications/settings",
+        headers=headers,
+        json={
+            "timezone_offset_minutes": 330,
+            "notify_time": "08:15",
+            "days_before": [3, 0, 1, 1],
+        },
+    )
+    assert manual.status_code == 200, manual.text
+    manual_payload = manual.json()
+    assert manual_payload["timezone_offset_minutes"] == 330
+    assert manual_payload["timezone_is_manual"] is True
+    assert manual_payload["notify_time"] == "08:15"
+    assert manual_payload["days_before"] == [0, 1, 3]
+
+    # Автосинхронизация не перетирает ручной пояс.
+    ignored = client.patch(
+        "/notifications/settings",
+        headers=headers,
+        json={"auto_timezone_offset_minutes": 240},
+    )
+    assert ignored.status_code == 200, ignored.text
+    assert ignored.json()["timezone_offset_minutes"] == 330
+    assert ignored.json()["timezone_is_manual"] is True
+
+    # 3. «Определить по устройству»: сброс обратно на авто.
+    reset = client.patch(
+        "/notifications/settings",
+        headers=headers,
+        json={"timezone_offset_minutes": 180, "timezone_is_manual": False},
+    )
+    assert reset.status_code == 200, reset.text
+    assert reset.json()["timezone_offset_minutes"] == 180
+    assert reset.json()["timezone_is_manual"] is False

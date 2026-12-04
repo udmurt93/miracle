@@ -80,6 +80,20 @@ export function getDevUserId() {
   return Number.isFinite(value) && value > 0 ? Math.trunc(value) : null;
 }
 
+/**
+ * Смещение местного часового пояса от UTC в минутах.
+ *
+ * `Date.getTimezoneOffset()` возвращает минуты со знаком наоборот (UTC+3 → -180),
+ * поэтому знак инвертируется: UTC+3 → 180, UTC+4 → 240, UTC-5 → -300.
+ * Диапазон зажимается в границы бэкенда (-720…840), чтобы PATCH не падал 422
+ * на экзотических поясах вроде UTC+14:30.
+ */
+export function getLocalTimezoneOffsetMinutes() {
+  const raw = -new Date().getTimezoneOffset();
+  const minutes = Number.isFinite(raw) ? Math.trunc(raw) : 0;
+  return Math.min(840, Math.max(-720, minutes));
+}
+
 export function getColorScheme() {
   const scheme = telegram()?.colorScheme;
   if (scheme === 'dark' || scheme === 'light') {

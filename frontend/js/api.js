@@ -372,6 +372,18 @@ export function draftSchedule({
   return request('/schedule/draft', { method: 'POST', body });
 }
 
+/* --- Уведомления о дедлайнах (Шаг 24.2) --- */
+
+/** Действующие настройки напоминаний текущего пользователя. */
+export function getNotificationSettings() {
+  return request('/notifications/settings');
+}
+
+/** Частичное обновление настроек (PATCH): уходят только переданные поля. */
+export function updateNotificationSettings(payload) {
+  return request('/notifications/settings', { method: 'PATCH', body: payload });
+}
+
 /** Массовое сохранение пачек слотов; replace=true заменяет выбранную область.
  *
  * Слоты нормализуются, но все заданные детали пары (номер, время, аудитория,
