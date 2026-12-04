@@ -20,6 +20,13 @@ class Settings(BaseSettings):
     # после вывода модели из эксплуатации). Пустая строка или та же модель —
     # резерва нет.
     gemini_fallback_model: str = "gemini-3.5-flash"
+    # Резервный OpenAI-совместимый провайдер (например, NVIDIA NIM): нужен,
+    # когда обе модели Gemini отвечают 503 «high demand» и демонстрация не
+    # должна останавливаться. Все три поля обязательны: пока хотя бы одно
+    # пустое, резервного провайдера нет.
+    fallback_llm_base_url: str = ""
+    fallback_llm_api_key: str = ""
+    fallback_llm_model: str = ""
     # Токен бота нужен бэкенду для проверки подписи initData Mini App.
     telegram_bot_token: str = ""
     # Username бота — из него собирается deep-link приглашения. Без "@".

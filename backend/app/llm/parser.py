@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import base64
 import csv
 import io
+import json
 import logging
+import re
 import zipfile
 from datetime import date, datetime, time as time_type
 from typing import Iterable
@@ -19,7 +22,6 @@ from pydantic import ValidationError
 from tenacity import (
     retry,
     retry_if_exception,
-    stop_after_attempt,
     wait_exponential,
 )
 
@@ -103,6 +105,23 @@ IMAGE_JPEG_QUALITY = 85
 IMAGE_REENCODE_THRESHOLD_BYTES = 1024 * 1024
 MAX_TABLE_TEXT_LENGTH = 30_000
 
+# Резервный OpenAI-совместимый провайдер (NVIDIA NIM и аналоги) принимает
+# картинку как data-URL в base64, а у NIM жёсткий лимит на размер запроса.
+# Поэтому для резерва фото ужимается сильнее, чем для Gemini, и всегда
+# перекодируется в JPEG q=75.
+FALLBACK_MAX_IMAGE_SIDE = 1280
+FALLBACK_IMAGE_JPEG_QUALITY = 75
+FALLBACK_REQUEST_TIMEOUT_SECONDS = 60.0
+
+# Сколько раз повторять временную ошибку Gemini. Если настроен резервный
+# провайдер, долгие повторы бессмысленны: 503 «high demand» у Gemini обычно
+# живёт минутами, а демонстрация ждать не может — переключаемся сразу.
+FAST_TRANSIENT_ATTEMPTS = 1
+
+_JSON_FENCE_RE = re.compile(
+    r"^```(?:json)?\s*(.*?)\s*```$", re.DOTALL | re.IGNORECASE
+)
+
 
 def _is_transient_error(exc: BaseException) -> bool:
     """True для ошибок, которые имеет смысл повторить.
@@ -147,18 +166,28 @@ def _log_retry(retry_state) -> None:
     logger.warning(
         "Gemini attempt %s/%s failed: model=%s error=%s elapsed=%.2fs; retrying",
         retry_state.attempt_number,
-        MAX_TRANSIENT_ATTEMPTS,
+        _transient_attempt_limit(),
         model,
         _describe_exception(exc),
         retry_state.seconds_since_start,
     )
 
 
+def _stop_after_transient_attempts(retry_state) -> bool:
+    """Стоп-условие tenacity, зависящее от наличия резервного провайдера.
+
+    Обычно 3 попытки (1s + 2s паузы). Если задан резервный провайдер — одна
+    попытка на модель: при 503 «high demand» быстрее уйти на резерв, чем
+    ждать 10–15 секунд.
+    """
+    return retry_state.attempt_number >= _transient_attempt_limit()
+
+
 _transient_retry = retry(
     # reraise=True — после последней попытки поднимаем исходную ошибку,
     # а не tenacity.RetryError, чтобы отличить её причину.
     reraise=True,
-    stop=stop_after_attempt(MAX_TRANSIENT_ATTEMPTS),
+    stop=_stop_after_transient_attempts,
     # Экспоненциальная задержка: 1s, 2s (и 4s, если попыток станет больше).
     wait=wait_exponential(multiplier=1, min=1, max=4),
     retry=retry_if_exception(_is_transient_error),
@@ -390,6 +419,34 @@ def _models_to_try(model: str | None) -> list[str]:
     return [primary] if fallback is None else [primary, fallback]
 
 
+def _fallback_provider_config() -> tuple[str, str, str] | None:
+    """Настройки резервного OpenAI-совместимого провайдера или None.
+
+    Провайдер считается заданным, только когда заполнены все три поля:
+    base_url, api_key и model. Иначе — None, и поведение прежнее (только
+    Gemini с обычными повторами). Настройки читаются в момент вызова, поэтому
+    смена `.env` не требует правки кода.
+    """
+    settings = get_settings()
+    base_url = (settings.fallback_llm_base_url or "").strip().rstrip("/")
+    api_key = (settings.fallback_llm_api_key or "").strip()
+    model = (settings.fallback_llm_model or "").strip()
+    if not (base_url and api_key and model):
+        return None
+    return base_url, api_key, model
+
+
+def _transient_attempt_limit() -> int:
+    """Сколько раз повторять временную ошибку Gemini.
+
+    С настроенным резервным провайдером — одна попытка на модель (быстрое
+    переключение), иначе — прежние `MAX_TRANSIENT_ATTEMPTS`.
+    """
+    if _fallback_provider_config() is not None:
+        return FAST_TRANSIENT_ATTEMPTS
+    return MAX_TRANSIENT_ATTEMPTS
+
+
 @_retry_transient
 def _generate_with_retry(
     client: genai.Client,
@@ -403,8 +460,10 @@ def _generate_with_retry(
 
     Декоратор повторяет 503/429 и httpx.TransportError. Постоянные ответы API
     (400/401/403) оборачиваются в LLMUnavailableError сразу, без повторов;
-    после MAX_TRANSIENT_ATTEMPTS временные ошибки и сетевые сбои поднимаются
-    исходным исключением (reraise=True) — их оборачивает `_call_llm_and_parse`.
+    после лимита попыток (`_transient_attempt_limit`: 3 обычно, 1 при
+    настроенном резервном провайдере) временные ошибки и сетевые сбои
+    поднимаются исходным исключением (reraise=True) — их обрабатывает
+    `_call_llm_and_parse`.
 
     `contents` — строка или список частей (мультимодальный ввод), поэтому
     функция одна на текст, таблицы и изображения.
@@ -469,6 +528,198 @@ def _parse_structured_response(response, response_schema):
         ) from exc
 
 
+def _strip_json_fences(raw: str) -> str:
+    """Убрать ```json ... ``` обёртку, которую добавляют OpenAI-совместимые модели."""
+    text = (raw or "").strip()
+    match = _JSON_FENCE_RE.match(text)
+    if match:
+        return match.group(1).strip()
+    return text
+
+
+def _fallback_system_prompt(system_instruction: str, response_schema) -> str:
+    """Системный промпт резерва: исходные правила + JSON-схема ответа.
+
+    `response_format={"type": "json_object"}` гарантирует только синтаксис
+    JSON, но не поля. Поэтому схема pydantic целиком уходит в промпт: без неё
+    OpenAI-совместимая модель легко вернёт «похожий» объект с другими ключами.
+    """
+    schema_json = json.dumps(
+        response_schema.model_json_schema(), ensure_ascii=False
+    )
+    return (
+        f"{system_instruction}\n\n"
+        "Формат ответа: верни РОВНО один JSON-объект без пояснений и без "
+        "markdown-разметки. Все обязательные поля схемы должны присутствовать, "
+        "лишних полей быть не должно. JSON-схема ответа: "
+        f"{schema_json}"
+    )
+
+
+def _fallback_user_content(contents):
+    """Превратить `contents` Gemini в content OpenAI-совместимого запроса.
+
+    Текст остаётся строкой. Картинки (types.Part с inline_data) становятся
+    `image_url` с data-URL; для резерва они дополнительно ужимаются до
+    ~1280 px и JPEG q=75, чтобы уложиться в лимиты NVIDIA NIM.
+    """
+    if isinstance(contents, str):
+        return contents
+
+    parts = contents if isinstance(contents, (list, tuple)) else [contents]
+    text_chunks: list[str] = []
+    image_urls: list[str] = []
+
+    for part in parts:
+        if isinstance(part, str):
+            text_chunks.append(part)
+            continue
+
+        inline_data = getattr(part, "inline_data", None)
+        data = getattr(inline_data, "data", None)
+        if data:
+            image_bytes, mime_type = _prepare_image_for_fallback(
+                bytes(data), getattr(inline_data, "mime_type", None) or "image/jpeg"
+            )
+            encoded = base64.b64encode(image_bytes).decode("ascii")
+            image_urls.append(f"data:{mime_type};base64,{encoded}")
+            continue
+
+        text = getattr(part, "text", None)
+        if text:
+            text_chunks.append(text)
+
+    text = "\n\n".join(chunk for chunk in text_chunks if chunk)
+    if not image_urls:
+        return text
+
+    content: list[dict] = []
+    if text:
+        content.append({"type": "text", "text": text})
+    for url in image_urls:
+        content.append({"type": "image_url", "image_url": {"url": url}})
+    return content
+
+
+def _fallback_message_text(payload) -> str:
+    """Достать текст ответа из JSON OpenAI-совместимого провайдера.
+
+    `content` бывает строкой или списком частей (некоторые NIM-модели
+    отвечают списком). Любая другая форма — пустая строка: решение об ошибке
+    принимает вызывающий код.
+    """
+    try:
+        message = payload["choices"][0]["message"]
+    except (KeyError, IndexError, TypeError):
+        return ""
+    content = message.get("content") if isinstance(message, dict) else None
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        chunks: list[str] = []
+        for item in content:
+            if isinstance(item, dict) and isinstance(item.get("text"), str):
+                chunks.append(item["text"])
+        return "".join(chunks)
+    return ""
+
+
+def _call_fallback_provider(
+    *,
+    contents,
+    system_instruction: str,
+    response_schema,
+    config: tuple[str, str, str],
+):
+    """Запросить резервного провайдера и разобрать ответ в pydantic-схему.
+
+    Один POST на `{base_url}/chat/completions` с Bearer-токеном и
+    `response_format=json_object`. Сетевые сбои и не-2xx — LLMUnavailableError
+    (как и недоступность Gemini), мусор в ответе — LLMParsingError.
+    """
+    base_url, api_key, model = config
+    url = f"{base_url}/chat/completions"
+    schema_name = getattr(response_schema, "__name__", response_schema)
+    payload = {
+        "model": model,
+        "messages": [
+            {
+                "role": "system",
+                "content": _fallback_system_prompt(
+                    system_instruction, response_schema
+                ),
+            },
+            {"role": "user", "content": _fallback_user_content(contents)},
+        ],
+        "response_format": {"type": "json_object"},
+        "temperature": 0,
+    }
+
+    logger.warning(
+        "Gemini unavailable; switching to fallback LLM provider: url=%s "
+        "model=%s schema=%s",
+        url,
+        model,
+        schema_name,
+    )
+
+    try:
+        with httpx.Client(timeout=FALLBACK_REQUEST_TIMEOUT_SECONDS) as client:
+            response = client.post(
+                url,
+                json=payload,
+                headers={"Authorization": f"Bearer {api_key}"},
+            )
+            response.raise_for_status()
+            data = response.json()
+    except (httpx.HTTPError, ValueError) as exc:
+        logger.error(
+            "Fallback LLM provider failed: url=%s model=%s error=%s: %s",
+            url,
+            model,
+            type(exc).__name__,
+            exc,
+        )
+        raise LLMUnavailableError(
+            f"Fallback LLM error {type(exc).__name__}: {exc}"
+        ) from exc
+
+    raw_response = _strip_json_fences(_fallback_message_text(data))
+    if not raw_response:
+        logger.error(
+            "Fallback LLM provider returned an empty response: url=%s "
+            "model=%s schema=%s payload=%r",
+            url,
+            model,
+            schema_name,
+            str(data)[:500],
+        )
+        raise LLMParsingError(
+            str(data), "Fallback LLM returned an empty response"
+        )
+
+    try:
+        parsed = response_schema.model_validate_json(raw_response)
+    except ValidationError as exc:
+        logger.error(
+            "Fallback LLM response failed validation: schema=%s error=%s "
+            "response=%r",
+            schema_name,
+            exc,
+            raw_response[:500],
+        )
+        raise LLMParsingError(
+            raw_response, f"Fallback LLM response failed validation: {exc}"
+        ) from exc
+
+    logger.info(
+        "Fallback LLM provider succeeded: model=%s schema=%s",
+        model,
+        schema_name,
+    )
+    return parsed
+
+
 def _call_llm_and_parse(
     client: genai.Client,
     *,
@@ -483,7 +734,9 @@ def _call_llm_and_parse(
     LLMUnavailableError здесь, а не в каждом из публичных парсеров. Если
     настроена `GEMINI_FALLBACK_MODEL`, после сбоя основной модели делается
     одна серия попыток с резервной: перегруженная или выведенная из
-    эксплуатации модель иначе валит весь импорт расписания.
+    эксплуатации модель иначе валит весь импорт расписания. Если настроен
+    ещё и OpenAI-совместимый резерв (`FALLBACK_LLM_*`), последним шагом
+    запрос уходит туда — иначе — LLMUnavailableError.
     """
     models = _models_to_try(model)
     schema_name = getattr(response_schema, "__name__", response_schema)
@@ -515,6 +768,17 @@ def _call_llm_and_parse(
             continue
 
         return _parse_structured_response(response, response_schema)
+
+    # Обе модели Gemini не справились. Если настроен резервный провайдер —
+    # последний шанс разобрать задание, вместо отказа пользователю.
+    fallback_config = _fallback_provider_config()
+    if fallback_config is not None:
+        return _call_fallback_provider(
+            contents=contents,
+            system_instruction=system_instruction,
+            response_schema=response_schema,
+            config=fallback_config,
+        )
 
     assert last_exc is not None
     raise _unavailable_from_exception(last_exc) from last_exc
@@ -876,7 +1140,14 @@ def parse_schedule_text(
     )
 
 
-def _prepare_image_for_llm(image_bytes: bytes, mime_type: str) -> tuple[bytes, str]:
+def _prepare_image_for_llm(
+    image_bytes: bytes,
+    mime_type: str,
+    *,
+    max_side: int = MAX_IMAGE_SIDE,
+    jpeg_quality: int = IMAGE_JPEG_QUALITY,
+    force_reencode: bool = False,
+) -> tuple[bytes, str]:
     """Подготовить фото к отправке в Gemini.
 
     Зачем это нужно (живые сбои):
@@ -906,8 +1177,8 @@ def _prepare_image_for_llm(image_bytes: bytes, mime_type: str) -> tuple[bytes, s
     image = ImageOps.exif_transpose(image)
     changed = image.size != original_size
 
-    if max(image.size) > MAX_IMAGE_SIDE:
-        image.thumbnail((MAX_IMAGE_SIDE, MAX_IMAGE_SIDE))
+    if max(image.size) > max_side:
+        image.thumbnail((max_side, max_side))
         changed = True
 
     if image.mode not in ("RGB", "L"):
@@ -923,7 +1194,8 @@ def _prepare_image_for_llm(image_bytes: bytes, mime_type: str) -> tuple[bytes, s
         changed = True
 
     needs_reencode = (
-        changed
+        force_reencode
+        or changed
         or len(image_bytes) > IMAGE_REENCODE_THRESHOLD_BYTES
         or mime_type != "image/jpeg"
     )
@@ -933,7 +1205,7 @@ def _prepare_image_for_llm(image_bytes: bytes, mime_type: str) -> tuple[bytes, s
     buffer = io.BytesIO()
     if image.mode == "L":
         image = image.convert("RGB")
-    image.save(buffer, format="JPEG", quality=IMAGE_JPEG_QUALITY, optimize=True)
+    image.save(buffer, format="JPEG", quality=jpeg_quality, optimize=True)
     prepared = buffer.getvalue()
     logger.info(
         "Image prepared for LLM: %sx%s -> %sx%s pixels, %s -> %s bytes, mime=image/jpeg",
@@ -945,6 +1217,23 @@ def _prepare_image_for_llm(image_bytes: bytes, mime_type: str) -> tuple[bytes, s
         len(prepared),
     )
     return prepared, "image/jpeg"
+
+
+def _prepare_image_for_fallback(
+    image_bytes: bytes, mime_type: str
+) -> tuple[bytes, str]:
+    """Ужать фото для резервного провайдера: ~1280 px и JPEG q=75.
+
+    NVIDIA NIM ограничивает размер запроса, а base64 раздувает картинку на
+    треть. Поэтому для резерва пережимаем всегда, даже если фото уже JPEG.
+    """
+    return _prepare_image_for_llm(
+        image_bytes,
+        mime_type,
+        max_side=FALLBACK_MAX_IMAGE_SIDE,
+        jpeg_quality=FALLBACK_IMAGE_JPEG_QUALITY,
+        force_reencode=True,
+    )
 
 
 def parse_schedule_image(

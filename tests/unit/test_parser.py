@@ -1,3 +1,4 @@
+import base64
 import io
 import json
 import zipfile
@@ -55,6 +56,21 @@ def _no_fallback_model(monkeypatch) -> None:
     Тесты резерва сами подменяют `_fallback_model`.
     """
     monkeypatch.setattr(parser, "_fallback_model", lambda primary: None)
+
+
+@pytest.fixture(autouse=True)
+def _no_fallback_provider(monkeypatch) -> None:
+    """По умолчанию OpenAI-совместимый резерв не настроен (иначе сеть в тестах).
+
+    Тесты резерва сами выставляют `FALLBACK_LLM_*` через monkeypatch.
+    """
+    for name in (
+        "FALLBACK_LLM_BASE_URL",
+        "FALLBACK_LLM_API_KEY",
+        "FALLBACK_LLM_MODEL",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    get_settings.cache_clear()
 
 
 def _server_error_503() -> genai_errors.ServerError:
@@ -1644,3 +1660,202 @@ def test_httpx2_transport_error_turns_into_unavailable() -> None:
         )
 
     assert len(client.models.calls) == 3
+
+
+# --- Шаг 21: резервный OpenAI-совместимый провайдер (NVIDIA NIM) ----------
+
+
+def _configure_fallback_provider(monkeypatch) -> None:
+    """Включить резерв через окружение — как в реальном `.env`."""
+    monkeypatch.setenv("FALLBACK_LLM_BASE_URL", "https://nim.example/v1/")
+    monkeypatch.setenv("FALLBACK_LLM_API_KEY", "test-key")
+    monkeypatch.setenv("FALLBACK_LLM_MODEL", "meta/llama-test")
+    get_settings.cache_clear()
+
+
+def _install_fallback_http(monkeypatch, content: str):
+    """Подменить httpx.Client транспортом MockTransport и вернуть запросы.
+
+    Сеть не используется: MockTransport отвечает из теста, но запрос
+    проходит настоящий путь httpx (URL, заголовки, тело JSON).
+    """
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"role": "assistant", "content": content}}]},
+        )
+
+    transport = httpx.MockTransport(handler)
+    real_client = httpx.Client
+
+    def factory(*args, **kwargs):
+        kwargs["transport"] = transport
+        return real_client(*args, **kwargs)
+
+    monkeypatch.setattr(parser.httpx, "Client", factory)
+    return requests
+
+
+def _forbid_http(monkeypatch) -> None:
+    """Любой HTTP-запрос в тесте — провал: резерв не должен вызываться."""
+
+    def factory(*args, **kwargs):
+        raise AssertionError("fallback provider must not be called")
+
+    monkeypatch.setattr(parser.httpx, "Client", factory)
+
+
+def test_503_switches_to_fallback_provider_for_text(monkeypatch, caplog) -> None:
+    """503 у Gemini при настроенном резерве — сразу один вызов, затем NIM."""
+    _configure_fallback_provider(monkeypatch)
+    requests = _install_fallback_http(monkeypatch, _homework_json())
+    client = _ScriptedClient([_server_error_503()])
+
+    with caplog.at_level("WARNING", logger="miracle.llm"):
+        result = parse_homework_text(
+            "математика 124-126",
+            known_subjects=["Математика"],
+            today=TODAY,
+            client=client,
+        )
+
+    assert result.subject == "Математика"
+    # Резерв настроен — долгих ретраев нет: одна попытка Gemini и переход.
+    assert len(client.models.calls) == 1
+    assert len(requests) == 1
+
+    request = requests[0]
+    # base_url с хвостовым слэшем нормализуется в один /chat/completions.
+    assert str(request.url) == "https://nim.example/v1/chat/completions"
+    assert request.headers["Authorization"] == "Bearer test-key"
+    body = json.loads(request.content)
+    assert body["model"] == "meta/llama-test"
+    assert body["response_format"] == {"type": "json_object"}
+    assert body["messages"][1]["content"] == "математика 124-126"
+    # JSON-схема pydantic — в системном промпте.
+    assert "ParsedHomework" in body["messages"][0]["content"]
+    assert "switching to fallback LLM provider" in caplog.text
+
+
+def test_503_switches_to_fallback_provider_for_photo(monkeypatch) -> None:
+    """Фото уходит в резерв как image_url, ужатое до ~1280 px и JPEG."""
+    from PIL import Image
+
+    _configure_fallback_provider(monkeypatch)
+    payload = "```json\n" + json.dumps(
+        {"slots": [{"weekday": 0, "subject": "физика", "week_type": "every"}]}
+    ) + "\n```"
+    requests = _install_fallback_http(monkeypatch, payload)
+    client = _ScriptedClient([_server_error_503()])
+
+    result = parse_schedule_image(
+        _image_bytes(size=(3000, 2000)),
+        "image/jpeg",
+        known_subjects=["Физика"],
+        client=client,
+    )
+
+    assert [(s.weekday, s.subject, s.week_type) for s in result.slots] == [
+        (0, "Физика", "every")
+    ]
+    assert len(requests) == 1
+    body = json.loads(requests[0].content)
+    user_content = body["messages"][1]["content"]
+    assert isinstance(user_content, list)
+    assert any(
+        part["type"] == "text" and "Распознай" in part["text"]
+        for part in user_content
+    )
+
+    image_part = next(
+        part for part in user_content if part["type"] == "image_url"
+    )
+    data_url = image_part["image_url"]["url"]
+    assert data_url.startswith("data:image/jpeg;base64,")
+    prepared = base64.b64decode(data_url.split(",", 1)[1])
+    with Image.open(io.BytesIO(prepared)) as image:
+        assert image.mode == "RGB"
+        assert max(image.size) <= parser.FALLBACK_MAX_IMAGE_SIDE
+        # 3000×2000 -> 1800×1200 (Gemini) -> 1280×853 (резерв).
+        assert image.size == (1280, 853)
+    # Схема расписания тоже ушла в системный промпт.
+    assert "ParsedSchedule" in body["messages"][0]["content"]
+
+
+def test_without_fallback_provider_keeps_retries_and_skips_http(monkeypatch) -> None:
+    """Без FALLBACK_LLM_* поведение прежнее: 3 попытки и никакого HTTP."""
+    for name in (
+        "FALLBACK_LLM_BASE_URL",
+        "FALLBACK_LLM_API_KEY",
+        "FALLBACK_LLM_MODEL",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    get_settings.cache_clear()
+    _forbid_http(monkeypatch)
+    client = _ScriptedClient([_server_error_503()] * 3)
+
+    with pytest.raises(LLMUnavailableError):
+        parse_homework_text(
+            "математика",
+            known_subjects=["Математика"],
+            today=TODAY,
+            client=client,
+        )
+
+    assert len(client.models.calls) == 3
+    assert parser._fallback_provider_config() is None
+
+
+def test_fallback_provider_handles_subject_matching(monkeypatch) -> None:
+    """Резерв работает для всех схем, а не только для ДЗ."""
+    _configure_fallback_provider(monkeypatch)
+    payload = json.dumps(
+        {"matches": [{"homework_id": 1, "matched_subject": "Математический анализ"}]}
+    )
+    requests = _install_fallback_http(monkeypatch, payload)
+    client = _ScriptedClient([_server_error_503()])
+
+    result = match_homework_subjects(
+        [{"id": 1, "subject": "Матан", "description": "стр 10"}],
+        ["Математический анализ", "История"],
+        client=client,
+    )
+
+    assert result == {1: "Математический анализ"}
+    assert len(requests) == 1
+    body = json.loads(requests[0].content)
+    assert "SubjectMatchResult" in body["messages"][0]["content"]
+    assert "id=1" in body["messages"][1]["content"]
+
+
+def test_fallback_provider_http_error_turns_into_unavailable(monkeypatch, caplog) -> None:
+    """Не-2xx от резерва — LLMUnavailableError, а не сырое исключение httpx."""
+    _configure_fallback_provider(monkeypatch)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(502, json={"error": "bad gateway"})
+
+    transport = httpx.MockTransport(handler)
+    real_client = httpx.Client
+
+    def factory(*args, **kwargs):
+        kwargs["transport"] = transport
+        return real_client(*args, **kwargs)
+
+    monkeypatch.setattr(parser.httpx, "Client", factory)
+    client = _ScriptedClient([_server_error_503()])
+
+    with caplog.at_level("ERROR", logger="miracle.llm"):
+        with pytest.raises(LLMUnavailableError):
+            parse_homework_text(
+                "математика",
+                known_subjects=["Математика"],
+                today=TODAY,
+                client=client,
+            )
+
+    assert "Fallback LLM provider failed" in caplog.text
+    assert "502" in caplog.text
