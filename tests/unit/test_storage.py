@@ -259,6 +259,8 @@ def s3_store(monkeypatch):
         bucket="miracle",
         access_key_id="key",
         secret_access_key="secret",
+        # In-memory обработчик ниже разбирает path-style URL.
+        addressing_style="path",
         client=httpx.Client(transport=httpx.MockTransport(handler)),
     )
     storage.set_s3_client(client)

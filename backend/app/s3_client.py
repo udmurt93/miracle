@@ -5,8 +5,13 @@
 поэтому здесь только стандартная библиотека (`hmac`, `hashlib`,
 `urllib.parse`) и уже установленный `httpx`.
 
-Используется path-style адресация `<endpoint>/<bucket>/<key>`: она работает и
-с Railway Bucket, и с MinIO, и с Cloudflare R2, и не требует DNS-правок.
+Используются два стиля адресации (параметр `addressing_style`):
+
+- `virtual` (по умолчанию) — virtual-hosted-style, как требуют новые Railway
+  Storage Buckets: `<scheme>://<bucket>.<endpoint_host>/<key>`;
+- `path` — path-style `<scheme>://<endpoint_host>/<bucket>/<key>` для старых
+  бакетов, MinIO и Cloudflare R2.
+
 Подпись — ровно та, что описана в AWS S3 API:
 
     CanonicalRequest = METHOD \\n URI \\n QUERY \\n CanonicalHeaders \\n
@@ -26,6 +31,7 @@ import hashlib
 import hmac
 from collections.abc import Callable
 from datetime import datetime, timezone
+from typing import Literal
 from urllib.parse import quote, urlsplit
 
 import httpx
@@ -33,6 +39,9 @@ import httpx
 ALGORITHM = "AWS4-HMAC-SHA256"
 SERVICE = "s3"
 EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
+
+AddressingStyle = Literal["virtual", "path"]
+ADDRESSING_STYLES: frozenset[str] = frozenset({"virtual", "path"})
 
 
 class StorageError(RuntimeError):
@@ -65,7 +74,11 @@ def _encode_key(key: str) -> str:
 
 
 class S3Client:
-    """PUT/GET/DELETE объекта в S3-совместимом хранилище (path-style)."""
+    """PUT/GET/DELETE объекта в S3-совместимом хранилище.
+
+    `addressing_style="virtual"` (по умолчанию) ставит бакет в поддомен
+    (`<bucket>.<endpoint_host>`), `"path"` — в путь (`/<bucket>/<key>`).
+    """
 
     def __init__(
         self,
@@ -75,6 +88,7 @@ class S3Client:
         access_key_id: str,
         secret_access_key: str,
         region: str = "auto",
+        addressing_style: AddressingStyle = "virtual",
         client: httpx.Client | None = None,
         transport: httpx.BaseTransport | None = None,
         timeout: float = 30.0,
@@ -101,12 +115,18 @@ class S3Client:
             raise ValueError(
                 f"S3_ENDPOINT_URL must be an absolute http(s) URL, got {endpoint_url!r}"
             )
+        if addressing_style not in ADDRESSING_STYLES:
+            raise ValueError(
+                f"addressing_style must be 'virtual' or 'path', got {addressing_style!r}"
+            )
 
+        bucket_name = bucket.strip()
         self._scheme = parsed.scheme
-        self._host = parsed.netloc
+        self._addressing_style: AddressingStyle = addressing_style
+        self._host = self._resolve_host(parsed.netloc, bucket_name)
         # Endpoint может содержать префикс пути (например, reverse-proxy).
         self._base_path = parsed.path.rstrip("/")
-        self._bucket = bucket.strip()
+        self._bucket = bucket_name
         self._access_key_id = access_key_id.strip()
         self._secret_access_key = secret_access_key
         self._region = region or "auto"
@@ -115,9 +135,25 @@ class S3Client:
             timeout=timeout, transport=transport
         )
 
+    def _resolve_host(self, endpoint_host: str, bucket: str) -> str:
+        """Хост для заголовка `host` и URL с учётом стиля адресации.
+
+        В virtual-style бакет уходит в поддомен; порт сохраняется, потому что
+        он часть `netloc`. Если endpoint уже начинается с `<bucket>.`, префикс
+        не дублируется.
+        """
+        if self._addressing_style == "path":
+            return endpoint_host
+        prefix = f"{bucket}."
+        if endpoint_host.lower().startswith(prefix.lower()):
+            return endpoint_host
+        return prefix + endpoint_host
+
     # --- подпись -------------------------------------------------------
 
     def _canonical_uri(self, encoded_key: str) -> str:
+        if self._addressing_style == "virtual":
+            return f"{self._base_path}/{encoded_key}"
         return f"{self._base_path}/{_quote_segment(self._bucket)}/{encoded_key}"
 
     def _sign_headers(

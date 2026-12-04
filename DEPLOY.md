@@ -41,6 +41,7 @@
 | `S3_ACCESS_KEY_ID` | access key бакета |
 | `S3_SECRET_ACCESS_KEY` | secret key бакета |
 | `S3_REGION` | регион бакета (обычно `auto`) |
+| `S3_ADDRESSING_STYLE` | `virtual` для новых Railway Storage Buckets; `path` для старых бакетов/MinIO/R2 |
 | `S3_PREFIX` | `attachments` (опционально) |
 | `TELEGRAM_BOT_TOKEN` | токен из `@BotFather` |
 | `TELEGRAM_BOT_USERNAME` | username бота без `@` |
@@ -71,6 +72,11 @@ python -c "import secrets; print(secrets.token_urlsafe(32))"
 Для Railway Bucket значения `S3_*` удобно задавать ссылками на переменные
 бакета (`${{Bucket.<VAR>}}`): имена полей зависят от версии панели, поэтому
 сверьтесь с вкладкой переменных бакета.
+
+> **Адресация бакета.** Новые Railway Storage Buckets требуют
+> virtual-hosted-style (`https://<bucket>.<endpoint_host>/<key>`), поэтому
+> `S3_ADDRESSING_STYLE` по умолчанию — `virtual`. Старые бакеты, MinIO и R2
+> работают через path-style: для них задайте `S3_ADDRESSING_STYLE=path`.
 
 ### 4. Публичный домен и Mini App
 

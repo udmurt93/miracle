@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import hmac
 from datetime import datetime, timezone
 
 import httpx
@@ -19,7 +21,14 @@ BUCKET = "miracle"
 FIXED_NOW = datetime(2024, 1, 2, 3, 4, 5, tzinfo=timezone.utc)
 
 
-def _make_client(handler, *, now=FIXED_NOW, region="auto", endpoint=ENDPOINT):
+def _make_client(
+    handler,
+    *,
+    now=FIXED_NOW,
+    region="auto",
+    endpoint=ENDPOINT,
+    addressing_style="virtual",
+):
     transport = httpx.MockTransport(handler)
     http_client = httpx.Client(transport=transport)
     return S3Client(
@@ -28,19 +37,111 @@ def _make_client(handler, *, now=FIXED_NOW, region="auto", endpoint=ENDPOINT):
         access_key_id="AKIDEXAMPLE",
         secret_access_key="secret",
         region=region,
+        addressing_style=addressing_style,
         client=http_client,
         now_utc=lambda: now,
     )
 
 
-def test_put_request_is_signed_with_sigv4() -> None:
+def _signature_from_canonical_request(
+    canonical_request: str,
+    *,
+    now=FIXED_NOW,
+    region="auto",
+    secret="secret",
+) -> str:
+    """Эталонный расчёт SigV4-подписи из готового CanonicalRequest."""
+    amz_date = now.strftime("%Y%m%dT%H%M%SZ")
+    datestamp = now.strftime("%Y%m%d")
+    scope = f"{datestamp}/{region}/s3/aws4_request"
+    string_to_sign = "\n".join(
+        [
+            ALGORITHM,
+            amz_date,
+            scope,
+            hashlib.sha256(canonical_request.encode()).hexdigest(),
+        ]
+    )
+
+    def sign(key: bytes, message: str) -> bytes:
+        return hmac.new(key, message.encode(), hashlib.sha256).digest()
+
+    signing_key = sign(
+        sign(sign(sign(("AWS4" + secret).encode(), datestamp), region), "s3"),
+        "aws4_request",
+    )
+    return hmac.new(
+        signing_key, string_to_sign.encode(), hashlib.sha256
+    ).hexdigest()
+
+
+def test_put_request_virtual_style_is_default() -> None:
+    """По умолчанию — virtual-hosted-style: бакет в поддомене (Railway)."""
     captured: dict = {}
 
     def handler(request: httpx.Request) -> httpx.Response:
         captured["request"] = request
         return httpx.Response(200)
 
-    client = _make_client(handler)
+    # addressing_style не передан: проверяем именно дефолт.
+    transport = httpx.MockTransport(handler)
+    client = S3Client(
+        endpoint_url=ENDPOINT,
+        bucket=BUCKET,
+        access_key_id="AKIDEXAMPLE",
+        secret_access_key="secret",
+        client=httpx.Client(transport=transport),
+        now_utc=lambda: FIXED_NOW,
+    )
+    client.put_object("attachments/12/file.pdf", b"%PDF-1.4", "application/pdf")
+
+    request = captured["request"]
+    headers = request.headers
+    assert request.method == "PUT"
+    assert str(request.url) == (
+        "https://miracle.storage.railway.app/attachments/12/file.pdf"
+    )
+    assert headers["host"] == "miracle.storage.railway.app"
+    assert headers["x-amz-date"] == "20240102T030405Z"
+    assert headers["content-type"] == "application/pdf"
+
+    payload_hash = (
+        "e16fa5d9b51928755db85b917f0297babaf22c7a47e97d9212adab56e61ba04e"
+    )
+    assert headers["x-amz-content-sha256"] == payload_hash
+
+    # CanonicalRequest в virtual-style: URI без бакета, host с бакетом.
+    canonical_request = (
+        "PUT\n"
+        "/attachments/12/file.pdf\n"
+        "\n"
+        "content-type:application/pdf\n"
+        "host:miracle.storage.railway.app\n"
+        f"x-amz-content-sha256:{payload_hash}\n"
+        "x-amz-date:20240102T030405Z\n"
+        "\n"
+        "content-type;host;x-amz-content-sha256;x-amz-date\n"
+        f"{payload_hash}"
+    )
+    expected = _signature_from_canonical_request(canonical_request)
+    authorization = headers["Authorization"]
+    assert authorization.startswith(
+        f"{ALGORITHM} Credential=AKIDEXAMPLE/20240102/auto/s3/aws4_request, "
+    )
+    assert "SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date, " in (
+        authorization
+    )
+    assert _signature_of(authorization) == expected
+
+
+def test_put_request_path_style() -> None:
+    captured: dict = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["request"] = request
+        return httpx.Response(200)
+
+    client = _make_client(handler, addressing_style="path")
     client.put_object("attachments/12/file.pdf", b"%PDF-1.4", "application/pdf")
 
     request = captured["request"]
@@ -54,6 +155,24 @@ def test_put_request_is_signed_with_sigv4() -> None:
         "e16fa5d9b51928755db85b917f0297babaf22c7a47e97d9212adab56e61ba04e"
     )
     assert headers["content-type"] == "application/pdf"
+
+    payload_hash = (
+        "e16fa5d9b51928755db85b917f0297babaf22c7a47e97d9212adab56e61ba04e"
+    )
+    # CanonicalRequest в path-style: бакет — первый сегмент URI.
+    canonical_request = (
+        "PUT\n"
+        "/miracle/attachments/12/file.pdf\n"
+        "\n"
+        "content-type:application/pdf\n"
+        "host:storage.railway.app\n"
+        f"x-amz-content-sha256:{payload_hash}\n"
+        "x-amz-date:20240102T030405Z\n"
+        "\n"
+        "content-type;host;x-amz-content-sha256;x-amz-date\n"
+        f"{payload_hash}"
+    )
+    expected = _signature_from_canonical_request(canonical_request)
     authorization = headers["Authorization"]
     assert authorization.startswith(
         f"{ALGORITHM} Credential=AKIDEXAMPLE/20240102/auto/s3/aws4_request, "
@@ -61,9 +180,7 @@ def test_put_request_is_signed_with_sigv4() -> None:
     assert "SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date, " in (
         authorization
     )
-    assert authorization.rstrip().endswith("Signature=" + _signature_of(authorization))
-    assert len(_signature_of(authorization)) == 64
-    int(_signature_of(authorization), 16)
+    assert _signature_of(authorization) == expected
 
 
 def _signature_of(authorization: str) -> str:
@@ -78,7 +195,9 @@ def test_signature_is_deterministic_for_fixed_now() -> None:
             captured["request"] = request
             return httpx.Response(200)
 
-        _make_client(handler).put_object("attachments/1/a.png", b"png", "image/png")
+        _make_client(handler, addressing_style="path").put_object(
+            "attachments/1/a.png", b"png", "image/png"
+        )
         return captured["request"].headers["Authorization"]
 
     first = make_request()
@@ -113,11 +232,25 @@ def test_key_segments_are_url_encoded() -> None:
         captured["request"] = request
         return httpx.Response(200)
 
-    client = _make_client(handler)
+    client = _make_client(handler, addressing_style="path")
     client.put_object("attachments/12/file name+1.pdf", b"x", "application/pdf")
     assert (
         str(captured["request"].url)
         == f"{ENDPOINT}/{BUCKET}/attachments/12/file%20name%2B1.pdf"
+    )
+
+
+def test_key_segments_are_url_encoded_in_virtual_style() -> None:
+    captured: dict = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["request"] = request
+        return httpx.Response(200)
+
+    client = _make_client(handler)
+    client.put_object("attachments/12/file name+1.pdf", b"x", "application/pdf")
+    assert str(captured["request"].url) == (
+        "https://miracle.storage.railway.app/attachments/12/file%20name%2B1.pdf"
     )
 
 
@@ -128,9 +261,49 @@ def test_non_default_port_is_part_of_host_header() -> None:
         captured["request"] = request
         return httpx.Response(200)
 
-    client = _make_client(handler, endpoint="http://localhost:9000")
+    # Path-style сохраняет прежний host, virtual — ставит бакет перед портом.
+    client = _make_client(handler, endpoint="http://localhost:9000", addressing_style="path")
     client.put_object("attachments/1/a.pdf", b"x", "application/pdf")
     assert captured["request"].headers["host"] == "localhost:9000"
+
+    virtual_client = _make_client(
+        handler, endpoint="http://localhost:9000", addressing_style="virtual"
+    )
+    virtual_client.put_object("attachments/1/a.pdf", b"x", "application/pdf")
+    assert captured["request"].headers["host"] == "miracle.localhost:9000"
+    assert str(captured["request"].url) == (
+        "http://miracle.localhost:9000/attachments/1/a.pdf"
+    )
+
+
+def test_virtual_style_does_not_duplicate_bucket_prefix() -> None:
+    captured: dict = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["request"] = request
+        return httpx.Response(200)
+
+    client = _make_client(
+        handler, endpoint="https://miracle.storage.railway.app"
+    )
+    client.get_object("attachments/1/a.pdf")
+    assert captured["request"].headers["host"] == (
+        "miracle.storage.railway.app"
+    )
+    assert str(captured["request"].url) == (
+        "https://miracle.storage.railway.app/attachments/1/a.pdf"
+    )
+
+
+def test_invalid_addressing_style_raises_value_error() -> None:
+    with pytest.raises(ValueError):
+        S3Client(
+            endpoint_url=ENDPOINT,
+            bucket=BUCKET,
+            access_key_id="key",
+            secret_access_key="secret",
+            addressing_style="dns",
+        )
 
 
 def test_put_non_2xx_raises_storage_error() -> None:

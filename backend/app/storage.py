@@ -242,6 +242,7 @@ def get_s3_client() -> S3Client:
         settings.s3_access_key_id,
         settings.s3_secret_access_key,
         settings.s3_region,
+        settings.s3_addressing_style,
     )
     if _s3_client_cache is None or _s3_client_cache_key != key:
         _s3_client_cache = S3Client(
@@ -250,6 +251,7 @@ def get_s3_client() -> S3Client:
             access_key_id=settings.s3_access_key_id,
             secret_access_key=settings.s3_secret_access_key,
             region=settings.s3_region,
+            addressing_style=settings.s3_addressing_style,
         )
         _s3_client_cache_key = key
     return _s3_client_cache

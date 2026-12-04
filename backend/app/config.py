@@ -91,6 +91,10 @@ class Settings(BaseSettings):
     s3_secret_access_key: str = ""
     # Railway Bucket использует регион `auto`.
     s3_region: str = "auto"
+    # Стиль адресации бакета: `virtual` — `<bucket>.<endpoint_host>/<key>`
+    # (новые Railway Storage Buckets), `path` — `<endpoint_host>/<bucket>/<key>`
+    # (старые бакеты, MinIO, R2).
+    s3_addressing_style: Literal["virtual", "path"] = "virtual"
     s3_prefix: str = "attachments"
 
     @field_validator("database_url")
