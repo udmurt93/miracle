@@ -6,6 +6,32 @@ import pytest
 
 from backend.app import storage
 
+JPEG_BYTES = bytes([0xFF, 0xD8, 0xFF]) + b"jpeg-body"
+PNG_BYTES = bytes([0x89]) + b"PNG" + bytes([0x0D, 0x0A, 0x1A, 0x0A]) + b"png"
+WEBP_BYTES = b"RIFF" + bytes([0, 0, 0, 0]) + b"WEBP" + b"webp"
+PDF_BYTES = b"%PDF-1.4 test"
+DOCX_BYTES = b"PK" + bytes([3, 4]) + b"docx"
+XLSX_BYTES = b"PK" + bytes([3, 4]) + b"xlsx"
+ZIP_BYTES = b"PK" + bytes([5, 6]) + b"zip"
+
+
+def _valid_bytes(mime_type: str) -> bytes:
+    if mime_type == "image/jpeg":
+        return JPEG_BYTES
+    if mime_type == "image/png":
+        return PNG_BYTES
+    if mime_type == "image/webp":
+        return WEBP_BYTES
+    if mime_type == "application/pdf":
+        return PDF_BYTES
+    if mime_type.endswith("wordprocessingml.document"):
+        return DOCX_BYTES
+    if mime_type.endswith("spreadsheetml.sheet"):
+        return XLSX_BYTES
+    if mime_type == "application/zip":
+        return ZIP_BYTES
+    return b"plain text"
+
 
 def test_save_resolve_and_delete_roundtrip(tmp_path) -> None:
     relative_path, mime_type, size = storage.save_attachment_bytes(
@@ -36,10 +62,10 @@ def test_save_resolve_and_delete_roundtrip(tmp_path) -> None:
 def test_generated_name_ignores_client_filename(tmp_path) -> None:
     """Имя файла генерируется: клиентское имя не влияет на путь на диске."""
     first, _, _ = storage.save_attachment_bytes(
-        tmp_path, 1, b"one", filename="../../evil.jpg", mime_type="image/jpeg"
+        tmp_path, 1, JPEG_BYTES, filename="../../evil.jpg", mime_type="image/jpeg"
     )
     second, _, _ = storage.save_attachment_bytes(
-        tmp_path, 1, b"two", filename="../../evil.jpg", mime_type="image/jpeg"
+        tmp_path, 1, JPEG_BYTES, filename="../../evil.jpg", mime_type="image/jpeg"
     )
 
     assert first != second
@@ -104,7 +130,11 @@ def test_whitelist_accepts_safe_files(
     tmp_path, filename, mime_type, expected_mime
 ) -> None:
     relative_path, normalized_mime, _size = storage.save_attachment_bytes(
-        tmp_path, 3, b"data", filename=filename, mime_type=mime_type
+        tmp_path,
+        3,
+        _valid_bytes(expected_mime),
+        filename=filename,
+        mime_type=mime_type,
     )
 
     assert normalized_mime == expected_mime
@@ -136,6 +166,41 @@ def test_whitelist_rejects_unsafe_or_unknown_files(
         )
 
     assert not (tmp_path / "1").exists()
+
+
+@pytest.mark.parametrize(
+    ("data", "mime_type"),
+    [
+        (b"not a pdf", "application/pdf"),
+        (b"<html>", "image/png"),
+        (b"GIF89a", "image/jpeg"),
+        (b"RIFFxxxxNOPE", "image/webp"),
+        (b"not a zip", "application/zip"),
+        (b"text" + bytes([0]) + b"with-null", "text/plain"),
+    ],
+)
+def test_magic_bytes_reject_mismatched_content(data, mime_type) -> None:
+    with pytest.raises(storage.InvalidFileContentError):
+        storage.validate_file_magic_bytes(data, mime_type)
+
+
+@pytest.mark.parametrize(
+    ("data", "mime_type"),
+    [
+        (JPEG_BYTES, "image/jpeg"),
+        (PNG_BYTES, "image/png"),
+        (WEBP_BYTES, "image/webp"),
+        (PDF_BYTES, "application/pdf"),
+        (DOCX_BYTES, "application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+        (XLSX_BYTES, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"),
+        (ZIP_BYTES, "application/zip"),
+        ("привет".encode(), "text/plain"),
+        (("a,b" + chr(10) + "1,2").encode(), "text/csv"),
+        ("привет".encode("cp1251"), "text/plain"),
+    ],
+)
+def test_magic_bytes_accept_valid_content(data, mime_type) -> None:
+    storage.validate_file_magic_bytes(data, mime_type)
 
 
 @pytest.mark.parametrize(

@@ -7,7 +7,7 @@ from datetime import date
 from pathlib import Path
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -289,6 +289,10 @@ def _build_attachment_record(
             raise HTTPException(
                 status_code=400, detail=str(exc)
             ) from exc
+        except storage.InvalidFileContentError as exc:
+            raise HTTPException(
+                status_code=400, detail=str(exc)
+            ) from exc
 
     file_type = attachment.file_type
     if file_type is None:
@@ -537,7 +541,7 @@ def list_homework_endpoint(
 @router.get("/search", response_model=list[HomeworkOut])
 def search_homework_endpoint(
     telegram_user_id: int | None = None,
-    q: str = "",
+    q: str = Query(default="", max_length=200),
     session: Session = Depends(get_db),
     bearer_id: BearerUserId = None,
 ) -> list[HomeworkOut]:

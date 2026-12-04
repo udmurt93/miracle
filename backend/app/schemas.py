@@ -11,7 +11,7 @@ class CreateGroupRequest(BaseModel):
     # None допустим только вместе с Bearer-токеном Mini App; бот, как и
     # раньше, передаёт id явно.
     telegram_user_id: int | None = None
-    full_name: str | None = None
+    full_name: str | None = Field(default=None, max_length=150)
 
 
 class TelegramAuthRequest(BaseModel):
@@ -67,8 +67,8 @@ class GroupStatusOut(BaseModel):
 
 class JoinGroupRequest(BaseModel):
     telegram_user_id: int | None = None
-    full_name: str | None = None
-    invite_code: str
+    full_name: str | None = Field(default=None, max_length=150)
+    invite_code: str = Field(max_length=64)
 
 
 class LeaveGroupRequest(BaseModel):
@@ -77,7 +77,7 @@ class LeaveGroupRequest(BaseModel):
 
 class RegisterUserRequest(BaseModel):
     telegram_user_id: int | None = None
-    full_name: str | None = None
+    full_name: str | None = Field(default=None, max_length=150)
 
 
 class UserOut(BaseModel):
@@ -86,6 +86,9 @@ class UserOut(BaseModel):
     id: int
     telegram_user_id: int
     full_name: str | None
+    # Имя и @username из Telegram (без ведущего "@").
+    first_name: str | None = None
+    username: str | None = None
     # Пользователь может существовать вне группы: group_id бывает None.
     group_id: int | None
     can_post: bool
@@ -101,8 +104,27 @@ class MemberOut(BaseModel):
 
     telegram_user_id: int
     full_name: str | None
+    first_name: str | None = None
+    username: str | None = None
     is_owner: bool
     can_post: bool
+
+
+class UserProfileUpdateRequest(BaseModel):
+    """PATCH /users/me: имя и @username текущего пользователя.
+
+    Переданные поля обновляются (по model_fields_set), пустая строка
+    нормализуется в None, ведущий "@" у username снимается.
+    """
+
+    first_name: str | None = Field(default=None, max_length=150)
+    username: str | None = Field(default=None, max_length=100)
+
+
+class UserProfileOut(BaseModel):
+    telegram_user_id: int
+    first_name: str | None = None
+    username: str | None = None
 
 
 class SetMemberPermissionRequest(BaseModel):
@@ -157,7 +179,7 @@ class ScheduleEntryCreateRequest(BaseModel):
     # 0 = понедельник … 6 = воскресенье: диапазон проверяется схемой (422),
     # а не констрейнтом БД — валидация живёт в сервисном слое.
     weekday: int = Field(ge=0, le=6)
-    subject: str
+    subject: str = Field(max_length=150)
     # По умолчанию "every": старый payload без поля продолжает работать.
     week_type: WeekType = "every"
     # Номер пары в дне (1..20). Вне диапазона — 422, а не «странный слот».
@@ -255,7 +277,7 @@ class ScheduleDraftRequest(BaseModel):
     # боте, поэтому день недели принудительно выставляется кодом после разбора,
     # а не берётся из вольного текста (модель могла его не упомянуть).
     fixed_weekday: int | None = Field(default=None, ge=0, le=6)
-    raw_text: str | None = None
+    raw_text: str | None = Field(default=None, max_length=8000)
     # Legacy-одиночный файл: обрабатывается как files из одного элемента.
     file_base64: str | None = None
     filename: str | None = None
@@ -297,7 +319,7 @@ class ScheduleBulkSlotIn(BaseModel):
     """
 
     weekday: int = Field(..., ge=0, le=6)
-    subject: str
+    subject: str = Field(max_length=150)
     week_type: WeekType = "every"
     lesson_number: int | None = Field(default=None, ge=1, le=20)
     lesson_time: str | None = Field(default=None, max_length=50)
@@ -404,7 +426,7 @@ class HomeworkDraftRequest(BaseModel):
     """Черновой разбор сообщения: пользователь ещё не подтвердил задание."""
 
     telegram_user_id: int | None = None
-    raw_text: str
+    raw_text: str = Field(max_length=8000)
     clarifications: list[str] = []
     # scope="personal" — черновик личного задания: доступен любому участнику
     # группы, даже без права публикации. scope="group" — прежняя проверка.
@@ -433,9 +455,9 @@ class HomeworkConfirmRequest(BaseModel):
     """Подтверждённый черновик: сохраняем как есть, LLM не вызывается."""
 
     telegram_user_id: int | None = None
-    raw_text: str
-    subject: str | None
-    description: str | None
+    raw_text: str = Field(max_length=8000)
+    subject: str | None = Field(default=None, max_length=150)
+    description: str | None = Field(default=None, max_length=4000)
     deadline: date | None
     duplicate_of_id: int | None = None
     # True — срок в deadline посчитан по расписанию (черновик так его и вернул).
@@ -492,8 +514,8 @@ class HomeworkUpdateRequest(BaseModel):
     явного deadline.
     """
 
-    subject: str | None = None
-    description: str | None = None
+    subject: str | None = Field(default=None, max_length=150)
+    description: str | None = Field(default=None, max_length=4000)
     deadline: date | None = None
     deadline_from_schedule: bool | None = None
 

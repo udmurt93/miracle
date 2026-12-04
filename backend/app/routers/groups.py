@@ -13,6 +13,7 @@ from backend.app.auth import BearerUserId, resolve_telegram_user_id
 from backend.app.db import get_db
 from backend.app.invites import build_invite_link
 from backend.app.models import Group, User
+from backend.app.routers.auth import normalize_profile_name, normalize_username
 from backend.app.schemas import (
     CreateGroupRequest,
     GroupStatusOut,
@@ -23,6 +24,8 @@ from backend.app.schemas import (
     SetMemberPermissionRequest,
     SetPolicyRequest,
     UserOut,
+    UserProfileOut,
+    UserProfileUpdateRequest,
 )
 
 router = APIRouter(tags=["groups"])
@@ -230,6 +233,8 @@ def list_group_members_endpoint(
         MemberOut(
             telegram_user_id=member.telegram_user_id,
             full_name=member.full_name,
+            first_name=member.first_name,
+            username=member.username,
             is_owner=member.id == group.owner_user_id,
             # Фактическое право: владелец публикует всегда (см. crud.user_can_post).
             can_post=member.can_post or member.id == group.owner_user_id,
@@ -286,6 +291,36 @@ def set_policy_endpoint(
 
     session.commit()
     return {"posting_policy": payload.policy}
+
+
+@router.patch("/users/me", response_model=UserProfileOut)
+def update_user_profile_endpoint(
+    payload: UserProfileUpdateRequest,
+    telegram_user_id: int | None = None,
+    session: Session = Depends(get_db),
+    bearer_id: BearerUserId = None,
+) -> UserProfileOut:
+    """Обновить имя и @username текущего пользователя.
+
+    Работает и с Bearer Mini App, и с legacy-авторизацией бота. Обновляются
+    только переданные поля (`model_fields_set`), явный null очищает значение.
+    """
+    telegram_user_id = resolve_telegram_user_id(telegram_user_id, bearer_id)
+    user = _get_user_or_404(session, telegram_user_id)
+
+    fields = payload.model_fields_set
+    if "first_name" in fields:
+        user.first_name = normalize_profile_name(payload.first_name, 150)
+    if "username" in fields:
+        user.username = normalize_username(payload.username)
+
+    session.commit()
+    session.refresh(user)
+    return UserProfileOut(
+        telegram_user_id=user.telegram_user_id,
+        first_name=user.first_name,
+        username=user.username,
+    )
 
 
 @router.post("/users/register", response_model=UserOut)

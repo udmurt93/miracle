@@ -29,8 +29,11 @@ class Group(Base):
     # Группа — виртуальное пространство: присоединение по инвайт-коду,
     # а не по конкретному чату мессенджера.
     invite_code: Mapped[str] = mapped_column(String, unique=True, nullable=False)
+    # use_alter=True разрывает цикл FK users <-> groups для DDL: без него
+    # create_all/drop_all не могут отсортировать таблицы (SAWarning) и падают
+    # на бэкендах без ALTER (SQLite в тестах).
     owner_user_id: Mapped[int] = mapped_column(
-        ForeignKey("users.id"), nullable=False
+        ForeignKey("users.id", use_alter=True), nullable=False
     )
     name: Mapped[str | None] = mapped_column(String, nullable=True)
     # Кто может публиковать ДЗ: "owner_only" или "everyone".
@@ -72,6 +75,10 @@ class User(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     telegram_user_id: Mapped[int] = mapped_column(BigInteger, unique=True, nullable=False)
     full_name: Mapped[str | None] = mapped_column(String, nullable=True)
+    # Имя и @username из Telegram: нужны для списка участников и профиля.
+    # Оба необязательны — Telegram может их не прислать.
+    first_name: Mapped[str | None] = mapped_column(String(150), nullable=True)
+    username: Mapped[str | None] = mapped_column(String(100), nullable=True)
     # Пользователь существует и вне группы (например, владелец её ещё не создал).
     group_id: Mapped[int | None] = mapped_column(
         ForeignKey("groups.id"), nullable=True

@@ -65,6 +65,73 @@ class FileTooLargeError(ValueError):
     """Файл больше допустимого размера."""
 
 
+class InvalidFileContentError(ValueError):
+    """Содержимое файла не совпадает с заявленным MIME-типом."""
+
+
+MAGIC_BYTES_ERROR = "Содержимое файла не соответствует заявленному типу"
+
+_OOXML_MIME_TYPES: frozenset[str] = frozenset(
+    {
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+        "application/zip",
+    }
+)
+_TEXT_MIME_TYPES: frozenset[str] = frozenset({"text/plain", "text/csv"})
+
+
+def _looks_like_text(data: bytes) -> bool:
+    """Текст без NUL-байтов, декодируемый как UTF-8 или cp1251."""
+    head = data[:4096]
+    if bytes([0]) in head:
+        return False
+    for encoding in ("utf-8", "cp1251"):
+        try:
+            head.decode(encoding)
+            return True
+        except UnicodeDecodeError:
+            continue
+    return False
+
+
+def validate_file_magic_bytes(data: bytes, mime_type: str) -> None:
+    """Проверить, что байты соответствуют заявленному MIME-типу.
+
+    Защищает от подмены: HTML с `image/png` или скрипт с `application/pdf`
+    не должны попасть в хранилище и отдаваться браузеру. Неизвестный MIME
+    сюда не доходит — его отсекает белый список выше.
+    """
+    normalized = _normalize_mime_type(mime_type) or ""
+    if normalized == "image/jpeg":
+        valid = data.startswith(bytes([0xFF, 0xD8, 0xFF]))
+    elif normalized == "image/png":
+        valid = data.startswith(
+            bytes([0x89]) + b"PNG" + bytes([0x0D, 0x0A, 0x1A, 0x0A])
+        )
+    elif normalized == "image/webp":
+        valid = (
+            len(data) >= 12
+            and data[:4] == b"RIFF"
+            and data[8:12] == b"WEBP"
+        )
+    elif normalized == "application/pdf":
+        valid = data.startswith(b"%PDF-")
+    elif normalized in _OOXML_MIME_TYPES:
+        valid = data.startswith(b"PK" + bytes([3, 4])) or data.startswith(
+            b"PK" + bytes([5, 6])
+        )
+    elif normalized in _TEXT_MIME_TYPES:
+        valid = _looks_like_text(data)
+    else:
+        # Белый список не должен пропускать типы без проверки; если это
+        # случилось, лучше отказать, чем сохранить непроверенные байты.
+        valid = False
+    if not valid:
+        raise InvalidFileContentError(MAGIC_BYTES_ERROR)
+
+
 def _normalize_mime_type(mime_type: str | None) -> str | None:
     """MIME без параметров (`text/csv; charset=utf-8` → `text/csv`)."""
     if mime_type is None:
@@ -161,6 +228,7 @@ def save_attachment_bytes(
         )
 
     extension, normalized_mime = _resolve_extension_and_mime(filename, mime_type)
+    validate_file_magic_bytes(data, normalized_mime)
 
     group_dir = Path(base_dir) / str(group_id)
     group_dir.mkdir(parents=True, exist_ok=True)

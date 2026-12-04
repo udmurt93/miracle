@@ -513,3 +513,90 @@ def test_delete_homework_removes_all_attachment_files(
     with session_factory() as session:
         assert session.get(HomeworkItem, item["id"]) is None
         assert session.scalars(select(Attachment)).all() == []
+
+
+def test_fake_pdf_content_is_400(owner_client) -> None:
+    response = owner_client.post(
+        "/homework",
+        json=_confirm_body(
+            [
+                {
+                    "file_base64": _b64(b"not a pdf"),
+                    "filename": "task.pdf",
+                    "mime_type": "application/pdf",
+                }
+            ]
+        ),
+    )
+
+    assert response.status_code == 400
+    assert "не соответствует" in response.json()["detail"]
+
+
+def test_html_disguised_as_png_is_400(owner_client) -> None:
+    response = owner_client.post(
+        "/homework",
+        json=_confirm_body(
+            [
+                {
+                    "file_base64": _b64(b"<html></html>"),
+                    "filename": "photo.png",
+                    "mime_type": "image/png",
+                }
+            ]
+        ),
+    )
+
+    assert response.status_code == 400
+
+
+def test_add_attachment_validates_magic_bytes(owner_client) -> None:
+    item = _create_homework(owner_client, [])
+
+    response = owner_client.post(
+        f"/homework/{item['id']}/attachments",
+        json={
+            "file_base64": _b64(b"<html></html>"),
+            "filename": "photo.png",
+            "mime_type": "image/png",
+            "telegram_user_id": OWNER_TG_ID,
+        },
+    )
+
+    assert response.status_code == 400
+
+
+@pytest.mark.parametrize(
+    ("data", "filename", "mime_type"),
+    [
+        (bytes([0xFF, 0xD8, 0xFF]) + b"jpeg", "photo.jpg", "image/jpeg"),
+        (PNG_BYTES, "photo.png", "image/png"),
+        (
+            b"RIFF" + bytes([0, 0, 0, 0]) + b"WEBP" + b"body",
+            "photo.webp",
+            "image/webp",
+        ),
+        (PDF_BYTES, "task.pdf", "application/pdf"),
+        (
+            b"PK" + bytes([3, 4]) + b"docx",
+            "report.docx",
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        ),
+    ],
+)
+def test_valid_magic_bytes_are_accepted(
+    owner_client, data, filename, mime_type
+) -> None:
+    item = _create_homework(
+        owner_client,
+        [
+            {
+                "file_base64": _b64(data),
+                "filename": filename,
+                "mime_type": mime_type,
+            }
+        ],
+    )
+
+    assert len(item["attachments"]) == 1
+    assert item["attachments"][0]["mime_type"] == mime_type

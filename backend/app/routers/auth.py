@@ -23,6 +23,22 @@ from backend.app.schemas import (
 router = APIRouter(prefix="/auth", tags=["auth"])
 
 
+def normalize_profile_name(value: str | None, limit: int) -> str | None:
+    """Обрезать имя/username до лимита; пустая строка — None."""
+    if value is None:
+        return None
+    stripped = value.strip()
+    return stripped[:limit] or None
+
+
+def normalize_username(value: str | None) -> str | None:
+    """@username без ведущего "@", пустая строка — None."""
+    normalized = normalize_profile_name(value, 100)
+    if normalized is None:
+        return None
+    return normalized.lstrip("@") or None
+
+
 def _auth_response(user, username: str | None, access_token: str) -> TelegramAuthOut:
     """Единый ответ для Telegram- и dev-входа.
 
@@ -76,6 +92,12 @@ def telegram_auth_endpoint(
         user_data["telegram_user_id"],
         user_data["first_name"],
     )
+    first_name = normalize_profile_name(user_data.get("first_name"), 150)
+    username = normalize_username(user_data.get("username"))
+    if first_name is not None and user.first_name != first_name:
+        user.first_name = first_name
+    if username is not None and user.username != username:
+        user.username = username
     session.commit()
     session.refresh(user)
 

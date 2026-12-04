@@ -46,6 +46,14 @@ psycopg 3, aiogram 3, google-genai, pytest.
   по `(weekday, subject, week_type)` (две пары одного предмета в день — норма),
   `POST /schedule/draft` принимает до 10 файлов одного расписания и разбирает
   их ОДНИМ запросом к LLM (`parse_schedule_sources`).
+- **Шаг 25.1 закрыт** — бэкенд и миграция БД: у `users` появились
+  `first_name`/`username` (Telegram, `@` снимается, лимиты 150/100),
+  `MemberOut` и `/users/me` отдают профиль, `PATCH /users/me` работает и с
+  Bearer, и с legacy-авторизацией; legacy-путь без Bearer закрыт
+  `X-Internal-Secret` (401 при непустом `INTERNAL_API_SECRET`); вложения
+  проверяются по magic bytes (JPEG/PNG/WEBP/PDF/OOXML/ZIP/текст, иначе 400);
+  добавлены `max_length` для описания, предмета, raw_text и поиска; убран
+  `SAWarning` цикла FK `users <-> groups` (`use_alter=True`).
 - Шаги 1–24.2b закоммичены; **Шаг 24 закрыт** — гибкие уведомления
   о дедлайнах работают целиком: бэкенд (24.1), бот (24.2a) и Mini App
   (24.2b). **Шаг 24.2b закрыт** — Telegram Mini App: тихая
@@ -68,9 +76,9 @@ psycopg 3, aiogram 3, google-genai, pytest.
   слэш-команд, объединённый экран «Группа» и отдельные настройки, задания по
   срочности в `/list` и под парами в недельной вкладке, быстрое заполнение дня
   одним сообщением через `fixed_weekday`).
-- `pytest tests -q` → **883 passed** (проверка строго офлайн: без Telegram
+- `pytest tests -q` → **913 passed** (проверка строго офлайн: без Telegram
   API и Gemini).
-- Alembic head: `c5f2a8e13d47` (Шаг 24.1, notification settings; живой
+- Alembic head: `d7a1b2c3e4f5` (Шаг 25.1, first_name/username; живой
   прогон upgrade → downgrade -1 → upgrade → `alembic check` чистый).
 - Бот на контракте 14.2б/14.3а/14.3б + 22.2: просмотр по дням и двум неделям,
   личное расписание, копия/сброс, массовый импорт из текста/CSV/XLSX/фото и

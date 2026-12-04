@@ -188,13 +188,26 @@ def get_token_secret(settings) -> str:
 
 def get_optional_bearer_user_id(
     authorization: str | None = Header(default=None),
+    x_internal_secret: str | None = Header(default=None),
 ) -> int | None:
     """FastAPI-dependency: telegram_user_id из Bearer, либо None без заголовка.
 
     Заголовок есть, но он битый/просроченный — 401. Так Mini App не может
     «тихо откатиться» к legacy-параметру, подсунув чужой id в query.
+
+    Legacy-путь (бот передаёт telegram_user_id без Bearer) закрывается
+    `X-Internal-Secret`, если `INTERNAL_API_SECRET` задан. Пустой секрет —
+    локальная разработка и тесты: проверка выключена. Один и тот же статус
+    401 на отсутствующий и неверный секрет, чтобы не подсказывать атакующему,
+    что именно не так.
     """
     if not authorization:
+        expected = get_settings().internal_api_secret
+        if expected and (
+            not x_internal_secret
+            or not hmac.compare_digest(expected, x_internal_secret)
+        ):
+            raise HTTPException(status_code=401, detail="Invalid internal secret")
         return None
 
     scheme, _, token = authorization.partition(" ")
