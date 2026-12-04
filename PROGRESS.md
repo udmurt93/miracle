@@ -6,13 +6,12 @@
 
 ## Текущее состояние
 
-- **Шаг 26.1 закрыт.** Поддержка Railway Bucket / любого S3-совместимого
-  хранилища вложений: свой клиент на stdlib + httpx с подписью AWS SigV4
-  (`backend/app/s3_client.py`), режимы `STORAGE_BACKEND=local|s3`,
-  `normalize_database_url` для `postgres://`/`postgresql://` от Railway
-  (приложение, `db.py`, `alembic/env.py`), `GET /health` с `SELECT 1` (503 при
-  недоступной БД). Схема БД не менялась.
-- **Тесты:** `pytest tests -q` → **983 passed**, строго офлайн (без Telegram API
+- **Шаг 26 закрыт.** Деплой на Railway: единый `entrypoint.py`
+  (автомиграции с ретраями → uvicorn → ожидание `/health` → бот → супервизор
+  с корректным SIGTERM), `Dockerfile` + `.dockerignore`, `railway.toml`
+  (`healthcheckPath = "/health"`) и инструкция `DEPLOY.md`. Схема БД,
+  миграции и бизнес-логика не менялись.
+- **Тесты:** `pytest tests -q` → **1012 passed**, строго офлайн (без Telegram API
   и Gemini).
 - **Alembic head:** `d7a1b2c3e4f5` (Шаг 25.1).
 - **Стек:** Python 3.12, FastAPI, SQLAlchemy 2.0 (sync), Alembic, PostgreSQL 15 +
@@ -46,6 +45,9 @@
 | `frontend/` | Mini App: `index.html`, `css/styles.css`, `js/views/*` |
 | `tests/unit/` | логика и бот на заглушках (сеть запрещена) |
 | `tests/integration/` | `TestClient` + статика Mini App |
+| `entrypoint.py` | запуск контейнера: миграции, uvicorn, healthcheck, бот, супервизор |
+| `Dockerfile`, `.dockerignore` | образ App для Railway (`python:3.12-slim`, `appuser`) |
+| `railway.toml`, `DEPLOY.md` | конфиг деплоя и пошаговая инструкция |
 
 ## Ключевые инварианты
 
@@ -124,13 +126,13 @@
 | 24 | гибкие уведомления о дедлайнах: бэкенд, бот-планировщик и экран настроек, Mini App |
 | 25 | профиль `first_name`/`username`, `X-Internal-Secret` на всех запросах бота, синхронизация профиля, имена в группе и Mini App, UX-фиксы |
 | 26.1 | Railway Bucket/S3 для вложений (SigV4-клиент без boto3), нормализация `DATABASE_URL`, `/health` с проверкой БД |
+| 26.2 | контейнер для Railway: `entrypoint.py`, `Dockerfile`, `.dockerignore`, `railway.toml`, `DEPLOY.md` |
 
 ## Что дальше
 
-1. **Деплой на Railway:** постоянное хранилище вложений (`storage/`) под
-   Free/Trial, переменные окружения, миграции и запуск бота + бэкенда.
-   Хранилище уже умеет `STORAGE_BACKEND=s3` (Railway Bucket), осталось
-   прогнать на живом бакете.
+1. **Деплой на Railway:** развернуть по `DEPLOY.md`, проверить `/health`,
+   `/start`, Mini App, вложения в Railway Bucket и парсинг Gemini на живом
+   контуре.
 2. **ВКонтакте:** VK-бот и VK Mini App на том же API (авторизация, экраны
    заданий/расписания/группы), без изменения ядра бэкенда.
 3. **Post-MVP:** праздники/переносы, Redis для FSM и альбомов, постраничность,

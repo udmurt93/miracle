@@ -1,0 +1,49 @@
+# Git
+.git
+.gitignore
+.gitattributes
+
+# Virtual environments
+.venv
+venv
+env
+ENV
+
+# Python cache
+__pycache__
+*.pyc
+*.pyo
+*.pyd
+
+# Test / tool caches
+.pytest_cache
+.mypy_cache
+.ruff_cache
+.coverage
+htmlcov
+
+# Tests and local labs
+tests
+labs
+
+# Local-only assets
+референс.png
+guide.md
+"текст ошибок.txt"
+
+# Secrets
+.env
+.env.*
+!.env.example
+
+# Local storage and databases
+storage
+*.db
+*.sqlite
+*.sqlite3
+pgdata
+
+# IDE
+.vscode
+.idea
+*.swp

@@ -1,0 +1,109 @@
+# Деплой Miracle на Railway
+
+## Архитектура
+
+Один проект Railway, два сервиса:
+
+- **App** — Docker-образ с FastAPI и Telegram-ботом в одном контейнере
+  (`entrypoint.py`: миграции → uvicorn → ожидание `/health` → бот).
+- **PostgreSQL** — база, миграции применяются автоматически при старте App.
+- **Railway Bucket** — S3-совместимое хранилище вложений
+  (`STORAGE_BACKEND=s3`). Локальный диск контейнера на Free/Trial не
+  гарантирован, поэтому вложения держим в бакете.
+
+Такая схема укладывается в Railway Trial и Free (в пределах $5/мес).
+
+## Пошаговый деплой
+
+### 1. Проект из GitHub
+
+1. В Railway: **New Project → Deploy from GitHub repo**.
+2. Выберите репозиторий Miracle. Railway сам найдёт `Dockerfile`
+   и `railway.toml`.
+3. Сервис App пока не запустится без БД — это нормально, идём дальше.
+
+### 2. PostgreSQL и Bucket
+
+1. В том же проекте: **New → Database → PostgreSQL**.
+2. **New → Bucket** (Railway Bucket). После создания откройте вкладку
+   переменных бакета — оттуда берутся endpoint, имя, ключи и регион.
+
+### 3. Переменные окружения сервиса App
+
+Откройте App → **Variables** и задайте:
+
+| Переменная | Значение |
+|---|---|
+| `DATABASE_URL` | `${{Postgres.DATABASE_URL}}` |
+| `STORAGE_BACKEND` | `s3` |
+| `S3_ENDPOINT_URL` | endpoint бакета (Railway Bucket) |
+| `S3_BUCKET` | имя бакета |
+| `S3_ACCESS_KEY_ID` | access key бакета |
+| `S3_SECRET_ACCESS_KEY` | secret key бакета |
+| `S3_REGION` | регион бакета (обычно `auto`) |
+| `S3_PREFIX` | `attachments` (опционально) |
+| `TELEGRAM_BOT_TOKEN` | токен из `@BotFather` |
+| `TELEGRAM_BOT_USERNAME` | username бота без `@` |
+| `GOOGLE_API_KEY` | ключ Google AI Studio (Gemini) |
+| `GEMINI_MODEL` | основная модель (по умолчанию `gemini-3.5-flash-lite`) |
+| `GEMINI_FALLBACK_MODEL` | резервная модель Gemini (опционально) |
+| `FALLBACK_LLM_BASE_URL` | резервный OpenAI-совместимый провайдер (опционально) |
+| `FALLBACK_LLM_API_KEY` | ключ резервного провайдера (опционально) |
+| `FALLBACK_LLM_MODEL` | модель резервного провайдера (опционально) |
+| `INTERNAL_API_SECRET` | общий секрет бэкенда и бота для рассылки уведомлений |
+| `AUTH_SECRET` | секрет JWT (если пуст — берётся SHA-256 от токена бота) |
+| `WEBAPP_DEV_MODE` | **`false`** в проде |
+| `WEBAPP_URL` | `https://<domain>.up.railway.app/app` |
+
+Секреты (`INTERNAL_API_SECRET`, `AUTH_SECRET`) сгенерируйте локально:
+
+```bash
+python -c "import secrets; print(secrets.token_urlsafe(32))"
+```
+
+`INTERNAL_API_SECRET` должен совпадать у бэкенда и бота — они живут в одном
+контейнере, поэтому достаточно одной переменной.
+
+> **Важно:** dev-авторизация (`WEBAPP_DEV_MODE`) в проде должна быть
+> выключена — только `false`. Она открывает вход по `dev_user_id` без подписи
+> Telegram.
+
+Для Railway Bucket значения `S3_*` удобно задавать ссылками на переменные
+бакета (`${{Bucket.<VAR>}}`): имена полей зависят от версии панели, поэтому
+сверьтесь с вкладкой переменных бакета.
+
+### 4. Публичный домен и Mini App
+
+1. App → **Settings → Networking → Generate Domain**.
+2. Скопируйте `https://<domain>.up.railway.app/app` в переменную `WEBAPP_URL`
+   и передеплойте сервис.
+3. В Telegram у `@BotFather`:
+   - `/setmenubutton` — кнопка меню открывает `WEBAPP_URL`;
+   - либо `/newapp` — регистрация Mini App с тем же URL.
+
+Telegram принимает только `https`, поэтому домен Railway обязателен.
+
+### 5. Чек-лист после деплоя
+
+- `GET https://<domain>.up.railway.app/health` → `200 {"status": "ok"}`
+  (проверяет и БД).
+- В логах App видны успешные миграции, старт uvicorn и бота.
+- `/start` в Telegram отвечает, бот показывает меню.
+- Mini App открывается с телефона по кнопке из бота.
+- Загрузка вложения работает; после редеплоя файл открывается (значит, S3).
+- Парсинг расписания через Gemini отвечает без ошибок (проверьте лимиты ключа).
+
+### 6. Локальный запуск контейнера
+
+```bash
+docker build -t miracle .
+docker run --rm -p 8000:8000 --env-file .env \
+  -e RUN_BOT=false miracle
+```
+
+`RUN_BOT=false` удобен для локальной проверки только API. Для миграций
+используется тот же `entrypoint.py`; при необходимости их можно отключить
+`RUN_MIGRATIONS=false`.
+
+**Лимиты Railway Free:** $5 бесплатных кредитов в месяц. Один App + PostgreSQL
++ Bucket обычно укладываются, но следите за расходом в панели Usage.
