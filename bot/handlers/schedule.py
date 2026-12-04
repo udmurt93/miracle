@@ -4,9 +4,11 @@
 
 Новый UX (Шаг 14.3а) разделяет просмотр и настройку:
 
-* Просмотр — `/schedule` и вкладки «Сегодня» / «Завтра» / «Неделя»
-  (`sched_view:*`). Для дня показываем пары и привязанные к ним задания по
-  сроку, а задания без пары — блоком «Вне пар». Кнопок удаления здесь нет.
+* Просмотр — `/schedule` и 4 вкладки периода: «Сегодня» / «Завтра» /
+  «Эта неделя» / «Следующая неделя» (`sched_view:*`). Для дня показываем
+  пары и привязанные к ним задания по сроку, а задания без пары — блоком
+  «Вне пар». Недельные вкладки считают реальные даты Пн–Вс и в режиме двух
+  недель показывают только пары своей чётности. Кнопок удаления здесь нет.
 * Настройка — `⚙️ Настроить` (`sched_cfg`), затем выбор области: общее
   расписание группы (только владелец) или личное расписание участника.
   Внутри — правка пар по дням, копирование общего расписания в личное и
@@ -20,11 +22,13 @@
 Импорт (Шаг 14.3б) — отдельная ветка: фото/CSV/XLSX/текст уходят в
 `POST /schedule/draft` (read-only), предпросмотр показывает распознанные пары,
 а запись происходит только по кнопке через `POST /schedule/bulk` — с выбором
-«Дополнить» или «Заменить целиком».
+«Дополнить» или «Заменить целиком». С Шага 22.2 альбом из нескольких фото
+или документов собирается в буфер и разбирается ОДНИМ запросом с `files=[...]`.
 """
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import io
 import logging
@@ -49,9 +53,10 @@ from bot.formatting import (
     SCHEDULE_DAY_FILL_PROMPT_WEEKLY,
     SCHEDULE_MODE_BIWEEKLY,
     SCHEDULE_MODE_WEEKLY,
+    SCHEDULE_NAV_NEXT_WEEK,
+    SCHEDULE_NAV_THIS_WEEK,
     SCHEDULE_NAV_TODAY,
     SCHEDULE_NAV_TOMORROW,
-    SCHEDULE_NAV_WEEK,
     WEEKDAY_NAMES,
     WEEK_TYPE_EVEN,
     WEEK_TYPE_EVERY,
@@ -61,6 +66,7 @@ from bot.formatting import (
     format_schedule_day_edit,
     format_schedule_draft,
     format_schedule_empty,
+    normalize_schedule_view,
 )
 from bot.keyboards import (
     MAIN_MENU_BUTTONS,
@@ -172,6 +178,16 @@ SCHEDULE_FILE_TOO_LARGE_TEXT = "Файл слишком большой (макс
 SCHEDULE_UNSUPPORTED_FORMAT_TEXT = (
     "Поддерживаются только фото (JPG, PNG, WEBP) и таблицы (CSV, XLSX)."
 )
+# Альбом в одном сообщении (Шаг 22.2): расписание часто фотографируют
+# несколькими кадрами. Лимиты те же, что у бэкенда для одного черновика.
+MAX_SCHEDULE_ALBUM_FILES = 10
+SCHEDULE_ALBUM_TOO_MANY_TEXT = (
+    "Слишком много файлов в одном сообщении (максимум 10). "
+    "Отправьте меньше фото или файлов."
+)
+# Задержка сбора частей альбома: Telegram присылает их отдельными апдейтами
+# почти одновременно. Константа вынесена, чтобы тесты ставили 0.0.
+ALBUM_COLLECT_DELAY = 0.7
 SCHEDULE_IMPORT_OTHER_MEDIA_TEXT = (
     "Отправьте фото, таблицу (CSV/XLSX) или текст расписания."
 )
@@ -200,6 +216,8 @@ VIEW_OFFSETS = {
     SCHEDULE_NAV_TODAY: 0,
     SCHEDULE_NAV_TOMORROW: 1,
 }
+# Недельные вкладки: «Эта неделя» и «Следующая неделя».
+WEEK_VIEWS = (SCHEDULE_NAV_THIS_WEEK, SCHEDULE_NAV_NEXT_WEEK)
 
 
 async def _is_not_command(message: Message) -> bool:
@@ -311,13 +329,14 @@ async def _render_day_view(
 
 
 async def _render_week_view(
-    telegram_user_id: int, group: dict
+    telegram_user_id: int, group: dict, view_mode: str
 ) -> tuple[str, InlineKeyboardMarkup] | None:
-    """Собрать недельный просмотр: слоты + активные задания у своих пар.
+    """Собрать недельный просмотр выбранной недели: слоты + задания.
 
     Задания берём только актуальные (`include_archived=False`): архив нужен в
-    `/list`, а в расписании он бы мешал. Привязка — по дню недели срока (или
-    по предмету, если срок не указан) без дублей на нескольких днях.
+    `/list`, а в расписании он бы мешал. В форматтере они отбираются по дате
+    срока внутри выбранной недели и крепятся под последней парой своего
+    предмета в день срока; остальные уходят в блок «Вне пар».
     """
     entries = await api_client.list_schedule(telegram_user_id, scope="effective")
     items = await api_client.list_homework(telegram_user_id, include_archived=False)
@@ -328,7 +347,7 @@ async def _render_week_view(
         is_personal=_has_personal_schedule(group),
         schedule_mode=_group_schedule_mode(group),
         current_week_parity=_group_week_parity(group),
-        active=SCHEDULE_NAV_WEEK,
+        active=view_mode,
         homework_items=items,
         telegram_user_id=telegram_user_id,
     )
@@ -337,8 +356,8 @@ async def _render_week_view(
 async def _render_view(
     telegram_user_id: int, group: dict, view_mode: str
 ) -> tuple[str, InlineKeyboardMarkup] | None:
-    if view_mode == SCHEDULE_NAV_WEEK:
-        return await _render_week_view(telegram_user_id, group)
+    if view_mode in WEEK_VIEWS:
+        return await _render_week_view(telegram_user_id, group, view_mode)
     return await _render_day_view(telegram_user_id, group, view_mode)
 
 
@@ -436,9 +455,15 @@ async def handle_schedule(message: Message, state: FSMContext) -> None:
 
 @router.callback_query(F.data.startswith("sched_view:"))
 async def handle_view(callback: CallbackQuery, state: FSMContext) -> None:
-    """Переключить вкладку просмотра: Сегодня / Завтра / Неделя."""
-    view_mode = callback.data.split(":", 1)[1]
-    if view_mode not in (SCHEDULE_NAV_TODAY, SCHEDULE_NAV_TOMORROW, SCHEDULE_NAV_WEEK):
+    """Переключить вкладку просмотра: Сегодня / Завтра / Эта / Следующая."""
+    # Старый callback `sched_view:week` — алиас «Эта неделя».
+    view_mode = normalize_schedule_view(callback.data.split(":", 1)[1])
+    if view_mode not in (
+        SCHEDULE_NAV_TODAY,
+        SCHEDULE_NAV_TOMORROW,
+        SCHEDULE_NAV_THIS_WEEK,
+        SCHEDULE_NAV_NEXT_WEEK,
+    ):
         await callback.answer(GENERIC_ERROR_TEXT, show_alert=True)
         return
 
@@ -1070,14 +1095,7 @@ async def handle_subject_text(message: Message, state: FSMContext) -> None:
         await _fallback_single_subject(message, state, scope, weekday, text)
         return
 
-    slots = [
-        {
-            "weekday": slot.get("weekday"),
-            "subject": slot.get("subject"),
-            "week_type": slot.get("week_type") or WEEK_TYPE_EVERY,
-        }
-        for slot in draft.get("slots") or []
-    ]
+    slots = _normalize_draft_slots(draft)
     if not slots:
         # Ничего не распознано — остаёмся в waiting_for_subject.
         await message.answer(SCHEDULE_DAY_FILL_EMPTY_TEXT)
@@ -1268,6 +1286,32 @@ def _is_xls_format_error(detail: str | None) -> bool:
     return ".xls" in (detail or "").lower()
 
 
+# Детали пары из Шага 22.1: бот их не показывает в чате, но сохраняет.
+SLOT_DETAIL_FIELDS = ("lesson_number", "lesson_time", "room", "teacher")
+
+
+def _normalize_draft_slots(draft: dict) -> list[dict]:
+    """Слоты черновика для сохранения: день/предмет/тип недели + детали пары.
+
+    Номер пары, время, аудитория и преподаватель в тексте бота не выводятся
+    (чтобы не перегружать чат), но при подтверждении импорта ОБЯЗАНЫ уйти в
+    `POST /schedule/bulk`: иначе распознанные данные потеряются для Mini App.
+    """
+    slots: list[dict] = []
+    for slot in draft.get("slots") or []:
+        payload = {
+            "weekday": slot.get("weekday"),
+            "subject": slot.get("subject"),
+            "week_type": slot.get("week_type") or WEEK_TYPE_EVERY,
+        }
+        for field in SLOT_DETAIL_FIELDS:
+            value = slot.get(field)
+            if value not in (None, ""):
+                payload[field] = value
+        slots.append(payload)
+    return slots
+
+
 async def _current_import_scope(message: Message, state: FSMContext) -> str | None:
     """Область импорта из FSM; без неё просим открыть настройку заново."""
     data = await state.get_data()
@@ -1342,14 +1386,7 @@ async def _parse_import_source(
         await message.answer(SCHEDULE_IMPORT_UNAVAILABLE_TEXT)
         return
 
-    slots = [
-        {
-            "weekday": slot.get("weekday"),
-            "subject": slot.get("subject"),
-            "week_type": slot.get("week_type") or WEEK_TYPE_EVERY,
-        }
-        for slot in draft.get("slots") or []
-    ]
+    slots = _normalize_draft_slots(draft)
     if not slots:
         # Ничего не распознано — остаёмся в ожидании другого ввода.
         await message.answer(
@@ -1402,6 +1439,9 @@ async def handle_import_start(callback: CallbackQuery, state: FSMContext) -> Non
         return
     scope = parts[2]
 
+    # Незавершённый альбом из предыдущей попытки больше не нужен: иначе его
+    # таймер прислал бы предпросмотр поверх нового импорта.
+    _reset_album_buffers()
     await state.clear()
     try:
         group = await _load_group(callback.from_user.id)
@@ -1452,41 +1492,209 @@ async def handle_import_text(message: Message, state: FSMContext) -> None:
     await _parse_import_source(message, state, scope, {"raw_text": text})
 
 
+# Незавершённые альбомы: (chat_id, user_id, media_group_id) → части.
+# Хранилище лёгкое и живёт только до срабатывания таймера: файлы качаются
+# уже после того, как пришли все части одного альбома.
+_ALBUM_BUFFERS: dict[tuple[int, int, str], dict] = {}
+
+
+def _album_key(message: Message) -> tuple[int, int, str]:
+    """Ключ альбома: один и тот же для всех его частей."""
+    return (
+        message.chat.id,
+        message.from_user.id,
+        str(message.media_group_id),
+    )
+
+
+def _reset_album_buffers() -> None:
+    """Отменить незавершённые альбомы (повторный старт импорта, тесты)."""
+    for buffer in list(_ALBUM_BUFFERS.values()):
+        task = buffer.get("task")
+        if task is not None and not task.done():
+            task.cancel()
+    _ALBUM_BUFFERS.clear()
+
+
+def _file_candidate(message: Message, *, index: int | None = None) -> dict | None:
+    """Файл сообщения как кандидат импорта; None — формат не поддерживается.
+
+    `index` задаёт имя фото внутри альбома (`schedule_2.jpg`): Telegram не
+    присылает имён у фото, а бэкенду полезно видеть разные источники.
+    """
+    if message.photo:
+        photo = message.photo[-1]
+        return {
+            "file_id": photo.file_id,
+            "filename": "schedule.jpg" if index is None else f"schedule_{index}.jpg",
+            "mime_type": "image/jpeg",
+            "file_size": getattr(photo, "file_size", None),
+        }
+
+    document = message.document
+    if document is None:
+        return None
+    filename = (document.file_name or "").strip()
+    extension = _filename_extension(filename)
+    if extension not in SUPPORTED_SCHEDULE_EXTENSIONS:
+        return None
+    mime_type = (
+        (document.mime_type or "").strip().lower()
+        or SCHEDULE_DOCUMENT_MIME_TYPES[extension]
+    )
+    if not filename:
+        filename = f"schedule{extension}"
+    return {
+        "file_id": document.file_id,
+        "filename": filename,
+        "mime_type": mime_type,
+        "file_size": getattr(document, "file_size", None),
+    }
+
+
+async def _collect_album_part(message: Message, state: FSMContext, scope: str) -> None:
+    """Добавить часть альбома в буфер и запустить таймер (один на альбом)."""
+    key = _album_key(message)
+    buffer = _ALBUM_BUFFERS.get(key)
+    if buffer is None:
+        buffer = {"parts": [], "caption": None, "task": None}
+        _ALBUM_BUFFERS[key] = buffer
+        buffer["task"] = asyncio.create_task(
+            _flush_album_after_delay(key, message, state, scope)
+        )
+    buffer["parts"].append(message)
+    caption = (message.caption or "").strip()
+    if caption and not buffer["caption"]:
+        buffer["caption"] = caption
+
+
+async def _flush_album_after_delay(
+    key: tuple[int, int, str],
+    message: Message,
+    state: FSMContext,
+    scope: str,
+) -> None:
+    """Дождаться остальных частей альбома и разобрать его одним запросом."""
+    try:
+        await asyncio.sleep(ALBUM_COLLECT_DELAY)
+    except asyncio.CancelledError:
+        return
+
+    buffer = _ALBUM_BUFFERS.pop(key, None)
+    if buffer is None:
+        return
+    try:
+        await _parse_import_album(message, state, scope, buffer)
+    except asyncio.CancelledError:  # pragma: no cover — отмена при остановке
+        raise
+    except Exception:  # noqa: BLE001 — фоновая задача не должна падать молча
+        logger.exception("Failed to process schedule album %s", key)
+
+
+async def _parse_import_album(
+    message: Message,
+    state: FSMContext,
+    scope: str,
+    buffer: dict,
+) -> None:
+    """Скачать все файлы альбома и сделать ОДИН вызов `draft_schedule`.
+
+    Лимиты (10 файлов, 10 МБ на файл, разрешённые форматы) проверяются до
+    скачивания: не тратим трафик на заведомо неприемлемый альбом.
+    """
+    if await state.get_state() != ScheduleStates.waiting_for_import.state:
+        # Пока шёл сбор, пользователь отменил импорт или начал другой сценарий.
+        return
+    data = await state.get_data()
+    if data.get("import_scope") != scope:
+        return
+
+    parts = buffer.get("parts") or []
+    if len(parts) > MAX_SCHEDULE_ALBUM_FILES:
+        await message.answer(
+            SCHEDULE_ALBUM_TOO_MANY_TEXT,
+            reply_markup=schedule_import_cancel_keyboard(),
+        )
+        return
+
+    candidates: list[dict] = []
+    for index, part in enumerate(parts, start=1):
+        candidate = _file_candidate(part, index=index)
+        if candidate is None:
+            # Один неподдерживаемый файл отменяет весь альбом: разобрать его
+            # частично значило бы сохранить расписание неполным.
+            await message.answer(
+                SCHEDULE_UNSUPPORTED_FORMAT_TEXT,
+                reply_markup=schedule_import_cancel_keyboard(),
+            )
+            return
+        file_size = candidate.get("file_size")
+        if file_size is not None and file_size > MAX_SCHEDULE_FILE_BYTES:
+            await message.answer(
+                SCHEDULE_FILE_TOO_LARGE_TEXT,
+                reply_markup=schedule_import_cancel_keyboard(),
+            )
+            return
+        candidates.append(candidate)
+
+    files: list[dict] = []
+    for candidate in candidates:
+        try:
+            raw = await _download_file_bytes(message.bot, candidate["file_id"])
+        except Exception:  # noqa: BLE001 — падение скачивания не должно ронять polling
+            logger.exception(
+                "Failed to download schedule file %s", candidate["file_id"]
+            )
+            await message.answer(
+                SCHEDULE_IMPORT_DOWNLOAD_ERROR_TEXT,
+                reply_markup=schedule_import_cancel_keyboard(),
+            )
+            return
+        files.append(
+            {
+                "file_base64": base64.b64encode(raw).decode("ascii"),
+                "filename": candidate["filename"],
+                "mime_type": candidate["mime_type"],
+            }
+        )
+
+    source: dict = {"files": files}
+    caption = buffer.get("caption")
+    if caption:
+        # Подпись альбома часто содержит название группы/семестра — отдаём
+        # её модели как текст вместе с файлами.
+        source["raw_text"] = caption
+
+    await _parse_import_source(message, state, scope, source)
+
+
 @router.message(
     F.chat.type == ChatType.PRIVATE,
     StateFilter(ScheduleStates.waiting_for_import),
     F.photo | F.document,
 )
 async def handle_import_file(message: Message, state: FSMContext) -> None:
-    """Импорт из фото или документа (CSV/XLSX/картинка)."""
+    """Импорт из фото/документа: одиночное сообщение или альбом."""
     scope = await _current_import_scope(message, state)
     if scope is None:
         return
 
-    if message.photo:
-        candidate = message.photo[-1]
-        filename = "schedule.jpg"
-        mime_type = "image/jpeg"
-    else:
-        document = message.document
-        candidate = document
-        filename = (document.file_name or "").strip()
-        extension = _filename_extension(filename)
-        if extension not in SUPPORTED_SCHEDULE_EXTENSIONS:
-            # .pdf/.docx и прочее: состояние не сбрасываем, ждём другой файл.
-            await message.answer(
-                SCHEDULE_UNSUPPORTED_FORMAT_TEXT,
-                reply_markup=schedule_import_cancel_keyboard(),
-            )
-            return
-        mime_type = (
-            (document.mime_type or "").strip().lower()
-            or SCHEDULE_DOCUMENT_MIME_TYPES[extension]
-        )
-        if not filename:
-            filename = f"schedule{extension}"
+    if message.media_group_id is not None:
+        # Альбом: части приходят отдельными апдейтами, собираем их по ключу и
+        # разбираем один раз по таймеру (константа ALBUM_COLLECT_DELAY).
+        await _collect_album_part(message, state, scope)
+        return
 
-    file_size = getattr(candidate, "file_size", None)
+    candidate = _file_candidate(message)
+    if candidate is None:
+        # .pdf/.docx и прочее: состояние не сбрасываем, ждём другой файл.
+        await message.answer(
+            SCHEDULE_UNSUPPORTED_FORMAT_TEXT,
+            reply_markup=schedule_import_cancel_keyboard(),
+        )
+        return
+
+    file_size = candidate.get("file_size")
     if file_size is not None and file_size > MAX_SCHEDULE_FILE_BYTES:
         await message.answer(
             SCHEDULE_FILE_TOO_LARGE_TEXT,
@@ -1495,9 +1703,11 @@ async def handle_import_file(message: Message, state: FSMContext) -> None:
         return
 
     try:
-        data = await _download_file_bytes(message.bot, candidate.file_id)
+        raw = await _download_file_bytes(message.bot, candidate["file_id"])
     except Exception:  # noqa: BLE001 — падение скачивания не должно ронять polling
-        logger.exception("Failed to download schedule file %s", candidate.file_id)
+        logger.exception(
+            "Failed to download schedule file %s", candidate["file_id"]
+        )
         await message.answer(
             SCHEDULE_IMPORT_DOWNLOAD_ERROR_TEXT,
             reply_markup=schedule_import_cancel_keyboard(),
@@ -1509,9 +1719,9 @@ async def handle_import_file(message: Message, state: FSMContext) -> None:
         state,
         scope,
         {
-            "file_base64": base64.b64encode(data).decode("ascii"),
-            "filename": filename,
-            "mime_type": mime_type,
+            "file_base64": base64.b64encode(raw).decode("ascii"),
+            "filename": candidate["filename"],
+            "mime_type": candidate["mime_type"],
         },
     )
 
@@ -1591,6 +1801,7 @@ async def handle_import_save(callback: CallbackQuery, state: FSMContext) -> None
 @router.callback_query(F.data == "sched_imp:cancel")
 async def handle_import_cancel(callback: CallbackQuery, state: FSMContext) -> None:
     """Отменить импорт и убрать клавиатуру."""
+    _reset_album_buffers()
     await state.clear()
     await callback.message.edit_text(
         SCHEDULE_IMPORT_CANCELLED_TEXT, reply_markup=empty_keyboard()

@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 from datetime import date, timedelta
 
@@ -97,6 +98,14 @@ async def _state(dp, bot, user_id: int):
 async def _data(dp, bot, user_id: int) -> dict:
     key = StorageKey(bot_id=bot.id, chat_id=user_id, user_id=user_id)
     return (await dp.fsm.storage.get_data(key)) or {}
+
+
+@pytest.fixture(autouse=True)
+def _clear_album_buffers():
+    """Незавершённые альбомы не должны перетекать между тестами."""
+    schedule_handlers._reset_album_buffers()
+    yield
+    schedule_handlers._reset_album_buffers()
 
 
 # --- просмотр ---
@@ -189,7 +198,8 @@ async def test_schedule_today_shows_pairs_with_homework(
     assert _buttons(last["reply_markup"]) == [
         "sched_view:today",
         "sched_view:tomorrow",
-        "sched_view:week",
+        "sched_view:this_week",
+        "sched_view:next_week",
         "sched_cfg",
     ]
 
@@ -227,10 +237,17 @@ async def test_schedule_tabs_switch_today_tomorrow_and_week(
         "• Завтра •"
     )
 
+    # Старый callback `week` работает как «Эта неделя».
     await feed_callback(dp, bot, "sched_view:week", 1001)
-    assert session_fake.edits[-1]["text"].startswith("📅 <b>Расписание</b>")
-    assert session_fake.edits[-1]["reply_markup"].inline_keyboard[0][2].text == (
-        "• Неделя •"
+    assert session_fake.edits[-1]["text"].startswith("📅 <b>Эта неделя")
+    assert session_fake.edits[-1]["reply_markup"].inline_keyboard[1][0].text == (
+        "• Эта неделя •"
+    )
+
+    await feed_callback(dp, bot, "sched_view:next_week", 1001)
+    assert session_fake.edits[-1]["text"].startswith("📅 <b>Следующая неделя")
+    assert session_fake.edits[-1]["reply_markup"].inline_keyboard[1][1].text == (
+        "• Следующая неделя •"
     )
 
 
@@ -1785,3 +1802,171 @@ async def test_week_view_shows_homework_next_to_subjects(
     assert "викторина" not in text
     # Одно задание не дублируется на нескольких днях.
     assert text.count("№5") == 1
+
+
+# --- альбом в одном сообщении (Шаг 22.2) ---
+
+
+ALBUM_DRAFT_RESPONSE = {
+    "slots": [
+        {
+            "weekday": 0,
+            "subject": "Математика",
+            "week_type": "every",
+            "is_new_subject": False,
+            "lesson_number": 1,
+            "lesson_time": "08:00–09:30",
+            "room": "А-101",
+            "teacher": "Иванов И.И.",
+        }
+    ],
+    "new_subjects": [],
+    "schedule_mode": "weekly",
+}
+
+
+@pytest.mark.anyio
+async def test_import_album_collects_photos_into_one_draft_call(
+    dp, bot, session_fake, monkeypatch
+) -> None:
+    """Два фото с общим media_group_id → ОДИН draft_schedule(files=[...])."""
+    draft_calls: list[dict] = []
+    saved: list[list[dict]] = []
+
+    async def fake_status(telegram_user_id: int) -> dict:
+        return GROUP_STATUS
+
+    async def fake_draft(telegram_user_id: int, scope: str, **kwargs) -> dict:
+        draft_calls.append({"user_id": telegram_user_id, "scope": scope, **kwargs})
+        return ALBUM_DRAFT_RESPONSE
+
+    async def fake_bulk(telegram_user_id: int, slots: list[dict], **kwargs):
+        saved.append(slots)
+        return []
+
+    _patch(
+        monkeypatch,
+        get_my_group=fake_status,
+        draft_schedule=fake_draft,
+        bulk_save_schedule=fake_bulk,
+    )
+    downloads = _patch_download(monkeypatch, b"photo-bytes")
+    # Константа подменяется на минимально возможную: 0.0 дал бы гонку между
+    # двумя апдейтами (таймер может сработать между ними), а 0.05 c всё равно
+    # на порядки быстрее боевых 0.7 c.
+    monkeypatch.setattr(schedule_handlers, "ALBUM_COLLECT_DELAY", 0.05)
+
+    await feed_callback(dp, bot, "sched_imp:start:group", 1001)
+    await feed_message(
+        dp,
+        bot,
+        None,
+        1001,
+        update_id=6,
+        photo=photo_sizes(file_id="photo-1", file_size=1024),
+        media_group_id="album-1",
+        caption="Расписание 1 курс",
+    )
+    await feed_message(
+        dp,
+        bot,
+        None,
+        1001,
+        update_id=7,
+        photo=photo_sizes(file_id="photo-2", file_size=1024),
+        media_group_id="album-1",
+    )
+    # Дать таймеру альбома сработать.
+    await asyncio.sleep(0.1)
+
+    assert downloads == ["photo-1", "photo-2"]
+    assert len(draft_calls) == 1
+    call = draft_calls[0]
+    assert call["user_id"] == 1001
+    assert call["scope"] == "group"
+    assert call["raw_text"] == "Расписание 1 курс"
+    encoded = base64.b64encode(b"photo-bytes").decode("ascii")
+    assert call["files"] == [
+        {
+            "file_base64": encoded,
+            "filename": "schedule_1.jpg",
+            "mime_type": "image/jpeg",
+        },
+        {
+            "file_base64": encoded,
+            "filename": "schedule_2.jpg",
+            "mime_type": "image/jpeg",
+        },
+    ]
+
+    # Один общий предпросмотр, FSM — в подтверждении.
+    last = session_fake.sent[-1]
+    assert "Распознанное расписание" in last["text"]
+    assert "1. Математика" in last["text"]
+    assert await _state(dp, bot, 1001) == ScheduleStates.confirming_import.state
+    data = await _data(dp, bot, 1001)
+    assert data["import_slots"] == [
+        {
+            "weekday": 0,
+            "subject": "Математика",
+            "week_type": "every",
+            "lesson_number": 1,
+            "lesson_time": "08:00–09:30",
+            "room": "А-101",
+            "teacher": "Иванов И.И.",
+        }
+    ]
+
+    # Подтверждение пробрасывает все детали пары в bulk-сохранение.
+    await feed_callback(
+        dp,
+        bot,
+        "sched_imp:save:append",
+        1001,
+        message_id=last["message_id"],
+        update_id=8,
+    )
+    assert saved == [data["import_slots"]]
+
+
+@pytest.mark.anyio
+async def test_import_album_with_too_many_files_keeps_waiting(
+    dp, bot, session_fake, monkeypatch
+) -> None:
+    """Лимит 10 файлов проверяется до скачивания и разбора."""
+    draft_calls: list[dict] = []
+
+    async def fake_status(telegram_user_id: int) -> dict:
+        return GROUP_STATUS
+
+    async def fake_draft(*args, **kwargs) -> dict:
+        draft_calls.append(kwargs)
+        return ALBUM_DRAFT_RESPONSE
+
+    _patch(
+        monkeypatch,
+        get_my_group=fake_status,
+        draft_schedule=fake_draft,
+    )
+    downloads = _patch_download(monkeypatch)
+    # Здесь нулевая задержка не годится: 11 последовательных апдейтов не
+    # успевают собраться до таймера. Берём задержку с запасом на всю пачку.
+    monkeypatch.setattr(schedule_handlers, "ALBUM_COLLECT_DELAY", 0.1)
+
+    await feed_callback(dp, bot, "sched_imp:start:group", 1001)
+    for index in range(schedule_handlers.MAX_SCHEDULE_ALBUM_FILES + 1):
+        await feed_message(
+            dp,
+            bot,
+            None,
+            1001,
+            update_id=10 + index,
+            photo=photo_sizes(file_id=f"photo-{index}", file_size=1024),
+            media_group_id="album-big",
+        )
+    await asyncio.sleep(0.2)
+
+    assert draft_calls == []
+    assert downloads == []
+    assert "максимум 10" in session_fake.sent[-1]["text"]
+    assert await _state(dp, bot, 1001) == ScheduleStates.waiting_for_import.state

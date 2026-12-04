@@ -16,9 +16,9 @@ from bot.formatting import (
     SCHEDULE_ENABLE_WEEKLY_BUTTON_TEXT,
     SCHEDULE_ENABLE_WEEKLY_CALLBACK,
     SCHEDULE_NAV_LABELS,
+    SCHEDULE_NAV_ROWS,
     SCHEDULE_NAV_TODAY,
-    SCHEDULE_NAV_TOMORROW,
-    SCHEDULE_NAV_WEEK,
+    normalize_schedule_view,
     SCHEDULE_OPEN_BUTTON_TEXT,
     SCHEDULE_OPEN_CALLBACK,
     SCHEDULE_SETUP_BUTTON_TEXT,
@@ -221,32 +221,38 @@ def empty_keyboard() -> InlineKeyboardMarkup:
 
 
 def schedule_nav_keyboard(active: str = SCHEDULE_NAV_TODAY) -> InlineKeyboardMarkup:
-    """Нижняя навигация просмотра: вкладки дней и вход в настройку.
+    """Нижняя навигация просмотра: 4 вкладки периода и вход в настройку.
 
-    Ровно два ряда, как в шаге 14.3а: активная вкладка выделена «• ... •»,
-    чтобы пользователь понимал, что именно он видит.
+    Четыре компактные кнопки в два ряда по две («Сегодня | Завтра»,
+    «Эта неделя | Следующая неделя»), как в Mini App. Активная вкладка
+    выделена «• ... •», чтобы пользователь понимал, что именно он видит.
+    Старый callback `week` трактуется как «Эта неделя».
     """
-    tabs = [SCHEDULE_NAV_TODAY, SCHEDULE_NAV_TOMORROW, SCHEDULE_NAV_WEEK]
-    tab_row = []
-    for tab in tabs:
-        label = SCHEDULE_NAV_LABELS[tab]
-        tab_row.append(
-            InlineKeyboardButton(
-                text=f"• {label} •" if tab == active else label,
-                callback_data=f"sched_view:{tab}",
-            )
-        )
-    return InlineKeyboardMarkup(
-        inline_keyboard=[
-            tab_row,
+    active = normalize_schedule_view(active)
+    rows: list[list[InlineKeyboardButton]] = []
+    for tab_row in SCHEDULE_NAV_ROWS:
+        rows.append(
             [
                 InlineKeyboardButton(
-                    text=SCHEDULE_SETUP_BUTTON_TEXT,
-                    callback_data=SCHEDULE_SETUP_CALLBACK,
+                    text=(
+                        f"• {SCHEDULE_NAV_LABELS[tab]} •"
+                        if tab == active
+                        else SCHEDULE_NAV_LABELS[tab]
+                    ),
+                    callback_data=f"sched_view:{tab}",
                 )
-            ],
+                for tab in tab_row
+            ]
+        )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text=SCHEDULE_SETUP_BUTTON_TEXT,
+                callback_data=SCHEDULE_SETUP_CALLBACK,
+            )
         ]
     )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def schedule_scope_choice_keyboard(

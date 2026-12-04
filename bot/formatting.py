@@ -136,12 +136,32 @@ SCHEDULE_OUTSIDE_HEADER = "📌 <b>Вне пар:</b>"
 SCHEDULE_NO_DESCRIPTION = "без описания"
 SCHEDULE_NAV_TODAY = "today"
 SCHEDULE_NAV_TOMORROW = "tomorrow"
+SCHEDULE_NAV_THIS_WEEK = "this_week"
+SCHEDULE_NAV_NEXT_WEEK = "next_week"
+# Старый callback `sched_view:week` (до Шага 22.2) — алиас текущей недели:
+# кнопки, отправленные до обновления, продолжают работать.
 SCHEDULE_NAV_WEEK = "week"
+SCHEDULE_NAV_ALIASES = {SCHEDULE_NAV_WEEK: SCHEDULE_NAV_THIS_WEEK}
 SCHEDULE_NAV_LABELS = {
     SCHEDULE_NAV_TODAY: "Сегодня",
     SCHEDULE_NAV_TOMORROW: "Завтра",
-    SCHEDULE_NAV_WEEK: "Неделя",
+    SCHEDULE_NAV_THIS_WEEK: "Эта неделя",
+    SCHEDULE_NAV_NEXT_WEEK: "Следующая неделя",
 }
+# Недельные вкладки в порядке кнопок: два ряда по две.
+SCHEDULE_NAV_ROWS = (
+    (SCHEDULE_NAV_TODAY, SCHEDULE_NAV_TOMORROW),
+    (SCHEDULE_NAV_THIS_WEEK, SCHEDULE_NAV_NEXT_WEEK),
+)
+SCHEDULE_WEEK_HEADERS = {
+    SCHEDULE_NAV_THIS_WEEK: "Эта неделя",
+    SCHEDULE_NAV_NEXT_WEEK: "Следующая неделя",
+}
+# Заголовок недели в тексте: «📅 Эта неделя (нечётная)».
+SCHEDULE_WEEK_HEADER_TEMPLATE = "📅 <b>{label}</b>"
+SCHEDULE_WEEK_EMPTY_TEXT = "На этой неделе пар нет."
+# Подпись пары в тексте: номер пары, если он известен, иначе маркер «•».
+SCHEDULE_SLOT_BULLET = "•"
 SCHEDULE_SETUP_BUTTON_TEXT = "⚙️ Настроить"
 SCHEDULE_SETUP_CALLBACK = "sched_cfg"
 SCHEDULE_BACK_TO_VIEW_CALLBACK = "sched_view:today"
@@ -161,13 +181,20 @@ PARITY_WEEK_LABELS = {
     PARITY_EVEN: "чётная неделя",
 }
 
-# Шапка режима «две недели» и подпись текущей недели в ней.
+# Шапка режима «две недели»: используется на экранах настройки, в просмотре
+# неделя теперь подписана своей чётностью в заголовке.
 SCHEDULE_BIWEEKLY_HEADER = "📅 Режим: 2 недели"
 SCHEDULE_PARITY_SUFFIXES = {
     PARITY_ODD: " (сейчас нечётная)",
     PARITY_EVEN: " (сейчас чётная)",
 }
-# Пометки мигающих слотов — и в тексте, и в подписи кнопки удаления.
+# Подпись чётности в заголовке недели: «Эта неделя (нечётная)».
+SCHEDULE_PARITY_HEADER_LABELS = {
+    PARITY_ODD: "нечётная",
+    PARITY_EVEN: "чётная",
+}
+# Пометки мигающих слотов — только в подписях кнопок удаления (в тексте пар
+# номер и предмет, без чётности: она уже сказана в заголовке недели).
 WEEK_TYPE_SUFFIXES = {
     WEEK_TYPE_ODD: " (нечёт)",
     WEEK_TYPE_EVEN: " (чёт)",
@@ -188,6 +215,10 @@ SCHEDULE_ENABLE_WEEKLY_CALLBACK = "sched_mode:weekly"
 # возврата к расписанию после сохранения.
 SCHEDULE_IMPORT_HEADER_GROUP = "📋 <b>Распознанное расписание</b> (для группы)"
 SCHEDULE_IMPORT_HEADER_PERSONAL = "📋 <b>Распознанное расписание</b> (для себя)"
+# Двухнедельный импорт разделяется на два блока, а не смешивается с метками
+# (чёт)/(нечёт) у каждого предмета.
+SCHEDULE_IMPORT_ODD_HEADER = "📆 <b>Нечётная неделя</b>"
+SCHEDULE_IMPORT_EVEN_HEADER = "📆 <b>Чётная неделя</b>"
 SCHEDULE_IMPORT_NEW_SUBJECTS_TEMPLATE = (
     "✨ Новые предметы (будут созданы): {subjects}"
 )
@@ -852,6 +883,34 @@ def _weekday_name(weekday: object) -> str:
     return str(weekday)
 
 
+def _short_date(value: date) -> str:
+    """Дата «дд.мм» для заголовков недели и дней."""
+    return f"{value.day:02d}.{value.month:02d}"
+
+
+def normalize_schedule_view(view: str | None) -> str:
+    """Привести вкладку просмотра к одной из четырёх (алиас `week` → this_week)."""
+    return SCHEDULE_NAV_ALIASES.get(view or "", view or "")
+
+
+def _subject_key(value: object) -> str:
+    """Ключ сопоставления предметов: регистр и лишние пробелы не важны."""
+    return str(value or "").strip().casefold()
+
+
+def _slot_label(entry: dict) -> str:
+    """Подпись пары в тексте: «1. Математика» или «• Математика».
+
+    В чат бота выводим только номер пары и предмет: время, аудитория и
+    преподаватель живут в Mini App, а в сообщении только зашумили бы список.
+    """
+    subject = _escape(str(entry.get("subject") or ""))
+    number = entry.get("lesson_number")
+    if isinstance(number, int) and not isinstance(number, bool) and number > 0:
+        return f"{number}. {subject}"
+    return f"{SCHEDULE_SLOT_BULLET} {subject}"
+
+
 def _group_by_weekday(entries: list[dict]) -> list[tuple[object, list[dict]]]:
     """Сгруппировать слоты по дню недели в порядке 0..6.
 
@@ -975,15 +1034,18 @@ def format_schedule_day(
 ) -> tuple[str, InlineKeyboardMarkup]:
     """Один день расписания с привязанными к парами заданиями.
 
-    `entries` — слоты действующего расписания (`scope="effective"`), `homework_items`
-    — актуальные задания группы. Задание крепится под парой по имени предмета
-    (`strip().casefold()`), если его срок приходится ровно на `target_date`.
-    Если на этот день предмет встречается дважды, задания достаются первой паре:
-    дублировать их под второй было бы шумом.
+    `entries` — слоты действующего расписания (`scope="effective"`),
+    `homework_items` — актуальные задания группы. Задание крепится под парой
+    по имени предмета (`strip().casefold()`), если его срок приходится ровно
+    на `target_date`.
+
+    Если в дне 2+ пары одного предмета, задание показывается ТОЛЬКО под
+    последней из них: дублировать его под каждой парой — шум, а вешать над
+    следующим предметом — путать.
 
     Задания без пары в этот день (или без предмета) уходят в блок «Вне пар»,
     чтобы они не пропали с экрана вовсе. Клавиатура — только навигация:
-    «Сегодня» / «Завтра» / «Неделя» и «Настроить», без удаления слотов.
+    четыре вкладки периода и «Настроить», без удаления слотов.
     """
     from bot.keyboards import schedule_nav_keyboard
 
@@ -1002,7 +1064,7 @@ def format_schedule_day(
 
     lines = [
         f"📅 <b>{_weekday_name(target_date.weekday())}, "
-        f"{target_date.day:02d}.{target_date.month:02d}</b>"
+        f"{_short_date(target_date)}</b>"
     ]
     source = (
         SCHEDULE_SOURCE_PERSONAL if is_personal else SCHEDULE_SOURCE_GROUP
@@ -1011,26 +1073,29 @@ def format_schedule_day(
         source += f" · {PARITY_WEEK_LABELS[day_parity]}"
     lines.append(source)
 
+    # Индекс последней пары каждого предмета в дне: только к ней крепим ДЗ.
+    last_subject_index: dict[str, int] = {}
+    for index, entry in enumerate(day_entries):
+        subject_key = _subject_key(entry.get("subject"))
+        if subject_key:
+            last_subject_index[subject_key] = index
+
     used_homework: set[int] = set()
-    attached_subjects: set[str] = set()
     if day_entries:
         lines.append("")
-        for entry in day_entries:
-            subject = (entry.get("subject") or "").strip()
-            lines.append(f"<b>{_escape(subject)}</b>")
-            subject_key = subject.casefold()
-            if not subject_key or subject_key in attached_subjects:
-                # Второй такой же предмет в дне или предмет не указан: задания
-                # уже показаны выше либо привязать их не к чему.
+        for index, entry in enumerate(day_entries):
+            lines.append(f"<b>{_slot_label(entry)}</b>")
+            subject_key = _subject_key(entry.get("subject"))
+            if not subject_key or last_subject_index.get(subject_key) != index:
+                # Не последняя пара предмета в дне или предмет не указан:
+                # задания показываем только под последней парой.
                 continue
-            attached_subjects.add(subject_key)
-            for index, item in enumerate(day_homework):
-                if index in used_homework:
+            for item_index, item in enumerate(day_homework):
+                if item_index in used_homework:
                     continue
-                item_subject = (item.get("subject") or "").strip().casefold()
-                if item_subject != subject_key:
+                if _subject_key(item.get("subject")) != subject_key:
                     continue
-                used_homework.add(index)
+                used_homework.add(item_index)
                 lines.append(
                     _homework_day_line(
                         item, telegram_user_id, "└ ", with_subject=False
@@ -1076,10 +1141,9 @@ def format_schedule_day_edit(
     lines = [f"✏️ <b>{_weekday_name(weekday)}</b>"]
     if day_entries:
         for entry in day_entries:
-            lines.append(
-                f"• {_escape(entry.get('subject') or '')}"
-                f"{_week_type_suffix(entry)}"
-            )
+            # В тексте только номер пары и предмет: время/аудитория/преподаватель
+            # живут в Mini App и в чате только зашумили бы список.
+            lines.append(_slot_label(entry))
     else:
         lines.append("На этот день пар нет.")
 
@@ -1116,26 +1180,67 @@ def format_schedule_day_edit(
     return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
 
 
+def _import_slot_line(slot: dict) -> str:
+    """Строка слота в предпросмотре: номер пары и предмет (+ «✨» для нового)."""
+    mark = SCHEDULE_IMPORT_NEW_SLOT_MARK if slot.get("is_new_subject") else ""
+    return f"{_slot_label(slot)}{mark}"
+
+
+def _render_import_days(slots: list[dict]) -> list[str]:
+    """Слоты по дням: пустая строка, заголовок дня и его пары."""
+    lines: list[str] = []
+    for weekday, day_slots in _group_by_weekday(slots):
+        lines.append("")
+        lines.append(f"<b>{_weekday_name(weekday)}</b>")
+        for slot in day_slots:
+            lines.append(_import_slot_line(slot))
+    return lines
+
+
+def _has_parity_split(slots: list[dict]) -> bool:
+    """Есть ли в черновике двухнедельные слоты (odd/even)."""
+    return any(
+        (slot.get("week_type") or WEEK_TYPE_EVERY)
+        in (WEEK_TYPE_ODD, WEEK_TYPE_EVEN)
+        for slot in slots
+    )
+
+
 def _render_import_text(
     header: str,
     slots: list[dict],
     shown: int,
     new_subjects: list[str],
+    split_by_parity: bool,
 ) -> str:
-    """Текст предпросмотра импорта для первых `shown` слотов."""
+    """Текст предпросмотра импорта для первых `shown` слотов.
+
+    В двухнедельном формате (`odd`/`even` в черновике) предпросмотр делится
+    на два блока: «Нечётная неделя» (`every` + `odd`) и «Чётная неделя»
+    (`every` + `even`). Смешивать их в один список с метками (чёт)/(нечёт)
+    значило бы показывать одну и ту же неделю дважды в одном списке.
+    """
     lines: list[str] = [header]
-    for weekday, day_slots in _group_by_weekday(slots[:shown]):
-        lines.append("")
-        lines.append(f"<b>{_weekday_name(weekday)}</b>")
-        for slot in day_slots:
-            # Названия пришли от LLM/пользователя — экранируем.
-            subject = _escape(str(slot.get("subject") or ""))
-            mark = (
-                SCHEDULE_IMPORT_NEW_SLOT_MARK
-                if slot.get("is_new_subject")
-                else ""
-            )
-            lines.append(f"• {subject}{_week_type_suffix(slot)}{mark}")
+    visible = slots[:shown]
+
+    if split_by_parity:
+        for parity, title in (
+            (PARITY_ODD, SCHEDULE_IMPORT_ODD_HEADER),
+            (PARITY_EVEN, SCHEDULE_IMPORT_EVEN_HEADER),
+        ):
+            block = [
+                slot
+                for slot in visible
+                if (slot.get("week_type") or WEEK_TYPE_EVERY)
+                in (WEEK_TYPE_EVERY, parity)
+            ]
+            if not block:
+                continue
+            lines.append("")
+            lines.append(title)
+            lines.extend(_render_import_days(block))
+    else:
+        lines.extend(_render_import_days(visible))
 
     if shown < len(slots):
         lines.append("")
@@ -1164,11 +1269,14 @@ def format_schedule_draft(
 ) -> tuple[str, InlineKeyboardMarkup]:
     """Предпросмотр распознанного расписания перед записью.
 
-    Слоты группируются по дням (0..6), пометки чётности и «✨» для новых
-    предметов совпадают с недельным просмотром: пользователь видит ровно то,
-    что попадёт в расписание. `has_existing` управляет набором кнопок:
-    в непустой области предлагаем «Дополнить» или «Заменить целиком», в
-    пустой — одну кнопку сохранения.
+    Слоты группируются по дням (0..6), показывается только номер пары и
+    предмет — как в просмотре расписания. «✨» отмечает новые предметы.
+    `has_existing` управляет набором кнопок: в непустой области предлагаем
+    «Дополнить» или «Заменить целиком», в пустой — одну кнопку сохранения.
+
+    Если в черновике есть `odd`/`even`-слоты, предпросмотр делится на блоки
+    «Нечётная неделя» и «Чётная неделя» (каждый — `every` + своя чётность),
+    без меток (чёт)/(нечёт) у каждой пары.
 
     Слишком длинный список урезается по лимиту Telegram 4096: показываем
     первые N слотов и честный счётчик, а не падаем на отправке.
@@ -1182,10 +1290,13 @@ def format_schedule_draft(
         if scope == "personal"
         else SCHEDULE_IMPORT_HEADER_GROUP
     )
+    split_by_parity = _has_parity_split(slots)
 
     shown = len(slots)
     while True:
-        text = _render_import_text(header, slots, shown, new_subjects)
+        text = _render_import_text(
+            header, slots, shown, new_subjects, split_by_parity
+        )
         if len(text) <= TEXT_LIMIT or shown <= 0:
             break
         shown -= 1
@@ -1216,96 +1327,134 @@ def _group_by_weekday_indexed(
     ]
 
 
-def _attach_week_homework(
-    entries: list[dict], homework_items: list[dict] | None
-) -> dict[int, list[dict]]:
-    """Привязать задания недели к слотам расписания без дублирования.
+def _week_bounds(active: str, today: date) -> tuple[date, date]:
+    """Реальные даты Пн–Вс для выбранной недельной вкладки."""
+    monday_this = today - timedelta(days=today.weekday())
+    if active == SCHEDULE_NAV_NEXT_WEEK:
+        monday_this += timedelta(days=7)
+    return monday_this, monday_this + timedelta(days=6)
 
-    Шаги (Шаг 19):
-    1. задание со сроком идёт к паре своего предмета в день недели срока;
-    2. если в этот день пары этого предмета нет (или срока нет вовсе) — к
-       первой паре предмета за неделю;
-    3. задание показывается не более одного раза, а задания без подходящего
-       предмета не показываются вовсе (они остаются в `/list`).
 
-    Возвращает `{индекс слота: [задания]}` в порядке следования заданий.
+def _filter_week_entries(
+    entries: list[dict], week_parity: str | None, schedule_mode: str
+) -> list[dict]:
+    """Слоты, действующие на этой неделе.
+
+    В режиме `biweekly` показываем только `every` и пары выбранной чётности:
+    смешивать обе недели в одной вкладке нельзя — это два разных расписания.
+    В режиме `weekly` действуют только `every` (как и в расчёте сроков).
     """
-    if not homework_items:
-        return {}
+    filtered: list[dict] = []
+    for entry in entries:
+        week_type = entry.get("week_type") or WEEK_TYPE_EVERY
+        if schedule_mode == SCHEDULE_MODE_BIWEEKLY:
+            if week_type == WEEK_TYPE_EVERY or week_type == week_parity:
+                filtered.append(entry)
+        elif week_type == WEEK_TYPE_EVERY:
+            filtered.append(entry)
+    return filtered
 
+
+def _attach_week_homework(
+    entries: list[dict],
+    homework_items: list[dict] | None,
+    week_start: date,
+    week_end: date,
+) -> tuple[dict[int, list[dict]], list[dict]]:
+    """Привязать задания недели к слотам без дублирования.
+
+    Задание со сроком на этой неделе идёт под ПАРУ СВОЕГО ПРЕДМЕТА В ДЕНЬ
+    СРОКА, и если таких пар несколько — под последнюю (первая — та же
+    дисциплина, но другая пара). Задания, для которых пары в этот день нет
+    (или нет предмета/срока), возвращаются отдельным списком — хендлер
+    покажет их блоком «Вне пар».
+
+    Возвращает `({индекс слота: [задания]}, [задания вне пар])`.
+    """
     attached: dict[int, list[dict]] = {}
-    shown_items: set[int] = set()
+    outside: list[dict] = []
+    if not homework_items:
+        return attached, outside
 
-    for position, item in enumerate(homework_items):
-        if position in shown_items:
-            continue
-        subject_key = (item.get("subject") or "").strip().casefold()
-        if not subject_key:
-            continue
+    # Последняя пара каждого предмета в каждом дне недели.
+    last_index: dict[tuple[object, str], int] = {}
+    for index, entry in enumerate(entries):
+        subject_key = _subject_key(entry.get("subject"))
+        if subject_key:
+            last_index[(entry.get("weekday"), subject_key)] = index
 
+    for item in homework_items:
         deadline = _deadline_as_date(item.get("deadline"))
-        target_weekday = deadline.weekday() if deadline is not None else None
-        same_subject = [
-            index
-            for index, entry in enumerate(entries)
-            if (entry.get("subject") or "").strip().casefold() == subject_key
-        ]
-        if not same_subject:
+        if deadline is None or not (week_start <= deadline <= week_end):
             continue
+        subject_key = _subject_key(item.get("subject"))
+        index = (
+            last_index.get((deadline.weekday(), subject_key))
+            if subject_key
+            else None
+        )
+        if index is None:
+            outside.append(item)
+        else:
+            attached.setdefault(index, []).append(item)
 
-        matching = [
-            index
-            for index in same_subject
-            if target_weekday is None or entries[index].get("weekday") == target_weekday
-        ]
-        target_index = matching[0] if matching else same_subject[0]
-        attached.setdefault(target_index, []).append(item)
-        shown_items.add(position)
+    return attached, outside
 
-    return attached
+
+def _week_header(
+    active: str, schedule_mode: str, week_parity: str | None
+) -> str:
+    """Заголовок недели: «📅 Эта неделя (нечётная)» в режиме двух недель."""
+    label = SCHEDULE_WEEK_HEADERS.get(
+        active, SCHEDULE_WEEK_HEADERS[SCHEDULE_NAV_THIS_WEEK]
+    )
+    if (
+        schedule_mode == SCHEDULE_MODE_BIWEEKLY
+        and week_parity in SCHEDULE_PARITY_HEADER_LABELS
+    ):
+        label = f"{label} ({SCHEDULE_PARITY_HEADER_LABELS[week_parity]})"
+    return SCHEDULE_WEEK_HEADER_TEMPLATE.format(label=label)
 
 
 def _render_schedule_text(
     entries: list[dict],
     shown: int,
+    active: str,
+    week_start: date,
+    week_end: date,
     schedule_mode: str,
-    current_week_parity: str | None,
+    week_parity: str | None,
     is_personal: bool,
-    homework_items: list[dict] | None = None,
+    attached: dict[int, list[dict]],
+    outside: list[dict],
+    parity_hint: bool,
     telegram_user_id: int = 0,
 ) -> str:
     """Текст недельного просмотра для первых `shown` слотов.
 
-    `homework_items` (Шаг 19) — активные задания группы: привязанные к парам
-    задания печатаются строкой `└ ...` прямо под предметом. `telegram_user_id`
-    нужен для отметки выполнения `✅`; ноль — задания не показываем.
+    Дни подписаны реальными датами (Пн–Вс выбранной недели), пары — только
+    номером и предметом: время/аудитория/преподаватель живут в Mini App.
     """
-    lines: list[str] = ["📅 <b>Расписание</b>"]
+    lines: list[str] = [_week_header(active, schedule_mode, week_parity)]
     lines.append(
         SCHEDULE_SOURCE_PERSONAL if is_personal else SCHEDULE_SOURCE_GROUP
     )
-    if schedule_mode == SCHEDULE_MODE_BIWEEKLY:
-        lines.append(
-            SCHEDULE_BIWEEKLY_HEADER
-            + SCHEDULE_PARITY_SUFFIXES.get(current_week_parity or "", "")
-        )
-
-    attached = _attach_week_homework(entries, homework_items)
+    lines.append(f"{_short_date(week_start)} – {_short_date(week_end)}")
 
     if not entries:
         lines.append("")
-        lines.append(SCHEDULE_EMPTY_TEXT)
+        lines.append(SCHEDULE_WEEK_EMPTY_TEXT)
     else:
         for weekday, day_entries in _group_by_weekday_indexed(entries[:shown]):
             lines.append("")
-            lines.append(f"<b>{_weekday_name(weekday)}</b>")
+            title = f"<b>{_weekday_name(weekday)}</b>"
+            if isinstance(weekday, int) and 0 <= weekday <= 6:
+                title += f" · {_short_date(week_start + timedelta(days=weekday))}"
+            lines.append(title)
             for index, entry in day_entries:
                 # Предмет приходит из ответа бэкенда, но фактически его вводил
-                # пользователь — экранируем.
-                lines.append(
-                    f"• {_escape(entry.get('subject') or '')}"
-                    f"{_week_type_suffix(entry)}"
-                )
+                # пользователь — экранируем (это делает `_slot_label`).
+                lines.append(_slot_label(entry))
                 for item in attached.get(index, []):
                     lines.append(
                         _homework_day_line(
@@ -1317,7 +1466,15 @@ def _render_schedule_text(
             lines.append("")
             lines.append(f"Показаны первые {shown} из {len(entries)}")
 
-    if schedule_mode != SCHEDULE_MODE_BIWEEKLY and has_parity_entries(entries):
+    if outside:
+        lines.append("")
+        lines.append(SCHEDULE_OUTSIDE_HEADER)
+        for item in outside:
+            lines.append(
+                _homework_day_line(item, telegram_user_id, "• ", with_subject=True)
+            )
+
+    if parity_hint:
         lines.append("")
         lines.append(SCHEDULE_PARITY_UNUSED_HINT)
 
@@ -1331,30 +1488,70 @@ def format_schedule_week(
     limit: int = 30,
     schedule_mode: str = SCHEDULE_MODE_WEEKLY,
     current_week_parity: str | None = None,
-    active: str = SCHEDULE_NAV_WEEK,
+    active: str = SCHEDULE_NAV_THIS_WEEK,
     homework_items: list[dict] | None = None,
     telegram_user_id: int = 0,
+    today: date | None = None,
 ) -> tuple[str, InlineKeyboardMarkup]:
-    """Недельный просмотр: слоты Пн..Вс, у своих предметов — задания.
+    """Недельный просмотр: «Эта неделя» или «Следующая неделя».
+
+    `active` выбирает неделю: текущую (Пн–Вс идущей недели) или следующую.
+    В режиме `biweekly` показываются только пары чётности этой недели, и
+    чётность явно написана в заголовке — без меток (чёт)/(нечёт) у каждой
+    пары. Задания берутся только с датами этой недели и крепятся под
+    последней парой своего предмета в день срока; остальные — «Вне пар».
 
     Правка живёт в отдельном меню (`⚙️ Настроить`), поэтому здесь остаются
-    только навигация по дням и вход в настройку. Урезание по `limit` и лимиту
-    Telegram (4096) учитывает и строки заданий: при переполнении показываем
-    меньше слотов, а не теряем конец сообщения.
+    только навигация по вкладкам и вход в настройку. Урезание по `limit` и
+    лимиту Telegram (4096) учитывает и строки заданий: при переполнении
+    показываем меньше слотов, а не теряем конец сообщения.
     """
     from bot.keyboards import schedule_nav_keyboard
 
-    total = len(entries)
+    reference_today = today or date.today()
+    active = normalize_schedule_view(active)
+    if active not in SCHEDULE_WEEK_HEADERS:
+        active = SCHEDULE_NAV_THIS_WEEK
+
+    week_start, week_end = _week_bounds(active, reference_today)
+    week_parity = (
+        _parity_for_date(week_start, reference_today, current_week_parity)
+        if schedule_mode == SCHEDULE_MODE_BIWEEKLY
+        else None
+    )
+    week_entries = _filter_week_entries(entries, week_parity, schedule_mode)
+    week_homework = [
+        item
+        for item in (homework_items or [])
+        if (
+            (deadline := _deadline_as_date(item.get("deadline"))) is not None
+            and week_start <= deadline <= week_end
+        )
+    ]
+    attached, outside = _attach_week_homework(
+        week_entries, week_homework, week_start, week_end
+    )
+    parity_hint = (
+        schedule_mode != SCHEDULE_MODE_BIWEEKLY
+        and has_parity_entries(entries)
+    )
+
+    total = len(week_entries)
     shown = max(0, min(total, limit))
 
     while True:
         text = _render_schedule_text(
-            entries,
+            week_entries,
             shown,
+            active,
+            week_start,
+            week_end,
             schedule_mode,
-            current_week_parity,
+            week_parity,
             is_personal,
-            homework_items=homework_items,
+            attached,
+            outside,
+            parity_hint,
             telegram_user_id=telegram_user_id,
         )
         if len(text) <= TEXT_LIMIT or shown <= 0:
@@ -1372,16 +1569,17 @@ def format_schedule(
     current_week_parity: str | None = None,
     *,
     is_personal: bool = False,
-    active: str = SCHEDULE_NAV_WEEK,
+    active: str = SCHEDULE_NAV_THIS_WEEK,
     homework_items: list[dict] | None = None,
     telegram_user_id: int = 0,
+    today: date | None = None,
 ) -> tuple[str, InlineKeyboardMarkup]:
     """Совместимая обёртка над `format_schedule_week`.
 
     `is_owner` больше не влияет на клавиатуру: удаление слотов переехало в
     экран правки дня, а навигация нужна всем. Параметр оставлен, чтобы старые
     вызовы не падали. `homework_items`/`telegram_user_id` — задания рядом с
-    парами (Шаг 19).
+    парами (Шаг 19), `today` — точка отсчёта недель (для тестов).
     """
     return format_schedule_week(
         entries,
@@ -1392,6 +1590,7 @@ def format_schedule(
         active=active,
         homework_items=homework_items,
         telegram_user_id=telegram_user_id,
+        today=today,
     )
 
 

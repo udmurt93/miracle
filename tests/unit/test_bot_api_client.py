@@ -936,3 +936,89 @@ async def test_bulk_save_schedule_propagates_403(fake_http: _Recorder) -> None:
 
     assert exc_info.value.status_code == 403
 
+
+
+@pytest.mark.anyio
+async def test_add_schedule_entry_sends_lesson_details_when_given(
+    fake_http: _Recorder,
+) -> None:
+    """Детали пары (Шаг 22.1) уходят в JSON, None-поля — не отправляются."""
+    fake_http.queue(_json_response(200, {"id": 9, "weekday": 2}))
+    fake_http.queue(_json_response(200, {"id": 10, "weekday": 2}))
+
+    await api_client.add_schedule_entry(
+        555,
+        2,
+        "Математика",
+        lesson_number=2,
+        lesson_time="10:10–11:40",
+        room="А-312",
+        teacher="Иванов И.И.",
+    )
+    await api_client.add_schedule_entry(555, 2, "Физика")
+
+    assert fake_http.calls[0]["kwargs"]["json"] == {
+        "telegram_user_id": 555,
+        "weekday": 2,
+        "subject": "Математика",
+        "week_type": "every",
+        "scope": "group",
+        "lesson_number": 2,
+        "lesson_time": "10:10–11:40",
+        "room": "А-312",
+        "teacher": "Иванов И.И.",
+    }
+    assert "lesson_number" not in fake_http.calls[1]["kwargs"]["json"]
+
+
+@pytest.mark.anyio
+async def test_draft_schedule_sends_multiple_files(fake_http: _Recorder) -> None:
+    """Альбом уходит в draft одним запросом с files=[...] и подписью."""
+    fake_http.queue(_json_response(200, {"slots": []}))
+    files = [
+        {"file_base64": "ZmFrZQ==", "filename": "schedule_1.jpg", "mime_type": "image/jpeg"},
+        {"file_base64": "YmFy", "filename": "schedule_2.jpg", "mime_type": "image/jpeg"},
+    ]
+
+    await api_client.draft_schedule(555, files=files, raw_text="Расписание")
+
+    assert fake_http.calls[0]["kwargs"]["json"] == {
+        "telegram_user_id": 555,
+        "scope": "group",
+        "raw_text": "Расписание",
+        "files": files,
+    }
+
+
+@pytest.mark.anyio
+async def test_bulk_save_schedule_keeps_lesson_details(fake_http: _Recorder) -> None:
+    """Детали пары не теряются при сохранении: бот их не показывает, но шлёт."""
+    fake_http.queue(_json_response(200, []))
+    slots = [
+        {
+            "weekday": 0,
+            "subject": "Математика",
+            "week_type": "every",
+            "lesson_number": 1,
+            "lesson_time": "08:00–09:30",
+            "room": "А-101",
+            "teacher": "Иванов И.И.",
+        },
+        {"weekday": 1, "subject": "Физика", "week_type": "every", "room": ""},
+    ]
+
+    await api_client.bulk_save_schedule(555, slots, scope="personal")
+
+    assert fake_http.calls[0]["kwargs"]["json"]["slots"] == [
+        {
+            "weekday": 0,
+            "subject": "Математика",
+            "week_type": "every",
+            "lesson_number": 1,
+            "lesson_time": "08:00–09:30",
+            "room": "А-101",
+            "teacher": "Иванов И.И.",
+        },
+        # Пустые детали не отправляются: бэкенд сам трактует их как None.
+        {"weekday": 1, "subject": "Физика", "week_type": "every"},
+    ]

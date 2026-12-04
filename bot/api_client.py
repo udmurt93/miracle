@@ -415,12 +415,41 @@ async def list_schedule(
     return response.json()
 
 
+# Детали пары (Шаг 22.1): необязательные поля, которые бот не показывает в
+# тексте, но обязан сохранять при подтверждении импорта — иначе Mini App
+# потеряет время/аудиторию/преподавателя, распознанные моделью.
+SLOT_DETAIL_FIELDS = ("lesson_number", "lesson_time", "room", "teacher")
+
+
+def _slot_payload(slot: dict) -> dict:
+    """Слот для JSON: день/предмет/тип недели + заданные детали пары.
+
+    Пустые детали не отправляются вовсе: бэкенд трактует отсутствие поля как
+    None, а `""` в `lesson_time` выглядел бы в Mini App пустой строкой.
+    """
+    payload: dict = {
+        "weekday": slot.get("weekday"),
+        "subject": slot.get("subject"),
+        "week_type": slot.get("week_type") or "every",
+    }
+    for field in SLOT_DETAIL_FIELDS:
+        value = slot.get(field)
+        if value not in (None, ""):
+            payload[field] = value
+    return payload
+
+
 async def add_schedule_entry(
     telegram_user_id: int,
     weekday: int,
     subject: str,
     week_type: str = "every",
     scope: str = "group",
+    *,
+    lesson_number: int | None = None,
+    lesson_time: str | None = None,
+    room: str | None = None,
+    teacher: str | None = None,
 ) -> dict:
     """POST /schedule — добавить предмет в день недели.
 
@@ -433,18 +462,27 @@ async def add_schedule_entry(
 
     `scope="group"` — общее расписание (только владелец, дефолт),
     `"personal"` — своё личное расписание (любой участник).
+
+    Детали пары (`lesson_number`/`lesson_time`/`room`/`teacher`, Шаг 22.1)
+    необязательны: None-поля в JSON не попадают.
     """
-    response = await _request(
-        "POST",
-        "/schedule",
-        json={
-            "telegram_user_id": telegram_user_id,
-            "weekday": weekday,
-            "subject": subject,
-            "week_type": week_type,
-            "scope": scope,
-        },
+    payload = {
+        "telegram_user_id": telegram_user_id,
+        "weekday": weekday,
+        "subject": subject,
+        "week_type": week_type,
+        "scope": scope,
+    }
+    details = {
+        "lesson_number": lesson_number,
+        "lesson_time": lesson_time,
+        "room": room,
+        "teacher": teacher,
+    }
+    payload.update(
+        {field: value for field, value in details.items() if value is not None}
     )
+    response = await _request("POST", "/schedule", json=payload)
     return response.json()
 
 
@@ -519,13 +557,19 @@ async def draft_schedule(
     filename: str | None = None,
     mime_type: str | None = None,
     fixed_weekday: int | None = None,
+    files: list[dict] | None = None,
 ) -> dict:
-    """POST /schedule/draft — распознать расписание из текста или файла.
+    """POST /schedule/draft — распознать расписание из текста и/или файлов.
 
     В БД ничего не пишется: бэкенд только разбирает источник и возвращает
     `{slots, new_subjects, schedule_mode}`, чтобы бот показал предпросмотр.
     Источник ровно один — либо `raw_text`, либо `file_base64` (+ `filename`,
     `mime_type`); не-None поля уходят в запросе, остальные не отправляются.
+
+    `files` (Шаг 22.2) — несколько файлов одного расписания (альбом фото или
+    пачка таблиц): список `{"file_base64", "filename", "mime_type"}`. Старые
+    одиночные поля оставлены для обратной совместимости: бэкенд трактует их
+    как список из одного файла.
 
     `fixed_weekday` (Шаг 19) — быстрое заполнение конкретного дня: бэкенд
     принудительно выставляет этот день недели всем распознанным предметам.
@@ -548,6 +592,8 @@ async def draft_schedule(
         payload["mime_type"] = mime_type
     if fixed_weekday is not None:
         payload["fixed_weekday"] = fixed_weekday
+    if files:
+        payload["files"] = files
 
     response = await _request(
         "POST",
@@ -569,8 +615,11 @@ async def bulk_save_schedule(
 
     `replace=True` заменяет содержимое ТОЛЬКО выбранной области: личный импорт
     не стирает общее расписание и наоборот. `slots` — список
-    `{weekday, subject, week_type}`. 400 (пустой список/предмет, odd/even в
-    режиме одной недели), 403 (не владелец общего), 404 (нет группы) — `ApiError`.
+    `{weekday, subject, week_type}`; детали пары (`lesson_number`,
+    `lesson_time`, `room`, `teacher`, Шаг 22.1) сохраняются, если заданы —
+    бот их не показывает, но Mini App они нужны. 400 (пустой список/предмет,
+    odd/even в режиме одной недели), 403 (не владелец общего), 404 (нет
+    группы) — `ApiError`.
     """
     response = await _request(
         "POST",
@@ -579,7 +628,7 @@ async def bulk_save_schedule(
             "telegram_user_id": telegram_user_id,
             "scope": scope,
             "replace": replace,
-            "slots": slots,
+            "slots": [_slot_payload(slot) for slot in slots],
         },
     )
     return response.json()
