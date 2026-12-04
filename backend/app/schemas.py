@@ -326,6 +326,10 @@ ALLOWED_ATTACHMENT_TYPES = set(get_args(AttachmentFileType))
 # Сколько файлов принимаем к одному заданию.
 MAX_ATTACHMENTS_PER_HOMEWORK = 5
 
+# Область домашнего задания: общее для всей группы или личное участника.
+# Дефолт "group" сохраняет прежний контракт клиентов, которые поле не знают.
+HomeworkScope = Literal["group", "personal"]
+
 
 class AttachmentCreate(BaseModel):
     """Вложение, приложенное к подтверждаемому заданию.
@@ -401,6 +405,9 @@ class HomeworkDraftRequest(BaseModel):
     telegram_user_id: int | None = None
     raw_text: str
     clarifications: list[str] = []
+    # scope="personal" — черновик личного задания: доступен любому участнику
+    # группы, даже без права публикации. scope="group" — прежняя проверка.
+    scope: HomeworkScope = "group"
 
 
 class HomeworkDraftOut(BaseModel):
@@ -435,6 +442,9 @@ class HomeworkConfirmRequest(BaseModel):
     # пересчитывать срок от даты создания для каждого участника, а не замерло
     # на дате подтверждения. Явный срок пользователя — всегда False.
     deadline_from_schedule: bool = False
+    # scope="personal" — сохранить как ЛИЧНОЕ задание этого участника (право
+    # публикации не требуется); "group" — прежнее поведение с проверкой прав.
+    scope: HomeworkScope = "group"
     # Вложения, приложенные к сообщению в боте. Пустой список — обычный случай.
     # Лимит проверяется схемой (422), а не в роутере: запись не трогается вовсе.
     attachments: list[AttachmentCreate] = Field(
@@ -455,5 +465,49 @@ class HomeworkOut(BaseModel):
     # True — срок посчитан по активному расписанию запрашивающего (личное →
     # общее), а не взят из строки БД. У разных участников дата может отличаться.
     deadline_from_schedule: bool = False
+    # True — ЛИЧНОЕ задание участника (personal_user_id IS NOT NULL). Такое
+    # задание видит только владелец; для остальных его как будто нет.
+    is_personal: bool = False
+    # Может ли ТЕКУЩИЙ запрашивающий править/удалять это задание. Считается
+    # на бэкенде, чтобы бот и Mini App не дублировали матрицу прав.
+    can_edit: bool = False
     # По умолчанию пусто: старые клиенты/тесты получают прежний контракт.
     attachments: list[AttachmentOut] = []
+
+
+class HomeworkUpdateRequest(BaseModel):
+    """Частичное обновление задания (PATCH /homework/{id}).
+
+    Все поля необязательны; важно не значение, а факт передачи — роутер
+    смотрит `model_fields_set`, поэтому явный `null` отличается от «не
+    трогали» (например, `deadline: null` снимает срок, а его отсутствие
+    оставляет прежний).
+
+    subject: непустая строка → предмет создаётся/находится; пустая строка
+    или null → предмет снимается.
+    description: пустая/пробельная строка — ошибка валидации (422), а не
+    «пустое описание».
+    deadline_from_schedule=True пересчитывает срок по расписанию и важнее
+    явного deadline.
+    """
+
+    subject: str | None = None
+    description: str | None = None
+    deadline: date | None = None
+    deadline_from_schedule: bool | None = None
+
+    @field_validator("description")
+    @classmethod
+    def _description_not_blank(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        stripped = value.strip()
+        if not stripped:
+            raise ValueError("description must not be blank")
+        return stripped
+
+    @field_validator("subject")
+    @classmethod
+    def _subject_stripped(cls, value: str | None) -> str | None:
+        # Пустая строка остаётся пустой и трактуется как «снять предмет».
+        return value.strip() if value is not None else None

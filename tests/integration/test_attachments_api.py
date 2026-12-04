@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
@@ -337,3 +338,178 @@ def test_add_attachment_over_limit_is_400(owner_client) -> None:
     )
 
     assert response.status_code == 400
+
+
+# --- личные задания и управление вложениями при правке (Шаг 23.1) ---
+
+MEMBER_TG_ID = 9003
+
+
+def _join_member(client: TestClient, member_tg: int = MEMBER_TG_ID) -> dict:
+    group = client.get(
+        "/groups/me", params={"telegram_user_id": OWNER_TG_ID}
+    ).json()
+    response = client.post(
+        "/groups/join",
+        json={
+            "telegram_user_id": member_tg,
+            "full_name": "Участник",
+            "invite_code": group["invite_code"],
+        },
+    )
+    assert response.status_code == 200, response.text
+    return group
+
+
+def _create_homework_as(
+    client: TestClient,
+    telegram_user_id: int,
+    attachments: list[dict],
+    scope: str = "group",
+) -> dict:
+    response = client.post(
+        "/homework",
+        json={
+            "telegram_user_id": telegram_user_id,
+            "raw_text": "математика параграф 5",
+            "subject": "Математика",
+            "description": "Параграф 5",
+            "deadline": None,
+            "scope": scope,
+            "attachments": attachments,
+        },
+    )
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def _stored_path(session_factory, attachment_id: int) -> Path:
+    with session_factory() as session:
+        attachment = session.get(Attachment, attachment_id)
+        assert attachment is not None and attachment.storage_path is not None
+        return Path(get_settings().attachments_dir) / attachment.storage_path
+
+
+def test_personal_homework_attachment_is_private_to_its_owner(
+    owner_client, session_factory
+) -> None:
+    _join_member(owner_client)
+    item = _create_homework_as(
+        owner_client, MEMBER_TG_ID, [_png_attachment()], scope="personal"
+    )
+    attachment = item["attachments"][0]
+    file_path = _stored_path(session_factory, attachment["id"])
+    assert file_path.is_file()
+
+    # Чужое личное вложение неотличимо от несуществующего — 404.
+    assert (
+        owner_client.get(
+            f"/attachments/{attachment['id']}",
+            params={"telegram_user_id": OWNER_TG_ID},
+        ).status_code
+        == 404
+    )
+    assert (
+        owner_client.delete(
+            f"/attachments/{attachment['id']}",
+            params={"telegram_user_id": OWNER_TG_ID},
+        ).status_code
+        == 404
+    )
+    # Чужое личное задание нельзя даже дополнить файлом.
+    assert (
+        owner_client.post(
+            f"/homework/{item['id']}/attachments",
+            json={**_pdf_attachment(), "telegram_user_id": OWNER_TG_ID},
+        ).status_code
+        == 404
+    )
+
+    # Владелец личного задания скачивает и удаляет своё вложение.
+    assert (
+        owner_client.get(
+            f"/attachments/{attachment['id']}",
+            params={"telegram_user_id": MEMBER_TG_ID},
+        ).status_code
+        == 200
+    )
+    added = owner_client.post(
+        f"/homework/{item['id']}/attachments",
+        json={**_pdf_attachment(), "telegram_user_id": MEMBER_TG_ID},
+    )
+    assert added.status_code == 200, added.text
+
+    deleted = owner_client.delete(
+        f"/attachments/{attachment['id']}",
+        params={"telegram_user_id": MEMBER_TG_ID},
+    )
+    assert deleted.status_code == 204
+    # Файл физически удалён с диска.
+    assert not file_path.exists()
+
+
+def test_group_attachment_edit_requires_posting_permission(
+    owner_client, session_factory
+) -> None:
+    item = _create_homework_as(owner_client, OWNER_TG_ID, [_png_attachment()])
+    attachment = item["attachments"][0]
+    file_path = _stored_path(session_factory, attachment["id"])
+    _join_member(owner_client)
+
+    assert (
+        owner_client.post(
+            f"/homework/{item['id']}/attachments",
+            json={**_pdf_attachment(), "telegram_user_id": MEMBER_TG_ID},
+        ).status_code
+        == 403
+    )
+    assert (
+        owner_client.delete(
+            f"/attachments/{attachment['id']}",
+            params={"telegram_user_id": MEMBER_TG_ID},
+        ).status_code
+        == 403
+    )
+    assert file_path.is_file()
+
+    # Владелец выдал право публикации — участник может удалить вложение.
+    granted = owner_client.post(
+        "/groups/members/permission",
+        json={
+            "requester_telegram_user_id": OWNER_TG_ID,
+            "target_telegram_user_id": MEMBER_TG_ID,
+            "can_post": True,
+        },
+    )
+    assert granted.status_code == 200, granted.text
+
+    deleted = owner_client.delete(
+        f"/attachments/{attachment['id']}",
+        params={"telegram_user_id": MEMBER_TG_ID},
+    )
+    assert deleted.status_code == 204
+    assert not file_path.exists()
+
+
+def test_delete_homework_removes_all_attachment_files(
+    owner_client, session_factory
+) -> None:
+    item = _create_homework_as(
+        owner_client, OWNER_TG_ID, [_png_attachment(), _pdf_attachment()]
+    )
+    paths = [
+        _stored_path(session_factory, attachment["id"])
+        for attachment in item["attachments"]
+    ]
+    assert all(path.is_file() for path in paths)
+
+    response = owner_client.delete(
+        f"/homework/{item['id']}",
+        params={"telegram_user_id": OWNER_TG_ID},
+    )
+
+    assert response.status_code == 204
+    assert all(not path.exists() for path in paths)
+    with session_factory() as session:
+        assert session.get(HomeworkItem, item["id"]) is None
+        assert session.scalars(select(Attachment)).all() == []

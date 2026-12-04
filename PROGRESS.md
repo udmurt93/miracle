@@ -14,6 +14,16 @@ psycopg 3, aiogram 3, google-genai, pytest.
 
 ## Статус на 2026-12-04
 
+- **Шаг 23.1 закрыт** — личные ДЗ и управление заданиями: у `HomeworkItem`
+  появился `personal_user_id` (NULL — групповое, user_id — личное только для
+  этого участника); создание `scope="personal"` доступно любому участнику
+  без права публикации; `PATCH`/`DELETE /homework/{id}`, `DELETE
+  /attachments/{id}` и единая матрица прав (`can_view_homework` /
+  `can_edit_homework`: чужое личное — 404, групповое без права публикации —
+  403); `is_personal` и `can_edit` в `HomeworkOut`; `scope=all|group|personal`
+  в `GET /homework`; чужие личные ДЗ не попадают в список, поиск,
+  дедупликацию, отметки и файлы; удаление ДЗ/вложений и выход из группы
+  чистят файлы с диска; правка расписания не трогает личные ДЗ.
 - **Шаг 22 закрыт** — расписание в боте и Mini App доведено до полноценного
   вида: 4 вкладки периода («Сегодня» / «Завтра» / «Эта неделя» /
   «Следующая неделя») с реальными датами Пн–Вс и раздельной чётностью
@@ -28,16 +38,16 @@ psycopg 3, aiogram 3, google-genai, pytest.
   по `(weekday, subject, week_type)` (две пары одного предмета в день — норма),
   `POST /schedule/draft` принимает до 10 файлов одного расписания и разбирает
   их ОДНИМ запросом к LLM (`parse_schedule_sources`).
-- Шаги 1–22.2 закоммичены; **Шаг 21 закрыт** — резервный OpenAI-совместимый
+- Шаги 1–23.1 закоммичены; **Шаг 21 закрыт** — резервный OpenAI-совместимый
   LLM-провайдер (NVIDIA NIM и аналоги): при 503 «high demand» у Gemini
   переключение идёт сразу (одна попытка на модель), фото ужимается до
   ~1280 px / JPEG q=75. Ранее **Шаг 20.2 закрыт** — Telegram Mini App завершён (экраны «Расписание» и «Группа», под-экран «Настройки группы», импорт расписания, QR, права публикации). Ранее **Шаг 19 закрыт** (нижнее меню бота вместо
   слэш-команд, объединённый экран «Группа» и отдельные настройки, задания по
   срочности в `/list` и под парами в недельной вкладке, быстрое заполнение дня
   одним сообщением через `fixed_weekday`).
-- `pytest tests -q` → **734 passed**.
-- Alembic head: `9f1a2b3c4d5e` (Шаг 22.1; живой прогон upgrade → downgrade -1 →
-  upgrade → `alembic check` чистый). Шаг 22.2 схему БД не менял.
+- `pytest tests -q` → **758 passed**.
+- Alembic head: `a1c4e7d92b30` (Шаг 23.1; живой прогон upgrade → downgrade -1 →
+  upgrade → `alembic check` чистый).
 - Бот на контракте 14.2б/14.3а/14.3б + 22.2: просмотр по дням и двум неделям,
   личное расписание, копия/сброс, массовый импорт из текста/CSV/XLSX/фото и
   альбомов (несколько фото/файлов одним сообщением).
@@ -85,7 +95,7 @@ psycopg 3, aiogram 3, google-genai, pytest.
 | `backend/app/llm/client.py` | единственная точка вызова провайдера |
 | `backend/app/llm/parser.py` | парсинг ДЗ, дедуп, распознавание расписания, CSV/XLSX |
 | `backend/app/llm/schemas.py` | внутренние схемы LLM (отдельно от API) |
-| `backend/alembic/versions/` | 6 миграций: initial → invite/policy → week modes → personal schedules → attach storage → schedule lesson details |
+| `backend/alembic/versions/` | 7 миграций: initial → invite/policy → week modes → personal schedules → attach storage → schedule lesson details → personal homework scope |
 | `bot/api_client.py` | единственный HTTP-клиент бота к API |
 | `bot/formatting.py` | чистые форматтеры HTML и клавиатур |
 | `bot/handlers/` | `start`, `groups`, `homework`, `members`, `schedule`, `errors` |
@@ -99,8 +109,8 @@ psycopg 3, aiogram 3, google-genai, pytest.
 |---|---|
 | Группы | `POST /groups`, `POST /groups/join`, `POST /groups/leave`, `GET /groups/me`, `GET /groups/me/qr`, `GET /groups/members`, `POST /groups/members/permission`, `POST /groups/policy`, `POST /users/register` |
 | Авторизация | `POST /auth/telegram` |
-| ДЗ | `POST /homework/draft`, `POST /homework`, `GET /homework?include_archived=&sort_by=subject|deadline`, `GET /homework/search?q=`, `GET /homework/{id}`, `POST /homework/{id}/toggle-completion`, `POST /homework/{id}/attachments` |
-| Вложения | `GET /attachments/{id}` (Bearer или `telegram_user_id`) |
+| ДЗ | `POST /homework/draft`, `POST /homework`, `GET /homework?include_archived=&sort_by=subject|deadline&scope=all|group|personal`, `GET /homework/search?q=`, `GET /homework/{id}`, `PATCH /homework/{id}`, `DELETE /homework/{id}`, `POST /homework/{id}/toggle-completion`, `POST /homework/{id}/attachments` |
+| Вложения | `GET /attachments/{id}` (Bearer или `telegram_user_id`), `DELETE /attachments/{id}` |
 | Расписание | `GET /schedule?scope=`, `POST /schedule`, `POST /schedule/delete`, `POST /schedule/mode`, `POST /schedule/personal/copy`, `POST /schedule/personal/clear`, `POST /schedule/draft`, `POST /schedule/bulk` |
 | Служебное | `GET /health` |
 
@@ -141,6 +151,7 @@ psycopg 3, aiogram 3, google-genai, pytest.
 | 21 | резервный OpenAI-совместимый LLM-провайдер (`FALLBACK_LLM_*`, NVIDIA NIM): быстрый переход при 503 у Gemini, `response_format=json_object` + JSON-схема в промпте, разбор через Pydantic с очисткой ```json, фото как `image_url` с ужатием до 1280 px / q=75 |
 | 22.1 | бэкенд: полноценное расписание — `lesson_number`/`lesson_time`/`room`/`teacher` в модели, схемах, CRUD и LLM; снята уникальность слота (2+ пары одного предмета в день), сортировка дня `(weekday, lesson_number NULLS LAST, lesson_time NULLS LAST, id)`; `parse_schedule_sources` (текст + таблицы + фото одним запросом), мультифайловый `POST /schedule/draft` (до 10 файлов, 400/413), миграция `9f1a2b3c4d5e` |
 | 22.2 | бот + Mini App: 4 вкладки периода с реальными датами Пн–Вс и раздельной чётностью в `biweekly`; ДЗ только под последней повторяющейся парой дня; бот показывает номер пары и предмет (без времени/аудитории/преподавателя), Mini App — все поля; предпросмотр импорта делится на «Нечётная/Чётная неделя»; альбом из до 10 фото/файлов разбирается одним запросом (`files=[...]`), лимиты 10 файлов × 10 МБ; ручное добавление пары с опциональными деталями |
+| 23.1 | бэкенд: личные ДЗ (`personal_user_id`), создание `scope=personal` без права публикации, `PATCH`/`DELETE /homework/{id}` и `DELETE /attachments/{id}`, единая матрица `can_view_homework`/`can_edit_homework` (чужое личное — 404, групповое без права — 403), `is_personal`/`can_edit` в ответе, `scope` в списке, изоляция поиска/дедупликации/отметок/файлов, чистка файлов при удалении и выходе из группы, миграция `a1c4e7d92b30` |
 
 ## Инварианты и ключевые решения
 
@@ -220,6 +231,24 @@ psycopg 3, aiogram 3, google-genai, pytest.
   дефолт `subject` оставлен без изменений.
 
 ### ДЗ и API
+- Личное ДЗ: `personal_user_id IS NULL` — групповое (видно всем), иначе —
+  только владельцу. Автор (`created_by`) и владелец личного ДЗ — разные
+  понятия. Создание `scope="personal"` не требует права публикации; `scope="group"`
+  требует (403). Чужое личное ДЗ — 404 везде: список, поиск, карточка,
+  `PATCH`/`DELETE`, отметка, вложения (включая владельца группы). Групповое
+  правит только участник с правом публикации (иначе 403).
+- `GET /homework?scope=` — `all` (групповые + свои личные), `group`, `personal`.
+  Поиск и дедупликация черновика фильтруют видимость в SQL и никогда не
+  возвращают чужие личные ДЗ.
+- `PATCH /homework/{id}` — частичное обновление по `model_fields_set`:
+  `deadline_from_schedule=true` важнее явной даты; явная дата выключает
+  плавающий режим; `deadline=null` снимает срок; смена предмета у плавающего
+  задания пересчитывает срок от `created_at` (для личного — по расписанию
+  владельца). Пустое описание — 422. Осиротевший предмет удаляется.
+- `DELETE /homework/{id}` и `DELETE /attachments/{id}` — сначала запись и
+  `commit()`, затем файлы с диска (отсутствие файла не ломает ответ).
+  Удаление ДЗ каскадно уносит вложения и отметки (ORM `cascade="all,
+  delete-orphan"`).
 - Черновик ничего не пишет в БД (ни `flush`, ни `commit`); confirm не зовёт LLM.
 - `duplicate_of_id` — идемпотентность: id из своей группы возвращает
   существующее задание, новое не создаётся.
@@ -375,13 +404,10 @@ psycopg 3, aiogram 3, google-genai, pytest.
 | `owner_only` не отзывает права у уже допущенных | отдельный шаг |
 | `is_duplicate` есть только в ответе черновика | если нужен в списке |
 | Вложения черновика только в FSM (`MemoryStorage`) — теряются при рестарте | при переходе на Redis |
-| Файлы при удалении задания не чистятся (удаления ДЗ пока нет) | при появлении удаления |
 | `storage/` без квоты и ротации; бэкап только вместе с диском | при росте объёма |
-| Нельзя убрать файл из черновика/изменить вложения сохранённого ДЗ | если попросят |
 | Медиа в FSM-состояниях (`clarification`, `search`, `schedule`, `code`) молчит | полировка UX |
 | Альбомы (media group) не склеиваются в одно задание | при жалобах |
-| `telegram_file_id` принимается на веру; legacy-путь без Bearer остаётся для бота | при закрытии API полностью |
-| MIME берётся из расширения/клиента, содержимое файла не сканируется (нет magic-bytes/антивируса) | при открытом Mini App |
+| `telegram_file_id` принимается на веру; legacy-путь без Bearer остаётся для бота | при закрытии API полностью || MIME берётся из расширения/клиента, содержимое файла не сканируется (нет magic-bytes/антивируса) | при открытом Mini App |
 | Лимит 5 вложений — константа в коде | если нужна настройка |
 | `.xls` не читается (только понятный 400 с советом пересохранить) | когда начнут присылать `.xls` пачками
 | Личное расписание перекрывает общее целиком | если нужен «общее + правки» |

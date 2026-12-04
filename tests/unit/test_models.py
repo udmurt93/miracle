@@ -123,6 +123,7 @@ def test_foreign_keys() -> None:
         "group_id": "groups.id",
         "subject_id": "subjects.id",
         "created_by": "users.id",
+        "personal_user_id": "users.id",
     }
     assert fk_targets("attachments") == {"homework_item_id": "homework_items.id"}
     assert fk_targets("completions") == {

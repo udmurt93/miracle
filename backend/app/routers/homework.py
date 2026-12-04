@@ -7,7 +7,7 @@ from datetime import date
 from pathlib import Path
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Response
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -32,6 +32,7 @@ from backend.app.schemas import (
     HomeworkDraftOut,
     HomeworkDraftRequest,
     HomeworkOut,
+    HomeworkUpdateRequest,
 )
 
 logger = logging.getLogger("miracle.api.homework")
@@ -81,6 +82,7 @@ def _to_homework_out(
     parsed: ParsedHomework | None = None,
     is_duplicate: bool = False,
     deadlines: dict[int, date | None] | None = None,
+    can_edit: bool = False,
 ) -> HomeworkOut:
     """Собрать ответ API из модели.
 
@@ -115,6 +117,8 @@ def _to_homework_out(
         created_at=item.created_at,
         completed_by=[c.user.telegram_user_id for c in item.completions],
         is_duplicate=is_duplicate,
+        is_personal=item.personal_user_id is not None,
+        can_edit=can_edit,
         attachments=_to_attachment_out(item.attachments),
     )
 
@@ -169,8 +173,15 @@ def _resolve_group_for_user(session: Session, telegram_user_id: int) -> tuple[Us
     return user, group
 
 
-def _resolve_posting_user(session: Session, telegram_user_id: int) -> tuple[User, Group]:
-    """Пользователь, его группа и право публикации: 404 / 400 / 403."""
+def _resolve_homework_author(
+    session: Session, telegram_user_id: int, scope: str
+) -> tuple[User, Group]:
+    """Пользователь и группа для создания/черновика задания.
+
+    Коды прежние: 404 — нет пользователя, 400 — он не в группе. Право
+    публикации требуется ТОЛЬКО для scope="group"; личное задание может
+    создать любой участник (это его собственный список).
+    """
     user = session.scalar(
         select(User).where(User.telegram_user_id == telegram_user_id)
     )
@@ -183,12 +194,51 @@ def _resolve_posting_user(session: Session, telegram_user_id: int) -> tuple[User
     if group is None:
         raise HTTPException(status_code=400, detail="User is not in a group")
 
-    if not crud.user_can_post(session, user):
+    if scope == "group" and not crud.user_can_post(session, user):
         raise HTTPException(
             status_code=403,
             detail="Only members allowed to post can submit homework",
         )
     return user, group
+
+
+def _get_homework_for_view(
+    session: Session, user: User, group: Group, homework_id: int
+) -> HomeworkItem:
+    """Задание, ВИДИМОЕ запрашивающему: чужое личное — тот же 404, что и нет."""
+    item = crud.get_homework_by_id(session, group.id, homework_id)
+    if item is None or not crud.can_view_homework(user, group, item):
+        raise HTTPException(status_code=404, detail="Homework item not found")
+    return item
+
+
+def _require_homework_edit(
+    session: Session, user: User, group: Group, item: HomeworkItem
+) -> None:
+    """Проверить право правки/удаления задания и его вложений.
+
+    Чужое личное задание (включая владельца группы) — 404: о его существовании
+    нельзя даже узнать. Групповое без права публикации — 403: существование
+    задания не секрет, но менять его нельзя.
+    """
+    if item.group_id != group.id:
+        raise HTTPException(status_code=404, detail="Homework item not found")
+    if item.personal_user_id is not None:
+        if item.personal_user_id != user.id:
+            raise HTTPException(status_code=404, detail="Homework item not found")
+        return
+    if not crud.user_can_post(session, user):
+        raise HTTPException(
+            status_code=403,
+            detail="Only members allowed to post can modify homework",
+        )
+
+
+def _can_edit_item(
+    session: Session, user: User, group: Group, item: HomeworkItem
+) -> bool:
+    """Флаг `can_edit` для ответа: та же матрица, но без исключений."""
+    return crud.can_edit_homework(session, user, group, item)
 
 
 def _known_subjects(session: Session, group_id: int) -> list[str]:
@@ -278,7 +328,7 @@ def draft_homework_endpoint(
     (POST /homework), поэтому мусор вроде «машина» в списке не оседает.
     """
     telegram_user_id = resolve_telegram_user_id(payload.telegram_user_id, bearer_id)
-    user, group = _resolve_posting_user(session, telegram_user_id)
+    user, group = _resolve_homework_author(session, telegram_user_id, payload.scope)
 
     # Предметы активного расписания участника (Шаг 18) — приоритетный список
     # для парсера: «матан» должно вернуться как «Математический анализ», иначе
@@ -322,6 +372,9 @@ def draft_homework_endpoint(
         session,
         group.id,
         subject.id if subject is not None else None,
+        # Чужие личные задания не должны становиться «дубликатом»: иначе
+        # бот раскрыл бы само их существование.
+        user_id=user.id,
     )
 
     is_duplicate = False
@@ -368,18 +421,27 @@ def confirm_homework_endpoint(
 ) -> HomeworkOut:
     """Сохранить подтверждённый черновик. LLM здесь не вызывается вообще."""
     telegram_user_id = resolve_telegram_user_id(payload.telegram_user_id, bearer_id)
-    user, group = _resolve_posting_user(session, telegram_user_id)
+    user, group = _resolve_homework_author(session, telegram_user_id, payload.scope)
 
     if payload.duplicate_of_id is not None:
         existing = session.get(HomeworkItem, payload.duplicate_of_id)
-        if existing is not None and existing.group_id == group.id:
+        if (
+            existing is not None
+            and existing.group_id == group.id
+            # Чужое личное задание не может быть «дубликатом»: для клиента его
+            # как будто нет, иначе через duplicate_of_id утекло бы его id.
+            and crud.can_view_homework(user, group, existing)
+        ):
             # Дубликат не перезаписывается: возвращаем существующее задание
             # с его собственными вложениями и ничего не дописываем.
             deadlines = crud.resolve_homework_deadlines(
                 session, group.id, [existing], user_id=user.id
             )
             return _to_homework_out(
-                existing, is_duplicate=True, deadlines=deadlines
+                existing,
+                is_duplicate=True,
+                deadlines=deadlines,
+                can_edit=crud.can_edit_homework(session, user, group, existing),
             )
 
     parsed = ParsedHomework(
@@ -413,6 +475,7 @@ def confirm_homework_endpoint(
             payload.raw_text,
             records,
             deadline_from_schedule=is_floating,
+            personal_user_id=user.id if payload.scope == "personal" else None,
         )
         session.commit()
     except Exception:
@@ -423,7 +486,7 @@ def confirm_homework_endpoint(
     deadlines = crud.resolve_homework_deadlines(
         session, group.id, [item], user_id=user.id
     )
-    return _to_homework_out(item, parsed, deadlines=deadlines)
+    return _to_homework_out(item, parsed, deadlines=deadlines, can_edit=True)
 
 
 @router.get("", response_model=list[HomeworkOut])
@@ -431,6 +494,7 @@ def list_homework_endpoint(
     telegram_user_id: int | None = None,
     include_archived: bool = False,
     sort_by: Literal["subject", "deadline"] = "subject",
+    scope: Literal["all", "group", "personal"] = "all",
     session: Session = Depends(get_db),
     bearer_id: BearerUserId = None,
 ) -> list[HomeworkOut]:
@@ -439,6 +503,9 @@ def list_homework_endpoint(
     `sort_by=deadline` — порядок по срочности (Шаг 18): ближайший срок сверху,
     задания без срока в конце. Дефолт "subject" сохраняет прежний порядок.
     Срок везде ДЕЙСТВУЮЩИЙ для запрашивающего (личное → общее расписание).
+
+    `scope` (Шаг 23.1): "all" — групповые + СВОИ личные (чужие личные не
+    видны никогда), "group" — только групповые, "personal" — только свои.
     """
     telegram_user_id = resolve_telegram_user_id(telegram_user_id, bearer_id)
     user, group = _resolve_group_for_user(session, telegram_user_id)
@@ -448,11 +515,19 @@ def list_homework_endpoint(
         include_archived=include_archived,
         user_id=user.id,
         sort_by=sort_by,
+        scope=scope,
     )
     deadlines = crud.resolve_homework_deadlines(
         session, group.id, items, user_id=user.id
     )
-    return [_to_homework_out(item, deadlines=deadlines) for item in items]
+    return [
+        _to_homework_out(
+            item,
+            deadlines=deadlines,
+            can_edit=_can_edit_item(session, user, group, item),
+        )
+        for item in items
+    ]
 
 
 # Статический путь `/search` объявлен ПЕРЕД динамическим `/{homework_id}`:
@@ -472,11 +547,18 @@ def search_homework_endpoint(
 
     telegram_user_id = resolve_telegram_user_id(telegram_user_id, bearer_id)
     user, group = _resolve_group_for_user(session, telegram_user_id)
-    items = crud.search_homework(session, group.id, q)
+    items = crud.search_homework(session, group.id, q, user_id=user.id)
     deadlines = crud.resolve_homework_deadlines(
         session, group.id, items, user_id=user.id
     )
-    return [_to_homework_out(item, deadlines=deadlines) for item in items]
+    return [
+        _to_homework_out(
+            item,
+            deadlines=deadlines,
+            can_edit=_can_edit_item(session, user, group, item),
+        )
+        for item in items
+    ]
 
 
 @router.post("/{homework_id}/attachments", response_model=AttachmentOut)
@@ -488,17 +570,21 @@ def add_attachment_endpoint(
 ) -> AttachmentOut:
     """Добавить вложение к уже сохранённому заданию своей группы.
 
-    Права те же, что у публикации ДЗ: добавлять файл может тот, кто имеет
-    право публиковать. Задание ищется по группе запрашивающего, поэтому
-    чужое неотличимо от несуществующего (404). Лимит
-    `MAX_ATTACHMENTS_PER_HOMEWORK` проверяется до сохранения файла.
+    Права — те же, что у правки задания (Шаг 23.1): групповое задание
+    меняет только участник с правом публикации, ЛИЧНОЕ — только его
+    владелец (даже без права публикации). Задание ищется по группе
+    запрашивающего, поэтому чужое неотличимо от несуществующего (404).
+    Лимит `MAX_ATTACHMENTS_PER_HOMEWORK` проверяется до сохранения файла.
     """
     telegram_user_id = resolve_telegram_user_id(payload.telegram_user_id, bearer_id)
-    user, group = _resolve_posting_user(session, telegram_user_id)
+    # scope="personal" здесь значит «без проверки права публикации»: оно нужно
+    # только для групповых заданий и проверяется ниже в _require_homework_edit.
+    user, group = _resolve_homework_author(session, telegram_user_id, "personal")
 
     item = crud.get_homework_by_id(session, group.id, homework_id)
     if item is None:
         raise HTTPException(status_code=404, detail="Homework item not found")
+    _require_homework_edit(session, user, group, item)
 
     if len(item.attachments) >= MAX_ATTACHMENTS_PER_HOMEWORK:
         raise HTTPException(
@@ -531,17 +617,20 @@ def get_homework_endpoint(
     """Одно задание своей группы вместе с вложениями (для отправки файлов в боте).
 
     Задание чужой группы неотличимо от несуществующего: 404 в обоих случаях.
+    Чужое ЛИЧНОЕ задание — тоже 404 (Шаг 23.1).
     """
     telegram_user_id = resolve_telegram_user_id(telegram_user_id, bearer_id)
     user, group = _resolve_group_for_user(session, telegram_user_id)
 
-    item = crud.get_homework_by_id(session, group.id, homework_id)
-    if item is None:
-        raise HTTPException(status_code=404, detail="Homework item not found")
+    item = _get_homework_for_view(session, user, group, homework_id)
     deadlines = crud.resolve_homework_deadlines(
         session, group.id, [item], user_id=user.id
     )
-    return _to_homework_out(item, deadlines=deadlines)
+    return _to_homework_out(
+        item,
+        deadlines=deadlines,
+        can_edit=_can_edit_item(session, user, group, item),
+    )
 
 
 @router.post("/{homework_id}/toggle-completion")
@@ -560,10 +649,87 @@ def toggle_completion_endpoint(
     telegram_user_id = resolve_telegram_user_id(telegram_user_id, bearer_id)
     user, group = _resolve_group_for_user(session, telegram_user_id)
 
-    item = crud.get_homework_by_id(session, group.id, homework_id)
-    if item is None:
-        raise HTTPException(status_code=404, detail="Homework item not found")
+    item = _get_homework_for_view(session, user, group, homework_id)
 
     completed = crud.toggle_completion(session, item.id, user.id)
     session.commit()
     return {"completed": completed}
+
+
+@router.patch("/{homework_id}", response_model=HomeworkOut)
+def update_homework_endpoint(
+    homework_id: int,
+    payload: HomeworkUpdateRequest,
+    telegram_user_id: int | None = None,
+    session: Session = Depends(get_db),
+    bearer_id: BearerUserId = None,
+) -> HomeworkOut:
+    """Частично обновить задание (Шаг 23.1).
+
+    Права — `can_edit_homework`: групповое задание меняет участник с правом
+    публикации (403 иначе), личное — только его владелец (404 для всех
+    остальных, включая владельца группы).
+
+    Срок пересчитывается в CRUD: `deadline_from_schedule=true` важнее явной
+    даты, явная дата выключает плавающий режим, `deadline=null` снимает срок,
+    а смена предмета у плавающего задания пересчитывает его автоматически.
+    """
+    telegram_user_id = resolve_telegram_user_id(telegram_user_id, bearer_id)
+    user, group = _resolve_group_for_user(session, telegram_user_id)
+
+    item = crud.get_homework_by_id(session, group.id, homework_id)
+    if item is None:
+        raise HTTPException(status_code=404, detail="Homework item not found")
+    _require_homework_edit(session, user, group, item)
+
+    fields = payload.model_fields_set
+    crud.update_homework(
+        session,
+        group,
+        item,
+        subject_provided="subject" in fields,
+        subject_name=payload.subject,
+        description_provided="description" in fields,
+        description=payload.description,
+        deadline_provided="deadline" in fields,
+        deadline=payload.deadline,
+        deadline_from_schedule_provided="deadline_from_schedule" in fields,
+        deadline_from_schedule=payload.deadline_from_schedule,
+    )
+    session.commit()
+    session.refresh(item)
+
+    deadlines = crud.resolve_homework_deadlines(
+        session, group.id, [item], user_id=user.id
+    )
+    return _to_homework_out(item, deadlines=deadlines, can_edit=True)
+
+
+@router.delete("/{homework_id}", status_code=204)
+def delete_homework_endpoint(
+    homework_id: int,
+    telegram_user_id: int | None = None,
+    session: Session = Depends(get_db),
+    bearer_id: BearerUserId = None,
+) -> Response:
+    """Удалить задание вместе с вложениями и отметками выполнения (Шаг 23.1).
+
+    Сначала удаляется запись и commit(), только затем физические файлы: если
+    транзакция откатится, строки в БД останутся рабочими. Отсутствие файла
+    на диске не ломает ответ (`delete_attachment_file` молча пропускает).
+    """
+    telegram_user_id = resolve_telegram_user_id(telegram_user_id, bearer_id)
+    user, group = _resolve_group_for_user(session, telegram_user_id)
+
+    item = crud.get_homework_by_id(session, group.id, homework_id)
+    if item is None:
+        raise HTTPException(status_code=404, detail="Homework item not found")
+    _require_homework_edit(session, user, group, item)
+
+    storage_paths = crud.delete_homework(session, group, item)
+    session.commit()
+
+    attachments_dir = _attachments_dir()
+    for storage_path in storage_paths:
+        storage.delete_attachment_file(attachments_dir, storage_path)
+    return Response(status_code=204)

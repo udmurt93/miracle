@@ -91,7 +91,10 @@ class User(Base):
         foreign_keys="Group.owner_user_id",
     )
     created_homework_items: Mapped[list[HomeworkItem]] = relationship(
-        back_populates="created_by_user"
+        back_populates="created_by_user",
+        # У homework_items теперь ДВЕ ссылки на users (автор и владелец личного
+        # задания), поэтому join-путь нужно указывать явно.
+        foreign_keys="HomeworkItem.created_by",
     )
     completions: Mapped[list[Completion]] = relationship(back_populates="user")
 
@@ -176,6 +179,13 @@ class HomeworkItem(Base):
         Boolean, nullable=False, default=False, server_default="false"
     )
     created_by: Mapped[int] = mapped_column(ForeignKey("users.id"), nullable=False)
+    # NULL — групповое ДЗ, видно всей группе. user_id — ЛИЧНОЕ ДЗ только
+    # этого участника: оно не попадает ни в чей чужой список, поиск или
+    # дедупликацию. Это НЕ автор задания (created_by выше): личное ДЗ
+    # создаёт сам участник, но семантика видимости другая.
+    personal_user_id: Mapped[int | None] = mapped_column(
+        ForeignKey("users.id", ondelete="CASCADE"), nullable=True, index=True
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime, server_default=func.now(), nullable=False
     )
@@ -185,9 +195,20 @@ class HomeworkItem(Base):
 
     group: Mapped[Group] = relationship(back_populates="homework_items")
     subject: Mapped[Subject | None] = relationship(back_populates="homework_items")
-    created_by_user: Mapped[User] = relationship(back_populates="created_homework_items")
-    attachments: Mapped[list[Attachment]] = relationship(back_populates="homework_item")
-    completions: Mapped[list[Completion]] = relationship(back_populates="homework_item")
+    created_by_user: Mapped[User] = relationship(
+        back_populates="created_homework_items",
+        foreign_keys="HomeworkItem.created_by",
+    )
+    # Каскад на уровне ORM: удаление задания гарантированно убирает вложения и
+    # отметки выполнения ДО удаления родителя, иначе FK-ограничение упало бы
+    # (в SQLite внешние ключи в тестах вообще не включены, поэтому полагаться
+    # только на БД нельзя).
+    attachments: Mapped[list[Attachment]] = relationship(
+        back_populates="homework_item", cascade="all, delete-orphan"
+    )
+    completions: Mapped[list[Completion]] = relationship(
+        back_populates="homework_item", cascade="all, delete-orphan"
+    )
 
 
 class Attachment(Base):

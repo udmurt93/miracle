@@ -1,4 +1,10 @@
+import base64
+from pathlib import Path
+
 from fastapi.testclient import TestClient
+
+from backend.app.config import get_settings
+from backend.app.models import Attachment, HomeworkItem
 
 
 def _create_group(client: TestClient, telegram_user_id: int, full_name: str | None = None):
@@ -423,3 +429,74 @@ def test_group_status_reports_group_and_personal_schedule_flags(client) -> None:
     assert _me(client, 1001).json()["has_personal_schedule"] is False
     # Личный сброс не тронул общее расписание.
     assert _me(client, 1001).json()["has_group_schedule"] is True
+
+
+def test_leave_group_deletes_personal_homework_files_and_keeps_group_homework(
+    client, session_factory, tmp_path, monkeypatch
+) -> None:
+    """Выход удаляет личные ДЗ участника вместе с файлами, групповые — нет."""
+    monkeypatch.setenv("ATTACHMENTS_DIR", str(tmp_path / "attachments"))
+    get_settings.cache_clear()
+    try:
+        group = _create_group(client, 1001, "Иван")
+        _join(client, group["invite_code"], 1002, "Пётр")
+
+        png = base64.b64encode(b"\x89PNG\r\n\x1a\n fake").decode()
+        personal = client.post(
+            "/homework",
+            json={
+                "telegram_user_id": 1002,
+                "raw_text": "личное задание",
+                "subject": "Математика",
+                "description": "Личное",
+                "deadline": None,
+                "scope": "personal",
+                "attachments": [
+                    {
+                        "file_base64": png,
+                        "filename": "photo.png",
+                        "mime_type": "image/png",
+                    }
+                ],
+            },
+        )
+        assert personal.status_code == 200, personal.text
+        personal_body = personal.json()
+        assert personal_body["is_personal"] is True
+
+        group_homework = _confirm_homework(client, 1001)
+        assert group_homework.status_code == 200, group_homework.text
+        group_item_id = group_homework.json()["id"]
+
+        with session_factory() as session:
+            attachment = session.get(
+                Attachment, personal_body["attachments"][0]["id"]
+            )
+            assert attachment is not None and attachment.storage_path is not None
+            file_path = (
+                Path(get_settings().attachments_dir) / attachment.storage_path
+            )
+        assert file_path.is_file()
+
+        left = client.post("/groups/leave", json={"telegram_user_id": 1002})
+        assert left.status_code == 200, left.text
+
+        # Файл удалён с диска, личное задание — из БД.
+        assert not file_path.exists()
+        with session_factory() as session:
+            assert session.get(HomeworkItem, personal_body["id"]) is None
+            # Групповое задание, созданное владельцем, осталось в группе.
+            assert session.get(HomeworkItem, group_item_id) is not None
+            assert (
+                session.get(Attachment, personal_body["attachments"][0]["id"])
+                is None
+            )
+
+        me = client.get("/groups/me", params={"telegram_user_id": 1002})
+        assert me.status_code == 404
+        owner_view = client.get(
+            f"/homework/{group_item_id}", params={"telegram_user_id": 1001}
+        )
+        assert owner_view.status_code == 200
+    finally:
+        get_settings.cache_clear()

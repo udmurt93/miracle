@@ -1396,3 +1396,349 @@ def test_list_homework_sorts_by_deadline_with_personal_schedule(owner_client) ->
         params={"telegram_user_id": OWNER_TG_ID, "sort_by": "unknown"},
     )
     assert invalid.status_code == 422
+
+
+# --- личные задания и матрица прав (Шаг 23.1) ---
+
+MEMBER_TG_ID = 778
+
+
+def _join_member(client: TestClient, member_tg: int = MEMBER_TG_ID) -> dict:
+    """Владелец уже создан фикстурой owner_client — добавляем обычного участника."""
+    group = client.get(
+        "/groups/me", params={"telegram_user_id": OWNER_TG_ID}
+    ).json()
+    response = client.post(
+        "/groups/join",
+        json={
+            "telegram_user_id": member_tg,
+            "full_name": "Пётр",
+            "invite_code": group["invite_code"],
+        },
+    )
+    assert response.status_code == 200, response.text
+    return group
+
+
+def _confirm_as(
+    client: TestClient,
+    telegram_user_id: int,
+    scope: str = "group",
+    **overrides,
+) -> dict:
+    body = {
+        "telegram_user_id": telegram_user_id,
+        "raw_text": RAW_TEXT,
+        "subject": PARSED.subject,
+        "description": PARSED.description,
+        "deadline": PARSED_DEADLINE.isoformat(),
+        "scope": scope,
+    }
+    body.update(overrides)
+    response = client.post("/homework", json=body)
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def _list_ids(client: TestClient, telegram_user_id: int, **params) -> list[int]:
+    response = client.get(
+        "/homework", params={"telegram_user_id": telegram_user_id, **params}
+    )
+    assert response.status_code == 200, response.text
+    return [item["id"] for item in response.json()]
+
+
+def test_member_without_posting_permission_creates_only_personal_homework(
+    owner_client,
+) -> None:
+    _join_member(owner_client)
+
+    personal_draft = owner_client.post(
+        "/homework/draft",
+        json={
+            "telegram_user_id": MEMBER_TG_ID,
+            "raw_text": RAW_TEXT,
+            "scope": "personal",
+        },
+    )
+    assert personal_draft.status_code == 200, personal_draft.text
+
+    group_draft = owner_client.post(
+        "/homework/draft",
+        json={
+            "telegram_user_id": MEMBER_TG_ID,
+            "raw_text": RAW_TEXT,
+            "scope": "group",
+        },
+    )
+    assert group_draft.status_code == 403
+
+    personal = _confirm_as(owner_client, MEMBER_TG_ID, scope="personal")
+    assert personal["is_personal"] is True
+    assert personal["can_edit"] is True
+
+    group_confirm = owner_client.post(
+        "/homework",
+        json={
+            "telegram_user_id": MEMBER_TG_ID,
+            "raw_text": RAW_TEXT,
+            "subject": PARSED.subject,
+            "description": PARSED.description,
+            "deadline": PARSED_DEADLINE.isoformat(),
+            "scope": "group",
+        },
+    )
+    assert group_confirm.status_code == 403
+
+
+def test_personal_homework_is_invisible_to_other_members(owner_client) -> None:
+    _join_member(owner_client)
+    personal = _confirm_as(owner_client, MEMBER_TG_ID, scope="personal")
+
+    # Список: владелец не видит чужое личное ни в одном режиме.
+    assert personal["id"] not in _list_ids(owner_client, OWNER_TG_ID)
+    assert personal["id"] not in _list_ids(
+        owner_client, OWNER_TG_ID, scope="personal"
+    )
+    # Владелец видит своё личное, но не чужое.
+    assert personal["id"] in _list_ids(owner_client, MEMBER_TG_ID)
+    assert _list_ids(owner_client, MEMBER_TG_ID, scope="personal") == [
+        personal["id"]
+    ]
+    assert personal["id"] not in _list_ids(
+        owner_client, MEMBER_TG_ID, scope="group"
+    )
+
+    # Поиск тоже не раскрывает чужое личное задание.
+    owner_search = owner_client.get(
+        "/homework/search",
+        params={"telegram_user_id": OWNER_TG_ID, "q": "№1"},
+    )
+    assert owner_search.status_code == 200
+    assert personal["id"] not in {item["id"] for item in owner_search.json()}
+    member_search = owner_client.get(
+        "/homework/search",
+        params={"telegram_user_id": MEMBER_TG_ID, "q": "№1"},
+    )
+    assert member_search.status_code == 200
+    assert personal["id"] in {item["id"] for item in member_search.json()}
+
+    # Карточка, правка, удаление и отметка выполнения — 404 для чужого личного.
+    assert (
+        owner_client.get(
+            f"/homework/{personal['id']}",
+            params={"telegram_user_id": OWNER_TG_ID},
+        ).status_code
+        == 404
+    )
+    assert (
+        owner_client.patch(
+            f"/homework/{personal['id']}",
+            params={"telegram_user_id": OWNER_TG_ID},
+            json={"description": "взлом"},
+        ).status_code
+        == 404
+    )
+    assert (
+        owner_client.delete(
+            f"/homework/{personal['id']}",
+            params={"telegram_user_id": OWNER_TG_ID},
+        ).status_code
+        == 404
+    )
+    assert (
+        owner_client.post(
+            f"/homework/{personal['id']}/toggle-completion",
+            params={"telegram_user_id": OWNER_TG_ID},
+        ).status_code
+        == 404
+    )
+    # Владелец личного задания всё это может.
+    assert (
+        owner_client.post(
+            f"/homework/{personal['id']}/toggle-completion",
+            params={"telegram_user_id": MEMBER_TG_ID},
+        ).status_code
+        == 200
+    )
+
+
+def test_draft_dedup_ignores_foreign_personal_homework(
+    owner_client, monkeypatch
+) -> None:
+    _join_member(owner_client)
+    personal = _confirm_as(owner_client, MEMBER_TG_ID, scope="personal")
+
+    seen: list[int] = []
+
+    def fake_check_duplicate(raw_text, candidates):
+        seen.extend(candidate["id"] for candidate in candidates)
+        return personal["id"]
+
+    monkeypatch.setattr(homework_router, "check_duplicate", fake_check_duplicate)
+
+    draft = owner_client.post(
+        "/homework/draft",
+        json={"telegram_user_id": OWNER_TG_ID, "raw_text": RAW_TEXT},
+    )
+
+    assert draft.status_code == 200, draft.text
+    # Чужое личное задание не попало даже в кандидаты дедупликации.
+    assert personal["id"] not in seen
+    assert draft.json()["is_duplicate"] is False
+
+
+def test_response_flags_for_group_and_personal_homework(owner_client) -> None:
+    _join_member(owner_client)
+    group_item = _confirm_as(owner_client, OWNER_TG_ID, scope="group")
+    personal = _confirm_as(owner_client, MEMBER_TG_ID, scope="personal")
+
+    assert group_item["is_personal"] is False
+    assert group_item["can_edit"] is True
+
+    owner_view = owner_client.get(
+        "/homework", params={"telegram_user_id": OWNER_TG_ID}
+    ).json()
+    by_id = {item["id"]: item for item in owner_view}
+    assert by_id[group_item["id"]]["can_edit"] is True
+    assert personal["id"] not in by_id
+
+    member_view = owner_client.get(
+        "/homework", params={"telegram_user_id": MEMBER_TG_ID}
+    ).json()
+    by_id = {item["id"]: item for item in member_view}
+    # Участник без права публикации видит групповое, но не может его править.
+    assert by_id[group_item["id"]]["can_edit"] is False
+    assert by_id[personal["id"]]["is_personal"] is True
+    assert by_id[personal["id"]]["can_edit"] is True
+
+
+def test_group_homework_edit_requires_posting_permission(owner_client) -> None:
+    item = _confirm_as(owner_client, OWNER_TG_ID, scope="group")
+    _join_member(owner_client)
+
+    for method, url, body in (
+        ("patch", f"/homework/{item['id']}", {"description": "правка"}),
+        ("delete", f"/homework/{item['id']}", None),
+    ):
+        kwargs = {"params": {"telegram_user_id": MEMBER_TG_ID}}
+        if body is not None:
+            kwargs["json"] = body
+        response = getattr(owner_client, method)(url, **kwargs)
+        assert response.status_code == 403, response.text
+
+    # Владелец выдаёт право публикации — участник может править и удалять.
+    granted = owner_client.post(
+        "/groups/members/permission",
+        json={
+            "requester_telegram_user_id": OWNER_TG_ID,
+            "target_telegram_user_id": MEMBER_TG_ID,
+            "can_post": True,
+        },
+    )
+    assert granted.status_code == 200, granted.text
+
+    patched = owner_client.patch(
+        f"/homework/{item['id']}",
+        params={"telegram_user_id": MEMBER_TG_ID},
+        json={"description": "правка участника"},
+    )
+    assert patched.status_code == 200, patched.text
+    assert patched.json()["description"] == "правка участника"
+    assert patched.json()["can_edit"] is True
+
+    deleted = owner_client.delete(
+        f"/homework/{item['id']}",
+        params={"telegram_user_id": MEMBER_TG_ID},
+    )
+    assert deleted.status_code == 204
+    assert (
+        owner_client.get(
+            f"/homework/{item['id']}",
+            params={"telegram_user_id": OWNER_TG_ID},
+        ).status_code
+        == 404
+    )
+
+
+def test_patch_homework_edits_fields_and_recalculates_floating_deadline(
+    owner_client,
+) -> None:
+    # Общее расписание: физика по средам.
+    added = owner_client.post(
+        "/schedule",
+        json={
+            "telegram_user_id": OWNER_TG_ID,
+            "weekday": 2,
+            "subject": "Физика",
+        },
+    )
+    assert added.status_code == 200, added.text
+
+    item = _confirm_as(
+        owner_client,
+        OWNER_TG_ID,
+        scope="group",
+        subject="Математика",
+        deadline=None,
+    )
+    assert item["deadline"] is None
+
+    # Смена описания не трогает срок.
+    patched = owner_client.patch(
+        f"/homework/{item['id']}",
+        params={"telegram_user_id": OWNER_TG_ID},
+        json={"description": "Новое описание"},
+    )
+    assert patched.status_code == 200, patched.text
+    assert patched.json()["description"] == "Новое описание"
+    assert patched.json()["deadline"] is None
+
+    # Ручная дата выключает плавающий режим.
+    manual = owner_client.patch(
+        f"/homework/{item['id']}",
+        params={"telegram_user_id": OWNER_TG_ID},
+        json={"deadline": "2026-12-31"},
+    )
+    assert manual.status_code == 200, manual.text
+    assert manual.json()["deadline"] == "2026-12-31"
+    assert manual.json()["deadline_from_schedule"] is False
+
+    # Явный null снимает срок.
+    cleared = owner_client.patch(
+        f"/homework/{item['id']}",
+        params={"telegram_user_id": OWNER_TG_ID},
+        json={"deadline": None},
+    )
+    assert cleared.status_code == 200, cleared.text
+    assert cleared.json()["deadline"] is None
+
+    # Пустое описание — 422, а не «пустая строка».
+    blank = owner_client.patch(
+        f"/homework/{item['id']}",
+        params={"telegram_user_id": OWNER_TG_ID},
+        json={"description": "   "},
+    )
+    assert blank.status_code == 422
+
+    # Смена предмета у плавающего задания пересчитывает срок по новому предмету.
+    floating = _confirm_as(
+        owner_client,
+        OWNER_TG_ID,
+        scope="group",
+        subject="Математика",
+        deadline=None,
+    )
+    moved = owner_client.patch(
+        f"/homework/{floating['id']}",
+        params={"telegram_user_id": OWNER_TG_ID},
+        json={"subject": "Физика"},
+    )
+    assert moved.status_code == 200, moved.text
+    body = moved.json()
+    assert body["subject"] == "Физика"
+    assert body["deadline_from_schedule"] is True
+
+    today = date.today()
+    days_ahead = (2 - today.weekday()) % 7 or 7
+    assert body["deadline"] == (today + timedelta(days=days_ahead)).isoformat()

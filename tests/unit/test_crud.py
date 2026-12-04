@@ -6,7 +6,15 @@ from sqlalchemy.orm import Session
 
 from backend.app import crud
 from backend.app.llm.schemas import ParsedHomework
-from backend.app.models import Attachment, Completion, Group, ScheduleEntry, Subject, User
+from backend.app.models import (
+    Attachment,
+    Completion,
+    Group,
+    HomeworkItem,
+    ScheduleEntry,
+    Subject,
+    User,
+)
 
 
 def _parsed(
@@ -2037,3 +2045,395 @@ def test_sync_floating_deadlines_reports_zero_when_nothing_moved(
 
     assert crud.sync_floating_deadlines_for_group(session, group.id) == 0
     assert item.deadline == date(2026, 10, 13)
+
+
+# --- личные задания (Шаг 23.1) ---
+
+
+def test_can_view_and_edit_homework_matrix(session: Session) -> None:
+    group, owner, member = _group_with_two_students(session)
+    group_item = crud.create_homework(
+        session, group, owner, _parsed(description="групповое"), "групповое"
+    )
+    personal_item = crud.create_homework(
+        session,
+        group,
+        member,
+        _parsed(description="личное"),
+        "личное",
+        personal_user_id=member.id,
+    )
+
+    # Групповое задание видно всем, правит — только участник с правом публикации.
+    assert crud.can_view_homework(owner, group, group_item) is True
+    assert crud.can_view_homework(member, group, group_item) is True
+    assert crud.can_edit_homework(session, owner, group, group_item) is True
+    assert crud.can_edit_homework(session, member, group, group_item) is False
+
+    # Личное задание видит и правит ТОЛЬКО его владелец, даже без права постить.
+    assert crud.can_view_homework(member, group, personal_item) is True
+    assert crud.can_edit_homework(session, member, group, personal_item) is True
+    assert crud.can_view_homework(owner, group, personal_item) is False
+    assert crud.can_edit_homework(session, owner, group, personal_item) is False
+
+    # Выдали право публикации — участник может править и групповое задание.
+    member.can_post = True
+    session.flush()
+    assert crud.can_edit_homework(session, member, group, group_item) is True
+
+
+def test_create_personal_homework_sets_personal_user_id(session: Session) -> None:
+    group, owner, member = _group_with_two_students(session)
+
+    personal = crud.create_homework(
+        session,
+        group,
+        member,
+        _parsed(),
+        "личное",
+        personal_user_id=member.id,
+    )
+    group_item = crud.create_homework(session, group, owner, _parsed(), "групповое")
+
+    assert personal.personal_user_id == member.id
+    assert personal.created_by == member.id
+    assert group_item.personal_user_id is None
+
+
+def test_list_homework_hides_foreign_personal_items_and_respects_scope(
+    session: Session,
+) -> None:
+    group, owner, member = _group_with_two_students(session)
+    crud.create_homework(session, group, owner, _parsed(description="общее"), "общее")
+    personal = crud.create_homework(
+        session,
+        group,
+        member,
+        _parsed(description="личное"),
+        "личное",
+        personal_user_id=member.id,
+    )
+
+    owner_items = crud.list_homework(
+        session, group.id, include_archived=True, user_id=owner.id
+    )
+    member_items = crud.list_homework(
+        session, group.id, include_archived=True, user_id=member.id
+    )
+    assert personal.id not in {item.id for item in owner_items}
+    assert personal.id in {item.id for item in member_items}
+
+    member_personal = crud.list_homework(
+        session,
+        group.id,
+        include_archived=True,
+        user_id=member.id,
+        scope="personal",
+    )
+    member_group = crud.list_homework(
+        session,
+        group.id,
+        include_archived=True,
+        user_id=member.id,
+        scope="group",
+    )
+    assert [item.id for item in member_personal] == [personal.id]
+    assert personal.id not in {item.id for item in member_group}
+
+    # У владельца личных заданий нет — scope="personal" пуст.
+    assert (
+        crud.list_homework(
+            session,
+            group.id,
+            include_archived=True,
+            user_id=owner.id,
+            scope="personal",
+        )
+        == []
+    )
+
+
+def test_search_homework_hides_foreign_personal_items(session: Session) -> None:
+    group, owner, member = _group_with_two_students(session)
+    crud.create_homework(
+        session, group, owner, _parsed(description="общее задание"), "общее"
+    )
+    personal = crud.create_homework(
+        session,
+        group,
+        member,
+        _parsed(description="личное задание"),
+        "личное",
+        personal_user_id=member.id,
+    )
+
+    owner_found = crud.search_homework(
+        session, group.id, "личное", user_id=owner.id
+    )
+    member_found = crud.search_homework(
+        session, group.id, "личное", user_id=member.id
+    )
+
+    assert owner_found == []
+    assert [item.id for item in member_found] == [personal.id]
+
+
+def test_recent_homework_for_dedup_hides_foreign_personal_items(
+    session: Session,
+) -> None:
+    group, owner, member = _group_with_two_students(session)
+    personal = crud.create_homework(
+        session,
+        group,
+        member,
+        _parsed(subject="Математика"),
+        "личное",
+        personal_user_id=member.id,
+    )
+
+    assert crud.get_recent_homework_for_subject(
+        session, group.id, personal.subject_id, user_id=owner.id
+    ) == []
+    assert [
+        item.id
+        for item in crud.get_recent_homework_for_subject(
+            session, group.id, personal.subject_id, user_id=member.id
+        )
+    ] == [personal.id]
+
+
+def test_update_homework_deadline_branches(session: Session) -> None:
+    group, owner, _member = _group_with_two_students(session)
+    math = _subject_on_weekdays(session, group, "Математика", [2])
+    item = crud.create_homework(
+        session, group, owner, _parsed(deadline=date(2026, 10, 1)), "x"
+    )
+
+    # Явная дата — сохраняется, плавающий режим выключается.
+    crud.update_homework(
+        session, group, item, deadline_provided=True, deadline=date(2026, 10, 15)
+    )
+    assert item.deadline == date(2026, 10, 15)
+    assert item.deadline_from_schedule is False
+
+    # Явный null — снимает срок.
+    crud.update_homework(session, group, item, deadline_provided=True, deadline=None)
+    assert item.deadline is None
+    assert item.deadline_from_schedule is False
+
+    # deadline_from_schedule=True — срок по расписанию актуального предмета.
+    expected = crud.get_next_lesson_date(session, group.id, math.id, user_id=None)
+    crud.update_homework(
+        session,
+        group,
+        item,
+        deadline_from_schedule_provided=True,
+        deadline_from_schedule=True,
+    )
+    assert item.deadline == expected
+    assert item.deadline_from_schedule is True
+
+
+def test_update_homework_subject_change_recalculates_floating_deadline(
+    session: Session,
+) -> None:
+    group, owner, _member = _group_with_two_students(session)
+    physics = _subject_on_weekdays(session, group, "Физика", [4])  # пятница
+    dangling = crud.get_or_create_subject(session, group, "Матан")
+    assert dangling is not None
+    item = crud.create_homework(
+        session,
+        group,
+        owner,
+        _parsed(subject="Матан"),
+        "x",
+        deadline_from_schedule=True,
+    )
+    # Понедельник: ближайшая пятница — конец той же недели.
+    item.created_at = datetime(2026, 10, 12, 10, 0)
+    session.flush()
+
+    crud.update_homework(
+        session, group, item, subject_provided=True, subject_name="Физика"
+    )
+
+    assert item.subject_id == physics.id
+    assert item.deadline == date(2026, 10, 16)
+    assert item.deadline_from_schedule is True
+    # Осиротевший предмет убран, чтобы не захламлять known_subjects.
+    assert crud.find_subject_by_name(session, group.id, "Матан") is None
+
+    # Снятие предмета у плавающего задания — срока тоже нет.
+    crud.update_homework(
+        session, group, item, subject_provided=True, subject_name=None
+    )
+    assert item.subject_id is None
+    assert item.deadline is None
+
+
+def test_update_homework_keeps_explicit_deadline_when_subject_changes(
+    session: Session,
+) -> None:
+    group, owner, _member = _group_with_two_students(session)
+    _subject_on_weekdays(session, group, "Физика", [4])
+    explicit = date(2026, 10, 20)
+    item = crud.create_homework(
+        session,
+        group,
+        owner,
+        _parsed(subject="Математика", deadline=explicit),
+        "x",
+    )
+
+    crud.update_homework(
+        session, group, item, subject_provided=True, subject_name="Физика"
+    )
+
+    assert item.subject is not None and item.subject.name == "Физика"
+    assert item.deadline == explicit
+    assert item.deadline_from_schedule is False
+
+
+def test_update_homework_description_and_personal_schedule_owner(
+    session: Session,
+) -> None:
+    group, _owner, member = _group_with_two_students(session)
+    physics = _subject_on_weekdays(
+        session, group, "Физика", [4], user_id=member.id
+    )
+    item = crud.create_homework(
+        session,
+        group,
+        member,
+        _parsed(subject="Физика"),
+        "x",
+        personal_user_id=member.id,
+    )
+
+    expected = crud.get_next_lesson_date(
+        session, group.id, physics.id, user_id=member.id
+    )
+    crud.update_homework(
+        session,
+        group,
+        item,
+        description_provided=True,
+        description="Новое описание",
+        deadline_from_schedule_provided=True,
+        deadline_from_schedule=True,
+    )
+
+    assert item.description == "Новое описание"
+    # Личное задание считает срок по ЛИЧНОМУ расписанию владельца.
+    assert item.deadline == expected
+
+
+def test_get_rebind_candidates_ignores_personal_homework(session: Session) -> None:
+    group, owner, member = _group_with_two_students(session)
+    _subject_on_weekdays(session, group, "Математика", [0])
+    dangling = crud.get_or_create_subject(session, group, "Матан")
+    assert dangling is not None
+
+    group_item = crud.create_homework(
+        session, group, owner, _parsed(subject="Матан"), "групповое"
+    )
+    crud.create_homework(
+        session,
+        group,
+        member,
+        _parsed(subject="Матан"),
+        "личное",
+        personal_user_id=member.id,
+    )
+
+    candidates, _subjects = crud.get_rebind_candidates(session, group.id)
+
+    assert {item.id for item in candidates} == {group_item.id}
+
+
+def test_sync_floating_deadlines_ignores_personal_homework(session: Session) -> None:
+    group, _owner, member = _group_with_two_students(session)
+    math = _subject_on_weekdays(session, group, "Математика", [1])
+    personal = crud.create_homework(
+        session,
+        group,
+        member,
+        _parsed(),
+        "личное",
+        deadline_from_schedule=True,
+        personal_user_id=member.id,
+    )
+    personal.deadline = date(2026, 10, 13)
+    session.flush()
+
+    # Пара переехала с вторника на четверг — личное задание это не трогает.
+    crud.upsert_schedule_entry(session, group.id, 3, math.id)
+
+    assert crud.sync_floating_deadlines_for_group(session, group.id) == 0
+    assert personal.deadline == date(2026, 10, 13)
+
+
+def test_delete_homework_cascades_and_returns_storage_paths(session: Session) -> None:
+    group, owner, member = _group_with_two_students(session)
+    item = crud.create_homework(
+        session,
+        group,
+        owner,
+        _parsed(),
+        "x",
+        attachments=[
+            {
+                "telegram_file_id": "file-id",
+                "file_type": "photo",
+                "storage_path": "1/file.png",
+            }
+        ],
+    )
+    crud.toggle_completion(session, item.id, member.id)
+    session.flush()
+
+    paths = crud.delete_homework(session, group, item)
+
+    assert paths == ["1/file.png"]
+    assert session.get(HomeworkItem, item.id) is None
+    assert session.scalar(select(func.count()).select_from(Attachment)) == 0
+    assert session.scalar(select(func.count()).select_from(Completion)) == 0
+
+
+def test_delete_homework_cleans_orphan_subject(session: Session) -> None:
+    group, owner, _member = _group_with_two_students(session)
+    dangling = crud.get_or_create_subject(session, group, "Матан")
+    assert dangling is not None
+    item = crud.create_homework(
+        session, group, owner, _parsed(subject="Матан"), "x"
+    )
+
+    crud.delete_homework(session, group, item)
+
+    assert crud.find_subject_by_name(session, group.id, "Матан") is None
+
+
+def test_leave_group_deletes_personal_homework_and_keeps_group_homework(
+    session: Session,
+) -> None:
+    group, _owner, member = _group_with_two_students(session)
+    group_item = crud.create_homework(
+        session, group, member, _parsed(description="групповое"), "групповое"
+    )
+    personal = crud.create_homework(
+        session,
+        group,
+        member,
+        _parsed(description="личное"),
+        "личное",
+        personal_user_id=member.id,
+    )
+    crud.toggle_completion(session, personal.id, member.id)
+    session.flush()
+
+    assert crud.leave_group(session, member.telegram_user_id) is True
+
+    assert session.get(HomeworkItem, personal.id) is None
+    # Групповое задание, созданное участником, остаётся в группе.
+    assert session.get(HomeworkItem, group_item.id) is not None
+    assert session.scalar(select(func.count()).select_from(Completion)) == 0

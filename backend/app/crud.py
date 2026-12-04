@@ -4,10 +4,13 @@ import re
 import secrets
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
 
 from sqlalchemy import case, delete, func, or_, select, update
 from sqlalchemy.orm import Session, joinedload, selectinload
 
+from backend.app import storage
+from backend.app.config import get_settings
 from backend.app.llm.schemas import ParsedHomework
 from backend.app.models import (
     Attachment,
@@ -180,18 +183,85 @@ def user_can_post(session: Session, user: User) -> bool:
     return group is not None and group.owner_user_id == user.id
 
 
+def can_view_homework(user: User, group: Group, item: HomeworkItem) -> bool:
+    """Можно ли участнику ВИДЕТЬ задание (список, поиск, карточка, файлы).
+
+    Групповое задание (`personal_user_id IS NULL`) видит любой участник той же
+    группы. Личное — ТОЛЬКО его владелец: для остальных оно неотличимо от
+    несуществующего, чтобы не раскрывать чужие задания.
+    """
+    if item.group_id != group.id:
+        return False
+    if item.personal_user_id is not None:
+        return item.personal_user_id == user.id
+    return True
+
+
+def can_edit_homework(
+    session: Session, user: User, group: Group, item: HomeworkItem
+) -> bool:
+    """Можно ли участнику ПРАВИТЬ/УДАЛЯТЬ задание и его вложения.
+
+    Личное задание правит только его владелец — даже владелец группы не
+    получает к нему доступ. Групповое — любой участник с правом публикации
+    (владелец группы или участник с `can_post`).
+    """
+    if item.group_id != group.id:
+        return False
+    if item.personal_user_id is not None:
+        return item.personal_user_id == user.id
+    return user_can_post(session, user)
+
+
 def leave_group(session: Session, telegram_user_id: int) -> bool:
     """Выйти из текущей группы.
 
     False, если пользователя нет или он и так не в группе.
     Выход владельца разрешён: группа не удаляется и не теряет owner_user_id,
     она может остаться «осиротевшей» — для MVP это ожидаемо, не усложняем.
+
+    Личные задания участника в этой группе удаляются вместе с файлами их
+    вложений на диске: они принадлежали только ему и после выхода стали бы
+    недоступным мусором. Групповые задания, созданные им, остаются в группе.
     """
     user = session.scalar(
         select(User).where(User.telegram_user_id == telegram_user_id)
     )
     if user is None or user.group_id is None:
         return False
+
+    group_id = user.group_id
+    personal_items = list(
+        session.scalars(
+            select(HomeworkItem)
+            .options(selectinload(HomeworkItem.attachments))
+            .where(
+                HomeworkItem.group_id == group_id,
+                HomeworkItem.personal_user_id == user.id,
+            )
+        ).all()
+    )
+    storage_paths = [
+        attachment.storage_path
+        for item in personal_items
+        for attachment in item.attachments
+        if attachment.storage_path
+    ]
+    subject_ids = {
+        item.subject_id for item in personal_items if item.subject_id is not None
+    }
+    for item in personal_items:
+        session.delete(item)
+    session.flush()
+    # Предмет мог существовать только ради личного задания — тогда он сирота.
+    _delete_unused_subjects(session, group_id, subject_ids)
+
+    # Файлы убираем после flush: если транзакция откатится, роутер повторит
+    # выход, а «битые» пути в БД уже не останутся. Отсутствие файла не ломает
+    # выход (delete_attachment_file молча пропускает).
+    base_dir = Path(get_settings().attachments_dir)
+    for storage_path in storage_paths:
+        storage.delete_attachment_file(base_dir, storage_path)
 
     user.group_id = None
     user.can_post = False
@@ -934,6 +1004,11 @@ def get_rebind_candidates(
         .options(joinedload(HomeworkItem.subject))
         .where(
             HomeworkItem.group_id == group_id,
+            # Личные задания участников общее расписание не трогает: у них
+            # может быть свой взгляд на предмет, а перепривязка чужого
+            # личного ДЗ — это изменение данных, которое владелец группы
+            # не имеет права делать.
+            HomeworkItem.personal_user_id.is_(None),
             or_(
                 HomeworkItem.subject_id.is_(None),
                 HomeworkItem.subject_id.notin_(group_subject_ids),
@@ -1065,6 +1140,8 @@ def sync_floating_deadlines_for_group(session: Session, group_id: int) -> int:
     """
     stmt = select(HomeworkItem).where(
         HomeworkItem.group_id == group_id,
+        # Личные задания не синхронизируются с общим расписанием группы.
+        HomeworkItem.personal_user_id.is_(None),
         HomeworkItem.deadline_from_schedule.is_(True),
         HomeworkItem.subject_id.is_not(None),
     )
@@ -1163,6 +1240,7 @@ def create_homework(
     raw_text: str,
     attachments: list[dict] | None = None,
     deadline_from_schedule: bool = False,
+    personal_user_id: int | None = None,
 ) -> HomeworkItem:
     """Сохранить HomeworkItem из результата парсинга.
 
@@ -1176,6 +1254,9 @@ def create_homework(
     deadline_from_schedule=True — срок не называли, он считается по расписанию
     (см. resolve_homework_deadlines). Значение по умолчанию False сохраняет
     поведение прежних вызовов: явный срок либо его отсутствие.
+
+    personal_user_id=None — ГРУППОВОЕ задание (прежнее поведение); иначе —
+    ЛИЧНОЕ задание этого участника, видимое только ему.
     """
     subject = get_or_create_subject(session, group, parsed.subject)
     item = HomeworkItem(
@@ -1186,6 +1267,7 @@ def create_homework(
         deadline=parsed.deadline,
         deadline_from_schedule=deadline_from_schedule,
         created_by=user.id,
+        personal_user_id=personal_user_id,
     )
     session.add(item)
     session.flush()
@@ -1230,6 +1312,156 @@ def add_attachment(
     return stored
 
 
+def _scheduled_deadline(
+    session: Session,
+    group_id: int,
+    subject_id: int | None,
+    user_id: int | None,
+    after_date: date | None = None,
+) -> date | None:
+    """Срок по расписанию для предмета; нет предмета/пары → None.
+
+    user_id — чьё расписание смотреть: для личного задания — его владельца,
+    для группового — общее расписание группы (None).
+    """
+    if subject_id is None:
+        return None
+    return get_next_lesson_date(
+        session,
+        group_id,
+        subject_id,
+        after_date=after_date,
+        user_id=user_id,
+    )
+
+
+def update_homework(
+    session: Session,
+    group: Group,
+    item: HomeworkItem,
+    *,
+    subject_provided: bool = False,
+    subject_name: str | None = None,
+    description_provided: bool = False,
+    description: str | None = None,
+    deadline_provided: bool = False,
+    deadline: date | None = None,
+    deadline_from_schedule_provided: bool = False,
+    deadline_from_schedule: bool | None = None,
+) -> HomeworkItem:
+    """Частично обновить задание с пересчётом срока.
+
+    Флаги `*_provided` — это `payload.model_fields_set`: важно не значение, а
+    факт передачи, иначе явный `deadline=null` (снять срок) не отличить от
+    «поле не трогали».
+
+    Срок:
+    - `deadline_from_schedule=True` — включить плавающий срок и пересчитать
+      его по АКТУАЛЬНОМУ предмету от сегодняшнего дня (для личного задания —
+      по расписанию владельца, для группового — по общему);
+    - явный `deadline` — сохранить как есть и выключить плавающий режим;
+    - явный `deadline=null` — снять срок и выключить плавающий режим;
+    - смена предмета без deadline-полей у плавающего задания — пересчитать
+      срок от даты создания (та же точка отсчёта, что в
+      `resolve_homework_deadlines`, иначе старый кэш «уехал» бы вперёд).
+
+    Осиротевший после смены предмет удаляется, если на него больше никто не
+    ссылается (ни задания, ни расписание).
+    """
+    old_subject_id = item.subject_id
+    subject_changed = False
+
+    if subject_provided:
+        if subject_name is None or not subject_name.strip():
+            item.subject = None
+        else:
+            item.subject = get_or_create_subject(session, group, subject_name)
+        new_subject_id = item.subject.id if item.subject is not None else None
+        subject_changed = new_subject_id != old_subject_id
+
+    if description_provided:
+        item.description = description
+
+    # Присвоение relationship не обновляет FK-атрибут до flush(), поэтому
+    # для расчёта срока берём id явно, а не item.subject_id.
+    effective_subject_id = (
+        (item.subject.id if item.subject is not None else None)
+        if subject_provided
+        else item.subject_id
+    )
+
+    # Чьё расписание брать для плавающего срока: личное — владельца задания.
+    schedule_user_id = item.personal_user_id
+
+    if deadline_from_schedule_provided and deadline_from_schedule is True:
+        item.deadline_from_schedule = True
+        item.deadline = _scheduled_deadline(
+            session, group.id, effective_subject_id, schedule_user_id
+        )
+    elif deadline_provided:
+        item.deadline = deadline
+        item.deadline_from_schedule = False
+    elif deadline_from_schedule_provided and deadline_from_schedule is False:
+        # Выключили автопересчёт, но срок не называли — оставляем текущий.
+        item.deadline_from_schedule = False
+    elif (
+        subject_changed
+        and item.deadline_from_schedule
+        and not deadline_provided
+        and not deadline_from_schedule_provided
+    ):
+        created = item.created_at.date() if item.created_at else date.today()
+        item.deadline = _scheduled_deadline(
+            session,
+            group.id,
+            effective_subject_id,
+            schedule_user_id,
+            after_date=created,
+        )
+
+    session.flush()
+    if subject_changed and old_subject_id is not None:
+        _delete_unused_subjects(session, group.id, {old_subject_id})
+    return item
+
+
+def delete_homework(
+    session: Session, group: Group, item: HomeworkItem
+) -> list[str]:
+    """Удалить задание и вернуть пути его файлов для уборки с диска.
+
+    Вложения и отметки выполнения удаляются каскадом ORM (`cascade="all,
+    delete-orphan"` в моделях) ДО родителя — без этого FK-ограничение
+    упало бы. Файлы с диска удаляет роутер ПОСЛЕ commit(): если транзакция
+    откатится, записи в БД останутся, и они должны остаться рабочими.
+
+    Осиротевший предмет тоже убирается, чтобы не захламлять `known_subjects`.
+    """
+    storage_paths = [
+        attachment.storage_path
+        for attachment in item.attachments
+        if attachment.storage_path
+    ]
+    subject_id = item.subject_id
+    session.delete(item)
+    session.flush()
+    if subject_id is not None:
+        _delete_unused_subjects(session, group.id, {subject_id})
+    return storage_paths
+
+
+def delete_attachment(session: Session, attachment: Attachment) -> str | None:
+    """Удалить вложение из БД и вернуть его путь для уборки с диска.
+
+    Файл удаляет роутер после commit() — по тем же причинам, что в
+    `delete_homework`.
+    """
+    storage_path = attachment.storage_path
+    session.delete(attachment)
+    session.flush()
+    return storage_path
+
+
 def get_homework_by_id(
     session: Session, group_id: int, homework_id: int
 ) -> HomeworkItem | None:
@@ -1261,6 +1493,7 @@ def list_homework(
     today: date | None = None,
     user_id: int | None = None,
     sort_by: str = "subject",
+    scope: str = "all",
 ) -> list[HomeworkItem]:
     """Задания группы: по имени предмета, затем по действующему сроку, затем по created_at.
 
@@ -1280,6 +1513,11 @@ def list_homework(
     created_at), "deadline" — по срочности: ближайший и просроченный срок
     сверху, задания без срока — внизу. В обоих режимах срок — ДЕЙСТВУЮЩИЙ
     (карта `resolve_homework_deadlines`), а не колонка `deadline`.
+
+    `scope` (Шаг 23.1): "all" — групповые + СВОИ личные, "group" — только
+    групповые, "personal" — только свои личные. Чужие личные задания не
+    возвращаются никогда; без `user_id` (старые вызовы CRUD) фильтр
+    видимости не применяется.
     """
     stmt = (
         select(HomeworkItem)
@@ -1290,6 +1528,24 @@ def list_homework(
         .outerjoin(Subject, HomeworkItem.subject_id == Subject.id)
         .where(HomeworkItem.group_id == group_id)
     )
+
+    # Видимость: групповые (personal_user_id IS NULL) + собственные личные.
+    if user_id is not None:
+        stmt = stmt.where(
+            or_(
+                HomeworkItem.personal_user_id.is_(None),
+                HomeworkItem.personal_user_id == user_id,
+            )
+        )
+        if scope == "group":
+            stmt = stmt.where(HomeworkItem.personal_user_id.is_(None))
+        elif scope == "personal":
+            stmt = stmt.where(HomeworkItem.personal_user_id == user_id)
+    else:
+        if scope == "personal":
+            return []
+        if scope == "group":
+            stmt = stmt.where(HomeworkItem.personal_user_id.is_(None))
 
     base_day = today if today is not None else date.today()
     cutoff = base_day - timedelta(days=ARCHIVED_GRACE_DAYS)
@@ -1461,12 +1717,18 @@ def search_homework(
     group_id: int,
     query: str,
     limit: int = SEARCH_LIMIT,
+    user_id: int | None = None,
 ) -> list[HomeworkItem]:
     """Поиск по заданиям группы, включая архивные.
 
     Область поиска — и предмет, и описание всех заданий группы: фильтр
     ARCHIVED_GRACE_DAYS здесь сознательно НЕ применяется, иначе старое задание
     нельзя было бы найти вообще.
+
+    `user_id` — кто ищет: групповые задания + СВОИ личные. Чужие личные
+    задания не должны попадать в поиск никогда, поэтому фильтр видимости
+    стоит в SQL, до эвристик. Без `user_id` (старые вызовы CRUD) фильтр не
+    применяется.
 
     Сравнение целиком в Python (см. `_normalize_search_text`): SQLite и Postgres
     без расширений не дают одинаковых `lower()`/триграмм/`tsvector`, а тесты
@@ -1477,7 +1739,7 @@ def search_homework(
         return []
     normalized_query = " ".join(query_words)
 
-    items = session.scalars(
+    stmt = (
         select(HomeworkItem)
         .options(
             joinedload(HomeworkItem.subject),
@@ -1485,6 +1747,15 @@ def search_homework(
         )
         .where(HomeworkItem.group_id == group_id)
     )
+    if user_id is not None:
+        stmt = stmt.where(
+            or_(
+                HomeworkItem.personal_user_id.is_(None),
+                HomeworkItem.personal_user_id == user_id,
+            )
+        )
+
+    items = session.scalars(stmt)
 
     scored: list[tuple[float, HomeworkItem]] = []
     for item in items:
@@ -1512,26 +1783,35 @@ def get_recent_homework_for_subject(
     subject_id: int | None,
     days: int = 14,
     limit: int = 10,
+    user_id: int | None = None,
 ) -> list[HomeworkItem]:
     """Недавние задания по предмету для проверки дубликатов.
 
     subject_id=None → пустой список: дедуп применяем только к заданиям
     с определённым предметом.
+
+    `user_id` — кто подтверждает задание: дубли ищутся только среди групповых
+    заданий и СВОИХ личных. Чужое личное задание не может стать «дубликатом»
+    и раскрыть своё существование. Без `user_id` — прежнее поведение (все
+    задания группы), чтобы не ломать старые вызовы CRUD.
     """
     if subject_id is None:
         return []
 
     since = datetime.now(timezone.utc) - timedelta(days=days)
-    stmt = (
-        select(HomeworkItem)
-        .where(
-            HomeworkItem.group_id == group_id,
-            HomeworkItem.subject_id == subject_id,
-            HomeworkItem.created_at >= since,
-        )
-        .order_by(HomeworkItem.created_at.desc())
-        .limit(limit)
+    stmt = select(HomeworkItem).where(
+        HomeworkItem.group_id == group_id,
+        HomeworkItem.subject_id == subject_id,
+        HomeworkItem.created_at >= since,
     )
+    if user_id is not None:
+        stmt = stmt.where(
+            or_(
+                HomeworkItem.personal_user_id.is_(None),
+                HomeworkItem.personal_user_id == user_id,
+            )
+        )
+    stmt = stmt.order_by(HomeworkItem.created_at.desc()).limit(limit)
     return list(session.scalars(stmt).all())
 
 
