@@ -738,3 +738,77 @@ async def clear_personal_schedule(telegram_user_id: int) -> dict:
         json={"telegram_user_id": telegram_user_id},
     )
     return response.json()
+
+
+# --- Уведомления о дедлайнах (Шаг 24.2a) ---
+
+
+def _internal_headers() -> dict[str, str]:
+    """Заголовок X-Internal-Secret для сервисных эндпоинтов рассылки.
+
+    Пустой секрет означает «проверка на бэкенде выключена»: заголовок не
+    отправляется вовсе, чтобы локальный запуск не зависел от значения.
+    """
+    secret = (settings.internal_api_secret or "").strip()
+    if not secret:
+        return {}
+    return {"X-Internal-Secret": secret}
+
+
+async def get_notification_settings(telegram_user_id: int) -> dict:
+    """GET /notifications/settings — действующие настройки напоминаний.
+
+    Отсутствие строки настроек на бэкенде — не ошибка: возвращаются дефолты,
+    поэтому бот может сразу рисовать экран.
+    """
+    response = await _request(
+        "GET",
+        "/notifications/settings",
+        params={"telegram_user_id": telegram_user_id},
+    )
+    return response.json()
+
+
+async def update_notification_settings(
+    telegram_user_id: int, fields: dict
+) -> dict:
+    """PATCH /notifications/settings — частично изменить настройки.
+
+    `fields` уходит в JSON КАК ЕСТЬ: бэкенд различает поля по факту передачи
+    (`model_fields_set`), поэтому фильтровать `None` здесь нельзя.
+    """
+    response = await _request(
+        "PATCH",
+        "/notifications/settings",
+        params={"telegram_user_id": telegram_user_id},
+        json=fields,
+    )
+    return response.json()
+
+
+async def get_due_notifications() -> list[dict]:
+    """GET /notifications/due — готовые сводки для планировщика.
+
+    Сервисный эндпоинт: при заданном `INTERNAL_API_SECRET` уходит заголовок
+    `X-Internal-Secret`.
+    """
+    response = await _request(
+        "GET",
+        "/notifications/due",
+        headers=_internal_headers(),
+    )
+    return response.json()
+
+
+async def mark_notification_sent(user_id: int, local_date: str) -> bool:
+    """POST /notifications/mark-sent — отметка «сводка доставлена».
+
+    Защищает от повторной отправки за ту же локальную дату. 204 — успех.
+    """
+    response = await _request(
+        "POST",
+        "/notifications/mark-sent",
+        headers=_internal_headers(),
+        json={"user_id": user_id, "local_date": local_date},
+    )
+    return response.is_success

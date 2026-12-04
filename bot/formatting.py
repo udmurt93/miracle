@@ -1979,3 +1979,223 @@ def format_schedule(
     )
 
 
+
+
+# --- Уведомления о дедлайнах (Шаг 24.2a) ---
+
+NOTIFICATION_DIGEST_HEADER = "🔔 <b>Напоминание о заданиях</b>"
+NOTIFICATION_DIGEST_EMPTY_TEXT = "Актуальных заданий нет."
+NOTIFICATION_OVERDUE_HEADER = "🔴 <b>Просрочено:</b>"
+# Честная пометка, если сводка не влезла в лимит Telegram: лучше показать
+# меньше заданий и сказать об этом, чем уронить отправку.
+NOTIFICATION_DIGEST_TRUNCATED_TEXT = "… Остальные задания — в списке."
+
+# Заголовки корзин «за N дней»: эмодзи и подпись, дата подставляется отдельно.
+NOTIFICATION_BUCKET_LABELS: dict[int, tuple[str, str]] = {
+    0: ("🔥", "На сегодня"),
+    1: ("📅", "На завтра"),
+    2: ("📆", "Через 2 дня"),
+    3: ("📆", "Через 3 дня"),
+    7: ("🗓", "Через неделю"),
+}
+
+# Горизонты напоминаний на русском (порядок — как у бэкенда).
+NOTIFICATION_DAY_LABELS: dict[int, str] = {
+    0: "В день сдачи",
+    1: "За 1 день",
+    2: "За 2 дня",
+    3: "За 3 дня",
+    7: "За неделю",
+}
+NOTIFICATION_DAYS_EMPTY = "Не выбраны"
+
+NOTIFICATION_SETTINGS_HEADER = "🔔 <b>Настройки уведомлений</b>"
+NOTIFICATION_ENABLED_ON = "✅ Включены"
+NOTIFICATION_ENABLED_OFF = "🔕 Выключены"
+NOTIFICATION_OVERDUE_ON = "✅ Включены"
+NOTIFICATION_OVERDUE_OFF = "❌ Скрыты"
+NOTIFICATION_TIMEZONE_AUTO = "авто"
+NOTIFICATION_TIMEZONE_MANUAL = "вручную"
+
+# Часовой пояс: смещение в минутах от UTC. +180 = UTC+3 (МСК).
+TIMEZONE_MSK_OFFSET_MINUTES = 180
+# Основные пояса для подменю выбора (каждый час от UTC+0 до UTC+12).
+NOTIFICATION_TIMEZONE_OFFSETS = tuple(range(0, 13 * 60, 60))
+
+# Пресеты времени отправки в подменю «⏰ Время».
+NOTIFICATION_TIME_PRESETS = (
+    "08:00",
+    "09:00",
+    "12:00",
+    "18:00",
+    "19:00",
+    "20:00",
+    "21:00",
+    "22:00",
+)
+
+
+def format_timezone_label(offset_minutes: int) -> str:
+    """Смещение от UTC в понятную человеку подпись: `UTC+3 (МСК)`, `UTC+5:30`.
+
+    Дробные пояса (Индия, UTC+5:30) не теряют минуты. Нулевой пояс — `UTC+0`
+    без пометки, чтобы не выдумывать название.
+    """
+    try:
+        offset = int(offset_minutes)
+    except (TypeError, ValueError):
+        offset = 0
+    sign = "+" if offset >= 0 else "-"
+    hours, minutes = divmod(abs(offset), 60)
+    label = f"UTC{sign}{hours}"
+    if minutes:
+        label += f":{minutes:02d}"
+    if offset == TIMEZONE_MSK_OFFSET_MINUTES:
+        label += " (МСК)"
+    return label
+
+
+def _notification_item_line(item: dict, *, with_deadline: bool = False) -> str:
+    """Одна строка задания в сводке.
+
+    Предмет жирным (если есть), описание экранируется и обрезается: текст
+    пришёл от пользователя/LLM, HTML в нём сломал бы разметку Telegram.
+    """
+    subject = (item.get("subject") or "").strip()
+    description = _escape(
+        _truncate(item.get("description") or "", DESCRIPTION_TEXT_LIMIT)
+    )
+    if subject:
+        line = f"• <b>{_escape(subject)}</b>"
+        if description:
+            line += f" — {description}"
+    else:
+        line = f"• {description or NO_SUBJECT_LABEL}"
+
+    if item.get("is_personal"):
+        line += f" {PERSONAL_MARK_COMPACT}"
+    attachments_count = item.get("attachments_count") or 0
+    if attachments_count:
+        line += ATTACHMENT_MARK_TEMPLATE.format(count=attachments_count)
+    if with_deadline:
+        deadline = format_deadline(item.get("deadline"))
+        if deadline:
+            line += f" (срок {deadline})"
+    return line
+
+
+def _notification_bucket_header(bucket: dict) -> str:
+    """Заголовок корзины: `🔥 <b>На сегодня (04.12):</b>`."""
+    days_before = bucket.get("days_before")
+    emoji, title = NOTIFICATION_BUCKET_LABELS.get(
+        days_before, ("📆", f"Через {days_before} дн.")
+    )
+    date_text = format_deadline(bucket.get("target_date"))
+    if date_text:
+        return f"{emoji} <b>{title} ({date_text}):</b>"
+    return f"{emoji} <b>{title}:</b>"
+
+
+def format_notification_digest(due: dict) -> str:
+    """Готовая сводка для одного получателя (`DueNotificationOut`).
+
+    Просроченные идут первым блоком (они самые срочные), затем корзины «за N
+    дней» в том порядке, в котором их отдал бэкенд. Если текст не влезает в
+    лимит Telegram (4096), показываем меньше строк и честно подписываем это.
+    """
+    blocks: list[tuple[str, list[str]]] = []
+
+    overdue = list(due.get("overdue") or [])
+    if overdue:
+        blocks.append(
+            (
+                NOTIFICATION_OVERDUE_HEADER,
+                [
+                    _notification_item_line(item, with_deadline=True)
+                    for item in overdue
+                ],
+            )
+        )
+
+    for bucket in due.get("upcoming") or []:
+        items = list(bucket.get("items") or [])
+        if not items:
+            continue
+        blocks.append(
+            (
+                _notification_bucket_header(bucket),
+                [_notification_item_line(item) for item in items],
+            )
+        )
+
+    lines = [NOTIFICATION_DIGEST_HEADER]
+    if not blocks:
+        lines.append("")
+        lines.append(NOTIFICATION_DIGEST_EMPTY_TEXT)
+        return "\n".join(lines)
+
+    truncated = False
+    for header, item_lines in blocks:
+        section = ["", header, *item_lines]
+        if len("\n".join(lines + section)) <= TEXT_LIMIT:
+            lines.extend(section)
+            continue
+
+        # Блок не влезает целиком — добавляем столько строк, сколько можно,
+        # оставив место под пометку об урезании.
+        for line in section:
+            candidate = lines + [line, "", NOTIFICATION_DIGEST_TRUNCATED_TEXT]
+            if len("\n".join(candidate)) > TEXT_LIMIT:
+                break
+            lines.append(line)
+        truncated = True
+        break
+
+    if truncated:
+        lines.append("")
+        lines.append(NOTIFICATION_DIGEST_TRUNCATED_TEXT)
+
+    text = "\n".join(lines)
+    if len(text) > TEXT_LIMIT:  # pragma: no cover — страховка на границе
+        text = text[: TEXT_LIMIT - len(ELLIPSIS)] + ELLIPSIS
+    return text
+
+
+def _notification_days_text(days: list[int]) -> str:
+    """Горизонты на русском: «В день сдачи, За 1 день» или «Не выбраны»."""
+    if not days:
+        return NOTIFICATION_DAYS_EMPTY
+    return ", ".join(
+        NOTIFICATION_DAY_LABELS.get(day, f"За {day} дн.") for day in days
+    )
+
+
+def format_notification_settings(settings: dict) -> str:
+    """Экран настроек уведомлений: статус, время, горизонты, пояс."""
+    enabled = bool(settings.get("enabled"))
+    overdue = bool(settings.get("include_overdue"))
+    offset = settings.get("timezone_offset_minutes")
+    if not isinstance(offset, int):
+        offset = 0
+    tz_mode = (
+        NOTIFICATION_TIMEZONE_MANUAL
+        if settings.get("timezone_is_manual")
+        else NOTIFICATION_TIMEZONE_AUTO
+    )
+    notify_time = settings.get("notify_time") or "19:00"
+
+    lines = [
+        NOTIFICATION_SETTINGS_HEADER,
+        f"Статус: {NOTIFICATION_ENABLED_ON if enabled else NOTIFICATION_ENABLED_OFF}",
+        f"Время отправки: ⏰ {notify_time}",
+        f"Напоминания: {_notification_days_text(settings.get('days_before') or [])}",
+        (
+            "Просроченные: "
+            f"{NOTIFICATION_OVERDUE_ON if overdue else NOTIFICATION_OVERDUE_OFF}"
+        ),
+        (
+            f"Часовой пояс: {format_timezone_label(offset)} "
+            f"({tz_mode})"
+        ),
+    ]
+    return "\n".join(lines)

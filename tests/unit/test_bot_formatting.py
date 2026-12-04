@@ -1399,7 +1399,12 @@ def test_group_screen_shows_invite_and_member_roles() -> None:
     assert "Иван — 👑 владелец" in text
     assert "Пётр — ✏️ может добавлять ДЗ" in text
     assert "Аня — участник" in text
-    assert _buttons(keyboard) == ["grp:qr", "grp:settings", "grp:leave"]
+    assert _buttons(keyboard) == [
+        "grp:qr",
+        "notif:open",
+        "grp:settings",
+        "grp:leave",
+    ]
 
 
 def test_group_screen_member_has_no_settings_button() -> None:
@@ -1409,7 +1414,7 @@ def test_group_screen_member_has_no_settings_button() -> None:
         _status(is_owner=False, can_post=False), members, "miracle_bot"
     )
 
-    assert _buttons(keyboard) == ["grp:qr", "grp:leave"]
+    assert _buttons(keyboard) == ["grp:qr", "notif:open", "grp:leave"]
 
 
 def test_group_settings_lists_permissions_and_policy() -> None:

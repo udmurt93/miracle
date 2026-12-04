@@ -1170,3 +1170,104 @@ async def test_add_attachment_posts_payload_with_user_id(
         "file_type": "photo",
         "telegram_user_id": 555,
     }
+
+
+# --- Уведомления о дедлайнах (Шаг 24.2a) ---
+
+
+@pytest.mark.anyio
+async def test_get_notification_settings_sends_telegram_user_id(
+    fake_http: _Recorder,
+) -> None:
+    settings = {
+        "enabled": True,
+        "notify_time": "19:00",
+        "days_before": [1],
+        "include_overdue": True,
+        "timezone_offset_minutes": 180,
+        "timezone_is_manual": False,
+    }
+    fake_http.queue(_json_response(200, settings))
+
+    result = await api_client.get_notification_settings(telegram_user_id=555)
+
+    assert result == settings
+    call = fake_http.calls[0]
+    assert call["method"] == "GET"
+    assert call["url"] == "/notifications/settings"
+    assert call["kwargs"]["params"] == {"telegram_user_id": 555}
+
+
+@pytest.mark.anyio
+async def test_update_notification_settings_sends_fields_as_is(
+    fake_http: _Recorder,
+) -> None:
+    updated = {"enabled": False}
+    fake_http.queue(_json_response(200, updated))
+
+    result = await api_client.update_notification_settings(
+        telegram_user_id=555, fields={"enabled": False, "days_before": []}
+    )
+
+    assert result == updated
+    call = fake_http.calls[0]
+    assert call["method"] == "PATCH"
+    assert call["url"] == "/notifications/settings"
+    assert call["kwargs"]["params"] == {"telegram_user_id": 555}
+    # Поля уходят КАК ЕСТЬ, включая пустой список (это «снять все горизонты»).
+    assert call["kwargs"]["json"] == {"enabled": False, "days_before": []}
+
+
+@pytest.mark.anyio
+async def test_get_due_notifications_sends_secret_header_when_set(
+    fake_http: _Recorder, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(api_client.settings, "internal_api_secret", "s3cret")
+    due = [
+        {
+            "user_id": 1,
+            "telegram_user_id": 555,
+            "local_date": "2026-12-04",
+            "timezone_offset_minutes": 180,
+            "overdue": [],
+            "upcoming": [],
+        }
+    ]
+    fake_http.queue(_json_response(200, due))
+
+    result = await api_client.get_due_notifications()
+
+    assert result == due
+    call = fake_http.calls[0]
+    assert call["method"] == "GET"
+    assert call["url"] == "/notifications/due"
+    assert call["kwargs"]["headers"] == {"X-Internal-Secret": "s3cret"}
+
+
+@pytest.mark.anyio
+async def test_get_due_notifications_omits_secret_header_when_empty(
+    fake_http: _Recorder, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(api_client.settings, "internal_api_secret", "")
+    fake_http.queue(_json_response(200, []))
+
+    await api_client.get_due_notifications()
+
+    assert fake_http.calls[0]["kwargs"]["headers"] == {}
+
+
+@pytest.mark.anyio
+async def test_mark_notification_sent_posts_payload_and_secret(
+    fake_http: _Recorder, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(api_client.settings, "internal_api_secret", "s3cret")
+    fake_http.queue(httpx.Response(204))
+
+    result = await api_client.mark_notification_sent(1, "2026-12-04")
+
+    assert result is True
+    call = fake_http.calls[0]
+    assert call["method"] == "POST"
+    assert call["url"] == "/notifications/mark-sent"
+    assert call["kwargs"]["headers"] == {"X-Internal-Secret": "s3cret"}
+    assert call["kwargs"]["json"] == {"user_id": 1, "local_date": "2026-12-04"}

@@ -12,8 +12,10 @@ from bot.handlers import groups as groups_handlers
 from bot.handlers import homework as homework_handlers
 from bot.handlers import members as members_handlers
 from bot.handlers import menu as menu_handlers
+from bot.handlers import notifications as notifications_handlers
 from bot.handlers import schedule as schedule_handlers
 from bot.handlers import start as start_handlers
+from bot.scheduler import run_notification_scheduler
 
 logging.basicConfig(
     level=logging.INFO,
@@ -32,6 +34,9 @@ dp.include_router(errors_handlers.router)
 # сбрасывает любой FSM и открывает раздел, а не попадает в обработчик
 # состояния (например, в приём ДЗ).
 dp.include_router(menu_handlers.router)
+# Уведомления (Шаг 24.2a) идут сразу после меню: их FSM-шаг ручного ввода
+# времени должен обрабатываться раньше broad-хендлера текста ДЗ.
+dp.include_router(notifications_handlers.router)
 # Порядок важен: онбординг-команды перехватываются первыми, затем управление
 # группой, затем расписание, затем приём ДЗ (у него broad-хендлер свободного
 # текста).
@@ -53,9 +58,45 @@ BOT_COMMANDS = [
 ]
 
 
+# Фоновая задача рассылки сводок: одна на процесс, живёт между тиками.
+_notification_task: asyncio.Task | None = None
+
+
+async def start_notification_scheduler(bot: Bot) -> None:
+    """Запустить фоновый планировщик рассылки при старте поллинга.
+
+    Задача не ждётся: она бесконечная, а polling должен начаться сразу.
+    """
+    global _notification_task
+    interval = settings.notification_poll_interval_seconds
+    _notification_task = asyncio.create_task(
+        run_notification_scheduler(bot, api_client, interval)
+    )
+    logger.info("Notification scheduler started (interval=%s s)", interval)
+
+
+async def stop_notification_scheduler() -> None:
+    """Остановить фоновую задачу и дождаться её отмены."""
+    global _notification_task
+    task = _notification_task
+    _notification_task = None
+    if task is None:
+        return
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+
+
 async def setup_bot_commands(bot: Bot) -> None:
     """Опубликовать список команд бота — только для личных чатов."""
     await bot.set_my_commands(BOT_COMMANDS, scope=BotCommandScopeAllPrivateChats())
+
+
+# Фоновая рассылка сводок: старт вместе с поллингом, отмена при остановке.
+dp.startup.register(start_notification_scheduler)
+dp.shutdown.register(stop_notification_scheduler)
 
 
 async def main() -> None:

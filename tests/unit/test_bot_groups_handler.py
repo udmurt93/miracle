@@ -85,6 +85,7 @@ async def test_group_shows_invite_and_members_with_owner_buttons(
     # Настройки — только у владельца, выход есть у всех.
     assert _callbacks(last["reply_markup"]) == [
         "grp:qr",
+        "notif:open",
         "grp:settings",
         "grp:leave",
     ]
@@ -106,6 +107,7 @@ async def test_group_screen_for_member_has_no_settings_button(
 
     assert _callbacks(session_fake.sent[-1]["reply_markup"]) == [
         "grp:qr",
+        "notif:open",
         "grp:leave",
     ]
     # Право публикации у Петра не выдано — он обычный участник.
@@ -221,6 +223,7 @@ async def test_group_settings_back_returns_group_screen(
     assert "<b>Участники (2):</b>" in edit["text"]
     assert _callbacks(edit["reply_markup"]) == [
         "grp:qr",
+        "notif:open",
         "grp:settings",
         "grp:leave",
     ]

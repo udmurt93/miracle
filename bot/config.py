@@ -1,3 +1,4 @@
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -14,6 +15,15 @@ class Settings(BaseSettings):
     # Публичный https-адрес Mini App для inline-кнопки «Открыть приложение».
     # Пусто — кнопка не показывается (нужен https, Telegram не примет http).
     webapp_url: str = ""
+    # Внутренний секрет сервисных эндпоинтов рассылки уведомлений
+    # (`GET /notifications/due`, `POST /notifications/mark-sent`). Пусто —
+    # заголовок X-Internal-Secret не отправляется (проверка на бэкенде
+    # выключена). Должен совпадать с INTERNAL_API_SECRET бэкенда.
+    internal_api_secret: str = ""
+    # Период опроса бэкенда фоновым планировщиком рассылки сводок (Шаг 24.2a).
+    # Минимум 5 секунд: чаще опрашивать бессмысленно — окно догона у бэкенда
+    # часовое, а лишние запросы только нагружают сервис.
+    notification_poll_interval_seconds: int = Field(default=60, ge=5)
 
 
 settings = Settings()
