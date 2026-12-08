@@ -391,15 +391,44 @@ async def test_leave_confirmation_removes_menu(fake_bot, backend):
 
 
 @pytest.mark.anyio
-async def test_sections_are_stubs(fake_bot, backend):
+async def test_sections_route_to_real_handlers(fake_bot, backend, monkeypatch):
+    """Разделы больше не заглушки: диспетчер зовёт хэндлеры модулей."""
+    from vk_bot.handlers import homework as homework_module
+    from vk_bot.handlers import notifications as notifications_module
+    from vk_bot.handlers import schedule as schedule_module
+
+    called: list[str] = []
+
+    async def fake_homework(bot, event):
+        called.append("homework")
+
+    async def fake_schedule(bot, event):
+        called.append("schedule")
+
+    async def fake_notifications(bot, event):
+        called.append("notifications")
+
+    monkeypatch.setattr(homework_module, "handle_homework", fake_homework)
+    monkeypatch.setattr(schedule_module, "handle_schedule", fake_schedule)
+    monkeypatch.setattr(
+        notifications_module, "handle_notifications", fake_notifications
+    )
+
     await dispatch_message(fake_bot, message("/schedule"))
-    assert "следующем обновлении" in fake_bot.menus[-1]
-
-    await dispatch_message(fake_bot, message("/add"))
-    assert "следующем обновлении" in fake_bot.menus[-1]
-
+    await dispatch_message(fake_bot, message("/list"))
+    await dispatch_message(fake_bot, message("/notifications"))
+    await dispatch_callback(fake_bot, callback("section:homework"))
+    await dispatch_callback(fake_bot, callback("section:schedule"))
     await dispatch_callback(fake_bot, callback("section:notifications"))
-    assert "следующем обновлении" in fake_bot.menus[-1]
+
+    assert called == [
+        "schedule",
+        "homework",
+        "notifications",
+        "homework",
+        "schedule",
+        "notifications",
+    ]
 
 
 @pytest.mark.anyio

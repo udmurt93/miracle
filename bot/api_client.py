@@ -965,15 +965,22 @@ async def update_notification_settings(
     return response.json()
 
 
-async def get_due_notifications() -> list[dict]:
+async def get_due_notifications(
+    platform: Platform | None = None,
+) -> list[dict]:
     """GET /notifications/due — готовые сводки для планировщика.
 
     Сервисный эндпоинт: при заданном `INTERNAL_API_SECRET` уходит заголовок
     `X-Internal-Secret`.
+
+    `platform` (Шаг 27.4): `"vk"` — только VK-пользователи, `"telegram"` —
+    только Telegram. None сохраняет прежний контракт «все платформы».
     """
+    params = {"platform": platform} if platform is not None else None
     response = await _request(
         "GET",
         "/notifications/due",
+        params=params,
         headers=_internal_headers(),
     )
     return response.json()

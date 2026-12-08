@@ -1,13 +1,14 @@
 """Диспетчер VK-бота: сообщения и callback-нажатия.
 
 Порядок как у Telegram-бота: сначала команды и нижнее меню, затем активные
-FSM-состояния, затем заглушки разделов. Хэндлеры лежат по модулям — в Шаге
-27.4 достаточно заменить заглушки `homework`, `schedule`, `notifications`.
+FSM-состояния, затем медиа-шаги (фото/файлы), затем заглушки оставшихся
+разделов. Хэндлеры лежат по модулям — `homework`, `schedule`, `notifications`,
+`groups`, `start`.
 """
 
 from __future__ import annotations
 
-from vk_bot import formatting
+from vk_bot import formatting, media
 from vk_bot.handlers import groups, homework, notifications, schedule, start
 from vk_bot.keyboards import (
     BTN_ADD_HOMEWORK,
@@ -22,6 +23,10 @@ from vk_bot.keyboards import (
 _START_TEXTS = {"/start", "start", "начать"}
 _HELP_TEXTS = {"/help", "help", "помощь"}
 _CANCEL_TEXTS = {"/cancel", "cancel", "отмена"}
+_UNEXPECTED_MEDIA_TEXT = (
+    "Фото и файлы принимаются только во время добавления задания или импорта "
+    "расписания. Начните действие заново."
+)
 
 
 async def dispatch_message(bot, message) -> None:
@@ -59,13 +64,20 @@ async def dispatch_message(bot, message) -> None:
     if lowered == "/leave":
         await groups.handle_leave_command(bot, message)
         return
-    if lowered in ("/schedule",):
+    if lowered in ("/schedule", "/today"):
         await schedule.handle_schedule(bot, message)
+        return
+    if lowered in ("/import",):
+        await schedule.handle_import(bot, message)
         return
     if lowered in ("/notifications",):
         await notifications.handle_notifications(bot, message)
         return
-    if lowered in ("/list", "/search"):
+    if lowered == "/search" or lowered.startswith("/search "):
+        query = text[len("/search") :].strip()
+        await homework.handle_search(bot, message, query or None)
+        return
+    if lowered in ("/list",):
         await homework.handle_homework(bot, message)
         return
     if lowered in ("/add",):
@@ -86,9 +98,7 @@ async def dispatch_message(bot, message) -> None:
         elif text == BTN_NOTIFICATIONS:
             await notifications.handle_notifications(bot, message)
         else:  # BTN_SEARCH
-            await bot.send_main_menu(
-                message.peer_id, formatting.section_stub(BTN_SEARCH)
-            )
+            await homework.handle_search(bot, message)
         return
 
     # Активный FSM: любой не-командный текст — ввод текущего шага.
@@ -98,6 +108,21 @@ async def dispatch_message(bot, message) -> None:
         return
     if state == start.STATE_INVITE_CODE:
         await start.handle_invite_code(bot, message)
+        return
+
+    if media.has_attachment(message.raw):
+        if await homework.handle_state_media(bot, message):
+            return
+        if await schedule.handle_state_media(bot, message):
+            return
+        await bot.send_main_menu(message.peer_id, _UNEXPECTED_MEDIA_TEXT)
+        return
+
+    if await homework.handle_state_text(bot, message):
+        return
+    if await schedule.handle_state_text(bot, message):
+        return
+    if await notifications.handle_state_text(bot, message):
         return
 
     await bot.send_main_menu(message.peer_id, formatting.HELP_TEXT)
@@ -138,12 +163,23 @@ async def dispatch_callback(bot, callback) -> dict | None:
         return await groups.handle_settings_policy(bot, callback)
     if command == "settings:perm":
         return await groups.handle_settings_permission(bot, callback)
+
+    if command.startswith(("hw:", "add:")):
+        return await homework.handle_callback(bot, callback)
+    if command.startswith("sched:"):
+        return await schedule.handle_callback(bot, callback)
+    if command.startswith("notif:"):
+        return await notifications.handle_callback(bot, callback)
+
     if command == "section:homework":
-        return await _section_stub(bot, callback, BTN_HOMEWORK)
+        await homework.handle_homework(bot, callback)
+        return None
     if command == "section:schedule":
-        return await _section_stub(bot, callback, BTN_SCHEDULE)
+        await schedule.handle_schedule(bot, callback)
+        return None
     if command == "section:notifications":
-        return await _section_stub(bot, callback, BTN_NOTIFICATIONS)
+        await notifications.handle_notifications(bot, callback)
+        return None
 
     return None
 

@@ -8,14 +8,18 @@ Groups Long Poll. При SIGTERM/SIGINT цикл останавливается,
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import signal
 
+from bot import api_client
+from bot.config import settings
 from vk_bot.bot import VkBot
 from vk_bot.config import disabled_reason, load_vk_config
 from vk_bot.fsm import Fsm
 from vk_bot.longpoll import LongPoll
 from vk_bot.profiles import ProfileSync
+from vk_bot.scheduler import run_notification_scheduler
 from vk_bot.vk_api import VkApi
 
 logging.basicConfig(
@@ -58,9 +62,22 @@ async def main() -> None:
     _install_stop_handlers(stop)
 
     logger.info("Starting VK bot for group %s", config.group_id)
+    scheduler_task = asyncio.create_task(
+        run_notification_scheduler(
+            api,
+            api_client,
+            settings.notification_poll_interval_seconds,
+        )
+    )
     try:
         await longpoll.run(stop)
     finally:
+        # Планировщик живёт в том же процессе, что и Long Poll: по SIGTERM
+        # сначала останавливаем его, потом закрываем HTTP-клиенты.
+        scheduler_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await scheduler_task
+        await api_client.close_client()
         await api.close()
         logger.info("VK bot stopped")
 

@@ -87,6 +87,7 @@ def _to_homework_out(
     is_duplicate: bool = False,
     deadlines: dict[int, date | None] | None = None,
     can_edit: bool = False,
+    requester_id: int | None = None,
 ) -> HomeworkOut:
     """Собрать ответ API из модели.
 
@@ -129,6 +130,10 @@ def _to_homework_out(
         is_duplicate=is_duplicate,
         is_personal=item.personal_user_id is not None,
         can_edit=can_edit,
+        completed=bool(
+            requester_id is not None
+            and any(c.user_id == requester_id for c in item.completions)
+        ),
         attachments=_to_attachment_out(item.attachments),
     )
 
@@ -459,6 +464,7 @@ def confirm_homework_endpoint(
                 is_duplicate=True,
                 deadlines=deadlines,
                 can_edit=crud.can_edit_homework(session, user, group, existing),
+                requester_id=user.id,
             )
 
     parsed = ParsedHomework(
@@ -503,7 +509,9 @@ def confirm_homework_endpoint(
     deadlines = crud.resolve_homework_deadlines(
         session, group.id, [item], user_id=user.id
     )
-    return _to_homework_out(item, parsed, deadlines=deadlines, can_edit=True)
+    return _to_homework_out(
+        item, parsed, deadlines=deadlines, can_edit=True, requester_id=user.id
+    )
 
 
 @router.get("", response_model=list[HomeworkOut])
@@ -543,6 +551,7 @@ def list_homework_endpoint(
             item,
             deadlines=deadlines,
             can_edit=_can_edit_item(session, user, group, item),
+            requester_id=user.id,
         )
         for item in items
     ]
@@ -575,6 +584,7 @@ def search_homework_endpoint(
             item,
             deadlines=deadlines,
             can_edit=_can_edit_item(session, user, group, item),
+            requester_id=user.id,
         )
         for item in items
     ]
@@ -652,6 +662,7 @@ def get_homework_endpoint(
         item,
         deadlines=deadlines,
         can_edit=_can_edit_item(session, user, group, item),
+        requester_id=user.id,
     )
 
 
@@ -726,7 +737,9 @@ def update_homework_endpoint(
     deadlines = crud.resolve_homework_deadlines(
         session, group.id, [item], user_id=user.id
     )
-    return _to_homework_out(item, deadlines=deadlines, can_edit=True)
+    return _to_homework_out(
+        item, deadlines=deadlines, can_edit=True, requester_id=user.id
+    )
 
 
 @router.delete("/{homework_id}", status_code=204)

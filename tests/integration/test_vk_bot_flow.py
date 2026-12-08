@@ -8,18 +8,23 @@
 
 from __future__ import annotations
 
+import json
 from contextlib import asynccontextmanager
+from datetime import date, datetime, time, timedelta, timezone
 
 import httpx
 import pytest
 
 from backend.app.db import get_db
+from backend.app.llm.schemas import ParsedSchedule, ParsedScheduleSlot
 from backend.app.main import app
+from backend.app.routers import schedule as schedule_router
 from bot import api_client
 from vk_bot.bot import VkBot
 from vk_bot.fsm import Fsm
 from vk_bot.longpoll import VkCallback, VkMessage
 from vk_bot.profiles import ProfileSync
+from vk_bot.scheduler import process_due_notifications_once
 
 VK_USER = 8101
 TG_USER = 9101
@@ -34,6 +39,10 @@ class FakeVk:
         self.edits: list[dict] = []
         self.answers: list[dict] = []
         self.uploads: list[bytes] = []
+        self.documents: list[bytes] = []
+        self.downloaded: list[str] = []
+        # Что отдаёт download_bytes: тест подменяет на настоящий PNG/PDF.
+        self.download_payload: bytes = b"file-bytes"
 
     async def send_message(self, peer_id, text, keyboard=None, attachment=None):
         self.sent.append(
@@ -73,8 +82,13 @@ class FakeVk:
         self.uploads.append(file_bytes)
         return "photo1_2"
 
-    async def download_bytes(self, url: str) -> bytes:  # pragma: no cover
-        return b""
+    async def upload_document(self, file_bytes, **kwargs):
+        self.documents.append(file_bytes)
+        return "doc1_2"
+
+    async def download_bytes(self, url: str) -> bytes:
+        self.downloaded.append(url)
+        return self.download_payload
 
 
 @asynccontextmanager
@@ -113,12 +127,13 @@ def build_bot(vk: FakeVk) -> VkBot:
     )
 
 
-def user_message(text: str, user_id: int = VK_USER) -> VkMessage:
+def user_message(text: str, user_id: int = VK_USER, raw: dict | None = None) -> VkMessage:
     return VkMessage(
         user_id=user_id,
         peer_id=user_id,
         text=text,
         message_id=1,
+        raw=raw or {},
     )
 
 
@@ -342,3 +357,434 @@ async def test_telegram_group_can_see_vk_member(session_factory, monkeypatch):
     assert members.status_code == 200
     names = [item.get("first_name") for item in members.json()]
     assert "Ваня" in names
+
+# --- Шаг 27.4: задания, расписание и уведомления ---
+
+
+def _jpeg_bytes(size: tuple[int, int] = (40, 30)) -> bytes:
+    from io import BytesIO
+
+    from PIL import Image
+
+    buffer = BytesIO()
+    Image.new("RGB", size, (255, 255, 255)).save(buffer, format="JPEG")
+    return buffer.getvalue()
+
+
+def _photo_raw(url: str = "https://vk/photo", photo_id: int = 42) -> dict:
+    return {
+        "attachments": [
+            {
+                "type": "photo",
+                "photo": {
+                    "id": photo_id,
+                    "sizes": [
+                        {"width": 75, "height": 75, "url": f"{url}-small"},
+                        {"width": 1280, "height": 720, "url": url, "file_size": 512},
+                    ],
+                },
+            }
+        ]
+    }
+
+
+def _doc_raw(url: str = "https://vk/doc", doc_id: int = 7) -> dict:
+    return {
+        "attachments": [
+            {
+                "type": "doc",
+                "doc": {
+                    "id": doc_id,
+                    "title": "homework",
+                    "ext": "pdf",
+                    "url": url,
+                    "size": 256,
+                },
+            }
+        ]
+    }
+
+
+def _payloads(message: dict) -> list[dict]:
+    return [
+        json.loads(button["action"]["payload"])
+        for row in message["keyboard"]["buttons"]
+        for button in row
+    ]
+
+
+async def _create_vk_group(client, name: str = "11Ж") -> dict:
+    response = await client.post(
+        "/groups", json={"vk_user_id": VK_USER, "name": name}
+    )
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+@pytest.mark.anyio
+async def test_vk_homework_full_lifecycle_with_photo(session_factory, monkeypatch):
+    vk = FakeVk()
+    vk.download_payload = _jpeg_bytes()
+    bot = build_bot(vk)
+
+    async with backend_client(session_factory, monkeypatch) as client:
+        await _create_vk_group(client)
+
+        await bot.handle_message(user_message("/add"))
+        await bot.handle_callback(
+            user_callback("add:scope", payload={"scope": "group"})
+        )
+        await bot.handle_callback(user_callback("add:subject_manual"))
+        await bot.handle_message(user_message("Математика"))
+        await bot.handle_callback(user_callback("add:deadline_none"))
+        await bot.handle_message(user_message("Решить №5"))
+        await bot.handle_message(user_message("", raw=_photo_raw()))
+        await bot.handle_callback(user_callback("add:save"))
+
+        items = (
+            await client.get("/homework", params={"vk_user_id": VK_USER})
+        ).json()
+        assert len(items) == 1
+        item = items[0]
+        item_id = item["id"]
+        assert item["description"] == "Решить №5"
+        assert item["subject"] == "Математика"
+        assert len(item["attachments"]) == 1
+        assert item["attachments"][0]["file_type"] == "photo"
+
+        # Список: карточка открывается из кнопки задания.
+        await bot.handle_message(user_message("/list"))
+        card = next(
+            payload
+            for payload in _payloads(vk.sent[-1])
+            if payload["command"] == "hw:card"
+        )
+        assert card["id"] == item_id
+
+        await bot.handle_callback(user_callback("hw:card", payload=card))
+        assert "Решить №5" in vk.edits[-1]["text"]
+        assert "Математика" in vk.edits[-1]["text"]
+
+        # Скачивание вложения из бэкенда и загрузка обратно в VK как фото.
+        await bot.handle_callback(
+            user_callback("hw:files", payload={"id": item_id})
+        )
+        assert len(vk.uploads) == 1
+        assert vk.uploads[0].startswith(b"\xff\xd8\xff")
+        assert vk.sent[-1]["attachment"] == "photo1_2"
+
+        # Правка описания через FSM.
+        await bot.handle_callback(
+            user_callback("hw:edit", payload={"id": item_id})
+        )
+        await bot.handle_callback(
+            user_callback("hw:edit_description", payload={"id": item_id})
+        )
+        await bot.handle_message(user_message("Новое описание"))
+        updated = (
+            await client.get(
+                f"/homework/{item_id}", params={"vk_user_id": VK_USER}
+            )
+        ).json()
+        assert updated["description"] == "Новое описание"
+
+        # Отметка выполнения: новое поле completed одинаково для VK и TG.
+        await bot.handle_callback(
+            user_callback("hw:toggle", payload={"id": item_id})
+        )
+        assert vk.answers[-1]["event_data"]["type"] == "show_snackbar"
+        completed = (
+            await client.get(
+                f"/homework/{item_id}", params={"vk_user_id": VK_USER}
+            )
+        ).json()
+        assert completed["completed"] is True
+
+        # Удаление с подтверждением.
+        await bot.handle_callback(
+            user_callback("hw:delete", payload={"id": item_id})
+        )
+        assert "Удалить задание" in vk.edits[-1]["text"]
+        await bot.handle_callback(
+            user_callback("hw:delete_yes", payload={"id": item_id})
+        )
+        deleted = await client.get(
+            f"/homework/{item_id}", params={"vk_user_id": VK_USER}
+        )
+        assert deleted.status_code == 404
+
+
+@pytest.mark.anyio
+async def test_vk_member_adds_personal_homework_with_document(
+    session_factory, monkeypatch
+):
+    vk = FakeVk()
+    vk.download_payload = b"%PDF-1.4 test"
+    bot = build_bot(vk)
+
+    async with backend_client(session_factory, monkeypatch) as client:
+        created = await client.post(
+            "/groups", json={"telegram_user_id": TG_USER, "name": "11К"}
+        )
+        code = created.json()["invite_code"]
+        joined = await client.post(
+            "/groups/join",
+            json={"vk_user_id": VK_USER, "invite_code": code},
+        )
+        assert joined.status_code == 200
+
+        await bot.handle_message(user_message("/add"))
+        # Участник без права публикации видит только личный вариант.
+        commands = [payload["command"] for payload in _payloads(vk.sent[-1])]
+        assert "add:scope" in commands
+        assert all(
+            payload.get("scope") != "group"
+            for payload in _payloads(vk.sent[-1])
+            if payload["command"] == "add:scope"
+        )
+
+        # Попытка создать групповое задание отклоняется мягко.
+        result = await bot.handle_callback(
+            user_callback("add:scope", payload={"scope": "group"})
+        )
+        assert result is None
+        assert vk.answers[-1]["event_data"]["type"] == "show_snackbar"
+
+        await bot.handle_callback(
+            user_callback("add:scope", payload={"scope": "personal"})
+        )
+        await bot.handle_callback(user_callback("add:subject_manual"))
+        await bot.handle_message(user_message("-"))
+        await bot.handle_callback(user_callback("add:deadline_none"))
+        await bot.handle_message(user_message("Личный конспект"))
+        await bot.handle_message(user_message("", raw=_doc_raw()))
+        await bot.handle_callback(user_callback("add:save"))
+
+        items = (
+            await client.get("/homework", params={"vk_user_id": VK_USER})
+        ).json()
+        assert len(items) == 1
+        assert items[0]["is_personal"] is True
+        assert items[0]["subject"] is None
+        assert items[0]["attachments"][0]["file_type"] == "document"
+
+        # Документ скачивается и грузится в VK как doc, а не фото.
+        await bot.handle_callback(
+            user_callback("hw:files", payload={"id": items[0]["id"]})
+        )
+        assert vk.documents == [b"%PDF-1.4 test"]
+        assert vk.uploads == []
+
+
+@pytest.mark.anyio
+async def test_vk_and_telegram_share_homework_and_completion(
+    session_factory, monkeypatch
+):
+    vk = FakeVk()
+    bot = build_bot(vk)
+
+    async with backend_client(session_factory, monkeypatch) as client:
+        created = await client.post(
+            "/groups", json={"telegram_user_id": TG_USER, "name": "11Л"}
+        )
+        code = created.json()["invite_code"]
+        await client.post(
+            "/groups/join",
+            json={"vk_user_id": VK_USER, "invite_code": code},
+        )
+        saved = await client.post(
+            "/homework",
+            json={
+                "telegram_user_id": TG_USER,
+                "raw_text": "Физика: параграф 12",
+                "subject": "Физика",
+                "description": "Параграф 12",
+                "deadline": None,
+                "scope": "group",
+            },
+        )
+        assert saved.status_code == 200, saved.text
+        item_id = saved.json()["id"]
+
+        await bot.handle_message(user_message("/list"))
+        assert "Параграф 12" in vk.sent[-1]["text"]
+
+        await bot.handle_callback(
+            user_callback("hw:toggle", payload={"id": item_id})
+        )
+
+        vk_view = (
+            await client.get(
+                f"/homework/{item_id}", params={"vk_user_id": VK_USER}
+            )
+        ).json()
+        tg_view = (
+            await client.get(
+                f"/homework/{item_id}", params={"telegram_user_id": TG_USER}
+            )
+        ).json()
+
+    assert vk_view["completed"] is True
+    assert tg_view["completed"] is False
+    # Legacy-поле содержит только Telegram id: VK не ломает контракт.
+    assert vk_view["completed_by"] == tg_view["completed_by"] == []
+
+
+@pytest.mark.anyio
+async def test_vk_schedule_view_and_multi_file_import(session_factory, monkeypatch):
+    vk = FakeVk()
+    vk.download_payload = _jpeg_bytes()
+    bot = build_bot(vk)
+
+    async with backend_client(session_factory, monkeypatch) as client:
+        await _create_vk_group(client, "11М")
+        today = date.today()
+        added = await api_client.add_schedule_entry(
+            VK_USER,
+            today.weekday(),
+            "Физика",
+            scope="group",
+            lesson_number=2,
+            lesson_time="10:00",
+            room="204",
+            teacher="Иванов",
+            platform="vk",
+        )
+        assert added["subject"] == "Физика"
+
+        await bot.handle_message(user_message("/schedule"))
+        text = vk.sent[-1]["text"]
+        assert "Физика" in text
+        assert "10:00" in text
+        assert "каб. 204" in text
+        assert "Иванов" in text
+
+        await bot.handle_callback(user_callback("sched:import"))
+        await bot.handle_callback(
+            user_callback("sched:import_scope", payload={"scope": "group"})
+        )
+        await bot.handle_message(
+            user_message("", raw=_photo_raw("https://vk/p1", 1))
+        )
+        await bot.handle_message(
+            user_message("", raw=_photo_raw("https://vk/p2", 2))
+        )
+        assert len(vk.downloaded) == 2
+
+        seen: dict = {}
+
+        def fake_parser(**kwargs):
+            seen.update(kwargs)
+            return ParsedSchedule(
+                slots=[
+                    ParsedScheduleSlot(
+                        weekday=2, subject="Химия", week_type="every"
+                    )
+                ]
+            )
+
+        monkeypatch.setattr(
+            schedule_router, "parse_schedule_sources", fake_parser
+        )
+
+        await bot.handle_callback(user_callback("sched:recognize"))
+        assert len(seen["images"]) == 2
+        assert "Химия" in vk.edits[-1]["text"]
+
+        await bot.handle_callback(
+            user_callback("sched:confirm", payload={"mode": "append"})
+        )
+        entries = await api_client.list_schedule(
+            VK_USER, scope="group", platform="vk"
+        )
+        assert any(entry["subject"] == "Химия" for entry in entries)
+        assert "Химия" in vk.edits[-1]["text"]
+
+
+@pytest.mark.anyio
+async def test_vk_notification_settings_and_scheduler_delivery(
+    session_factory, monkeypatch
+):
+    vk = FakeVk()
+    bot = build_bot(vk)
+
+    async with backend_client(session_factory, monkeypatch) as client:
+        await _create_vk_group(client, "11Н")
+
+        # Экран настроек: переключение, дни, время и часовой пояс.
+        await bot.handle_message(user_message("/notifications"))
+        assert "Настройки уведомлений" in vk.sent[-1]["text"]
+
+        await bot.handle_callback(user_callback("notif:toggle"))
+        settings = await api_client.get_notification_settings(
+            VK_USER, platform="vk"
+        )
+        assert settings["enabled"] is False
+
+        await bot.handle_callback(user_callback("notif:toggle"))
+        await bot.handle_callback(
+            user_callback("notif:day", payload={"day": 2})
+        )
+        updated = await api_client.get_notification_settings(
+            VK_USER, platform="vk"
+        )
+        assert 2 in updated["days_before"]
+
+        await bot.handle_callback(
+            user_callback("notif:time_set", payload={"time": "08:00"})
+        )
+        updated = await api_client.get_notification_settings(
+            VK_USER, platform="vk"
+        )
+        assert updated["notify_time"] == "08:00"
+
+        await bot.handle_callback(
+            user_callback("notif:tz_set", payload={"minutes": 180})
+        )
+        updated = await api_client.get_notification_settings(
+            VK_USER, platform="vk"
+        )
+        assert updated["timezone_offset_minutes"] == 180
+        assert updated["timezone_is_manual"] is True
+
+        # Готовим сводку на сейчас: окно в 60 минут после notify_time.
+        now = datetime.now(timezone.utc)
+        trigger_time = (now - timedelta(minutes=1)).strftime("%H:%M")
+        await api_client.update_notification_settings(
+            VK_USER,
+            {
+                "enabled": True,
+                "notify_time": trigger_time,
+                "days_before": [1],
+                "include_overdue": False,
+                "timezone_offset_minutes": 0,
+                "timezone_is_manual": True,
+            },
+            platform="vk",
+        )
+        deadline = now.date() + timedelta(days=1)
+        await api_client.save_homework(
+            VK_USER,
+            "Математика: №5",
+            "Математика",
+            "№5",
+            deadline.isoformat(),
+            scope="group",
+            platform="vk",
+        )
+
+        sent_before = len(vk.sent)
+        delivered = await process_due_notifications_once(vk, api_client)
+
+        assert delivered == 1
+        assert len(vk.sent) == sent_before + 1
+        digest = vk.sent[-1]
+        assert digest["peer_id"] == VK_USER
+        assert "№5" in digest["text"]
+        assert "Напоминание о заданиях" in digest["text"]
+        assert digest["keyboard"] is not None
+
+        # Повторный тик не дублирует сводку: отметка сохранена на бэкенде.
+        repeated = await process_due_notifications_once(vk, api_client)
+        assert repeated == 0
+        assert len(vk.sent) == sent_before + 1

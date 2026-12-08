@@ -216,6 +216,651 @@ def vk_invite_link(vk_app_id: int | None, invite_code: str) -> str:
     return f"https://vk.com/app{vk_app_id}#join_{code}"
 
 
+# --- Шаг 27.4: задания, расписание и уведомления ---
+#
+# VK разрешает не больше 10 кнопок и 6 рядов. Поэтому длинные списки режем
+# на страницы, а действия задания живут в его карточке, а не в каждой строке
+# списка: иначе уже четыре задания упираются в лимит.
+
+HOMEWORK_PAGE_SIZE = 4
+SCHEDULE_PAGE_SIZE = 8
+SUBJECT_PAGE_SIZE = 6
+TIMEZONE_PAGE_SIZE = 6
+
+HOMEWORK_SCOPE_ALL = "all"
+HOMEWORK_SCOPE_GROUP = "group"
+HOMEWORK_SCOPE_PERSONAL = "personal"
+HOMEWORK_SCOPES = (
+    HOMEWORK_SCOPE_ALL,
+    HOMEWORK_SCOPE_GROUP,
+    HOMEWORK_SCOPE_PERSONAL,
+)
+HOMEWORK_SCOPE_LABELS = {
+    HOMEWORK_SCOPE_ALL: "📚 Все",
+    HOMEWORK_SCOPE_GROUP: "👥 Групповые",
+    HOMEWORK_SCOPE_PERSONAL: "👤 Личные",
+}
+HOMEWORK_SCOPE_NEXT = {
+    HOMEWORK_SCOPE_ALL: HOMEWORK_SCOPE_GROUP,
+    HOMEWORK_SCOPE_GROUP: HOMEWORK_SCOPE_PERSONAL,
+    HOMEWORK_SCOPE_PERSONAL: HOMEWORK_SCOPE_ALL,
+}
+
+SCHEDULE_SCOPE_EFFECTIVE = "effective"
+SCHEDULE_SCOPE_GROUP = "group"
+SCHEDULE_SCOPE_PERSONAL = "personal"
+SCHEDULE_SCOPE_LABELS = {
+    SCHEDULE_SCOPE_EFFECTIVE: "🔄 Действующее",
+    SCHEDULE_SCOPE_GROUP: "👥 Общее",
+    SCHEDULE_SCOPE_PERSONAL: "👤 Личное",
+}
+SCHEDULE_SCOPE_NEXT = {
+    SCHEDULE_SCOPE_EFFECTIVE: SCHEDULE_SCOPE_GROUP,
+    SCHEDULE_SCOPE_GROUP: SCHEDULE_SCOPE_PERSONAL,
+    SCHEDULE_SCOPE_PERSONAL: SCHEDULE_SCOPE_EFFECTIVE,
+}
+
+NOTIF_DAYS_BEFORE = (0, 1, 2, 3, 7)
+NOTIF_DAY_LABELS = {
+    0: "В день сдачи",
+    1: "За 1 день",
+    2: "За 2 дня",
+    3: "За 3 дня",
+    7: "За неделю",
+}
+NOTIF_TIME_PRESETS = (
+    "08:00",
+    "09:00",
+    "12:00",
+    "18:00",
+    "19:00",
+    "20:00",
+    "21:00",
+    "22:00",
+)
+# Основные пояса: каждый час от UTC+0 до UTC+12 (как в Telegram-боте).
+NOTIFICATION_TIMEZONE_OFFSETS = tuple(range(0, 13 * 60, 60))
+
+
+def _short(text: object, limit: int) -> str:
+    """Короткая подпись кнопки без переносов строк."""
+    value = " ".join(str(text or "").split())
+    if len(value) <= limit:
+        return value
+    return value[: limit - 1].rstrip() + "…"
+
+
+def _is_completed(item: dict, user_id: int) -> bool:
+    """Отметка выполнения: новый флаг бэкенда или legacy completed_by."""
+    completed = item.get("completed")
+    if isinstance(completed, bool):
+        return completed
+    return user_id in (item.get("completed_by") or [])
+
+
+def _page_count(total: int, per_page: int) -> int:
+    return max(1, (total + per_page - 1) // per_page)
+
+
+def _page_slice(items: list, page: int, per_page: int) -> tuple[list, int, int]:
+    pages = _page_count(len(items), per_page)
+    page = max(0, min(page, pages - 1))
+    start = page * per_page
+    return items[start : start + per_page], page, pages
+
+
+def _nav_row(command: str, page: int, pages: int, **extra) -> list[dict]:
+    """Ряд «◀ / ▶» для длинного списка (стрелки влезают в лимит)."""
+    return [
+        callback_button("◀", command, page=max(0, page - 1), **extra),
+        callback_button("▶", command, page=min(pages - 1, page + 1), **extra),
+    ]
+
+
+def empty_inline_keyboard() -> dict:
+    """Пустая inline-клавиатура: убрать кнопки под сообщением."""
+    return keyboard([], inline=True)
+
+
+def homework_list_keyboard(
+    items: list[dict],
+    *,
+    user_id: int,
+    page: int = 0,
+    include_archived: bool = False,
+    scope: str = HOMEWORK_SCOPE_ALL,
+) -> dict:
+    """Список заданий: 4 строки-задания + фильтры + навигация (6 рядов)."""
+    if scope not in HOMEWORK_SCOPES:
+        scope = HOMEWORK_SCOPE_ALL
+    visible, page, pages = _page_slice(items, page, HOMEWORK_PAGE_SIZE)
+    archive_flag = 1 if include_archived else 0
+    rows: list[list[dict]] = []
+
+    start = page * HOMEWORK_PAGE_SIZE
+    for offset, item in enumerate(visible, start=1):
+        completed = _is_completed(item, user_id)
+        marker = "✅" if completed else "📋"
+        label = _short(item.get("description") or "Без описания", 30)
+        rows.append(
+            [
+                callback_button(
+                    f"{marker} {start + offset}. {label}",
+                    "hw:card",
+                    id=int(item["id"]),
+                    archive=archive_flag,
+                    scope=scope,
+                    page=page,
+                )
+            ]
+        )
+
+    rows.append(
+        [
+            callback_button(
+                "📋 Актуальные" if include_archived else "🗄 Архив",
+                "hw:list",
+                archive=0 if include_archived else 1,
+                scope=scope,
+                page=0,
+            ),
+            callback_button(
+                HOMEWORK_SCOPE_LABELS[scope],
+                "hw:list",
+                archive=archive_flag,
+                scope=HOMEWORK_SCOPE_NEXT[scope],
+                page=0,
+            ),
+        ]
+    )
+    last_row = [callback_button("➕ Добавить", "add:start")]
+    if pages > 1:
+        last_row.extend(
+            [
+                callback_button(
+                    "◀",
+                    "hw:list",
+                    archive=archive_flag,
+                    scope=scope,
+                    page=max(0, page - 1),
+                ),
+                callback_button(
+                    "▶",
+                    "hw:list",
+                    archive=archive_flag,
+                    scope=scope,
+                    page=min(pages - 1, page + 1),
+                ),
+            ]
+        )
+    rows.append(last_row)
+    return keyboard(rows, inline=True)
+
+
+def homework_card_keyboard(
+    item: dict,
+    *,
+    user_id: int,
+    archive: int = 0,
+    scope: str = HOMEWORK_SCOPE_ALL,
+    page: int = 0,
+) -> dict:
+    """Карточка задания: отметка, файлы, правка/удаление, назад."""
+    completed = _is_completed(item, user_id)
+    item_id = int(item["id"])
+    rows: list[list[dict]] = [
+        [
+            callback_button(
+                "↩️ Снять отметку" if completed else "✅ Отметить выполненным",
+                "hw:toggle",
+                id=item_id,
+                archive=archive,
+                scope=scope,
+                page=page,
+            )
+        ]
+    ]
+    attachments = item.get("attachments") or []
+    if attachments:
+        rows.append(
+            [
+                callback_button(
+                    f"📎 Файлы ({len(attachments)})",
+                    "hw:files",
+                    id=item_id,
+                )
+            ]
+        )
+    if item.get("can_edit"):
+        rows.append(
+            [
+                callback_button("✏️ Изменить", "hw:edit", id=item_id),
+                callback_button("🗑 Удалить", "hw:delete", id=item_id),
+            ]
+        )
+    rows.append(
+        [
+            callback_button(
+                "◀ К списку",
+                "hw:list",
+                archive=archive,
+                scope=scope,
+                page=page,
+            )
+        ]
+    )
+    return keyboard(rows, inline=True)
+
+
+def homework_edit_keyboard(item: dict) -> dict:
+    """Меню правки задания: предмет, описание, срок, вложения, назад."""
+    item_id = int(item["id"])
+    return keyboard(
+        [
+            [
+                callback_button("📚 Предмет", "hw:edit_subject", id=item_id),
+                callback_button("📝 Описание", "hw:edit_description", id=item_id),
+            ],
+            [
+                callback_button("📅 Срок", "hw:edit_deadline", id=item_id),
+                callback_button(
+                    f"📎 Вложения ({len(item.get('attachments') or [])})",
+                    "hw:edit_attachments",
+                    id=item_id,
+                ),
+            ],
+            [
+                callback_button("🗑 Удалить", "hw:delete", id=item_id),
+                callback_button("◀ Назад", "hw:edit_back", id=item_id),
+            ],
+        ],
+        inline=True,
+    )
+
+
+def homework_deadline_keyboard(item: dict, *, has_schedule_date: bool = False) -> dict:
+    """Способы задать срок задания."""
+    item_id = int(item["id"])
+    rows: list[list[dict]] = []
+    if has_schedule_date:
+        rows.append(
+            [
+                callback_button(
+                    "📆 По расписанию",
+                    "hw:edit_deadline_sched",
+                    id=item_id,
+                )
+            ]
+        )
+    rows.append(
+        [
+            callback_button(
+                "✏️ Ввести дату", "hw:edit_deadline_input", id=item_id
+            )
+        ]
+    )
+    rows.append(
+        [callback_button("🚫 Без срока", "hw:edit_deadline_none", id=item_id)]
+    )
+    rows.append(
+        [callback_button("◀ Назад", "hw:edit_back", id=item_id)]
+    )
+    return keyboard(rows, inline=True)
+
+
+def homework_attachments_keyboard(item: dict) -> dict:
+    """Экран вложений: по две кнопки удаления в ряд + добавить/назад."""
+    item_id = int(item["id"])
+    attachments = list(item.get("attachments") or [])
+    buttons = [
+        callback_button(
+            f"❌ {_short(attachment.get('mime_type') or 'файл', 18)}",
+            "hw:att_delete",
+            id=item_id,
+            att=int(attachment["id"]),
+        )
+        for attachment in attachments
+    ]
+    rows = [buttons[index : index + 2] for index in range(0, len(buttons), 2)]
+    rows.append(
+        [callback_button("➕ Добавить файл", "hw:att_add", id=item_id)]
+    )
+    rows.append(
+        [callback_button("◀ Назад", "hw:edit_back", id=item_id)]
+    )
+    return keyboard(rows, inline=True)
+
+
+def homework_delete_keyboard(item_id: int) -> dict:
+    """Подтверждение удаления: необратимо, поэтому явный выбор."""
+    return keyboard(
+        [
+            [
+                callback_button(
+                    "🗑 Да, удалить", "hw:delete_yes", id=int(item_id)
+                ),
+                callback_button("❌ Отмена", "hw:delete_no", id=int(item_id)),
+            ]
+        ],
+        inline=True,
+    )
+
+
+def add_scope_keyboard(can_post: bool) -> dict:
+    """Кому добавить задание: группе (если есть право) или только себе."""
+    rows: list[list[dict]] = []
+    if can_post:
+        rows.append(
+            [callback_button("👥 Для группы", "add:scope", scope="group")]
+        )
+    rows.append(
+        [callback_button("👤 Только для себя", "add:scope", scope="personal")]
+    )
+    rows.append([callback_button("❌ Отмена", "add:cancel")])
+    return keyboard(rows, inline=True)
+
+
+def add_subject_keyboard(subjects: list[str], page: int = 0) -> dict:
+    """Предмет из расписания (по 2 в ряд) + ручной ввод + отмена.
+
+    В payload едет индекс, а не название: лимит payload VK — 255 байт, а
+    предмет может быть длинным.
+    """
+    visible, page, pages = _page_slice(
+        list(range(len(subjects))), page, SUBJECT_PAGE_SIZE
+    )
+    rows: list[list[dict]] = []
+    for offset in range(0, len(visible), 2):
+        chunk = visible[offset : offset + 2]
+        rows.append(
+            [
+                callback_button(
+                    _short(subjects[index], 28),
+                    "add:subject",
+                    index=index,
+                )
+                for index in chunk
+            ]
+        )
+    if pages > 1:
+        rows.append(_nav_row("add:subject_page", page, pages))
+    rows.append(
+        [callback_button("✏️ Ввести вручную", "add:subject_manual")]
+    )
+    rows.append([callback_button("❌ Отмена", "add:cancel")])
+    return keyboard(rows, inline=True)
+
+
+def add_deadline_keyboard(
+    *, schedule_date: str | None = None
+) -> dict:
+    """Срок нового задания: ближайшая пара, ручная дата или без срока."""
+    rows: list[list[dict]] = []
+    if schedule_date:
+        rows.append(
+            [
+                callback_button(
+                    f"📅 Ближайшая пара ({schedule_date})",
+                    "add:deadline_sched",
+                )
+            ]
+        )
+    rows.append(
+        [callback_button("✏️ Ввести дату", "add:deadline_input")]
+    )
+    rows.append([callback_button("🚫 Без срока", "add:deadline_none")])
+    rows.append([callback_button("❌ Отмена", "add:cancel")])
+    return keyboard(rows, inline=True)
+
+
+def add_save_keyboard() -> dict:
+    """Шаг вложений: сохранить задание или отменить."""
+    return keyboard(
+        [
+            [callback_button("✅ Сохранить", "add:save")],
+            [callback_button("❌ Отмена", "add:cancel")],
+        ],
+        inline=True,
+    )
+
+
+def schedule_view_keyboard(
+    *,
+    active: str = "today",
+    scope: str = SCHEDULE_SCOPE_EFFECTIVE,
+    page: int = 0,
+    total_pages: int = 1,
+) -> dict:
+    """Экран расписания: день/неделя, область, импорт и страницы."""
+    if scope not in SCHEDULE_SCOPE_LABELS:
+        scope = SCHEDULE_SCOPE_EFFECTIVE
+
+    def view_label(value: str, label: str) -> str:
+        return f"▶ {label}" if active == value else label
+
+    rows: list[list[dict]] = [
+        [
+            callback_button(
+                view_label("today", "Сегодня"),
+                "sched:view",
+                view="today",
+                scope=scope,
+                page=0,
+            ),
+            callback_button(
+                view_label("tomorrow", "Завтра"),
+                "sched:view",
+                view="tomorrow",
+                scope=scope,
+                page=0,
+            ),
+            callback_button(
+                view_label("week", "Неделя"),
+                "sched:view",
+                view="week",
+                scope=scope,
+                page=0,
+            ),
+        ],
+        [
+            callback_button(
+                SCHEDULE_SCOPE_LABELS[scope],
+                "sched:scope",
+                view=active,
+                scope=SCHEDULE_SCOPE_NEXT[scope],
+                page=0,
+            )
+        ],
+        [
+            callback_button(
+                "🤖 Импорт из файлов", "sched:import"
+            )
+        ],
+    ]
+    if total_pages > 1:
+        rows.append(
+            _nav_row(
+                "sched:page",
+                page,
+                total_pages,
+                view=active,
+                scope=scope,
+            )
+        )
+    return keyboard(rows, inline=True)
+
+
+def schedule_import_scope_keyboard(can_edit_group: bool) -> dict:
+    """Область импорта: общее расписание (владельцу) или личное."""
+    rows: list[list[dict]] = []
+    if can_edit_group:
+        rows.append(
+            [callback_button("👥 Общее", "sched:import_scope", scope="group")]
+        )
+    rows.append(
+        [callback_button("👤 Личное", "sched:import_scope", scope="personal")]
+    )
+    rows.append([callback_button("❌ Отмена", "sched:cancel")])
+    return keyboard(rows, inline=True)
+
+
+def schedule_import_files_keyboard() -> dict:
+    """Сбор файлов импорта: распознать или отменить."""
+    return keyboard(
+        [
+            [callback_button("🤖 Распознать", "sched:recognize")],
+            [callback_button("❌ Отмена", "sched:cancel")],
+        ],
+        inline=True,
+    )
+
+
+def schedule_draft_keyboard() -> dict:
+    """Предпросмотр импорта: дополнить, заменить или отменить."""
+    return keyboard(
+        [
+            [
+                callback_button(
+                    "✅ Дополнить", "sched:confirm", mode="append"
+                ),
+                callback_button(
+                    "♻️ Заменить", "sched:confirm", mode="replace"
+                ),
+            ],
+            [callback_button("❌ Отмена", "sched:cancel")],
+        ],
+        inline=True,
+    )
+
+
+def notification_settings_keyboard(settings: dict) -> dict:
+    """Настройки уведомлений: 6 рядов, 9 кнопок — ровно в лимите VK."""
+    enabled = bool(settings.get("enabled"))
+    overdue = bool(settings.get("include_overdue"))
+    days = set(settings.get("days_before") or [])
+    notify_time = settings.get("notify_time") or "19:00"
+    offset = settings.get("timezone_offset_minutes")
+    if not isinstance(offset, int):
+        offset = 0
+
+    def day_button(day: int) -> dict:
+        mark = "✅" if day in days else "⬜"
+        label = NOTIF_DAY_LABELS.get(day, f"За {day} дн.")
+        return callback_button(f"{mark} {label}", "notif:day", day=day)
+
+    return keyboard(
+        [
+            [
+                callback_button(
+                    "🔔 Уведомления: Вкл"
+                    if enabled
+                    else "🔕 Уведомления: Выкл",
+                    "notif:toggle",
+                )
+            ],
+            [
+                callback_button(
+                    "🔴 Просроченные: Вкл"
+                    if overdue
+                    else "⚪ Просроченные: Выкл",
+                    "notif:overdue",
+                )
+            ],
+            [
+                callback_button(
+                    f"⏰ Время: {notify_time}", "notif:time"
+                )
+            ],
+            [day_button(day) for day in NOTIF_DAYS_BEFORE[:3]],
+            [day_button(day) for day in NOTIF_DAYS_BEFORE[3:]],
+            [
+                callback_button(
+                    f"🌍 Пояс: {format_timezone_label(offset)}",
+                    "notif:tz",
+                    page=0,
+                )
+            ],
+        ],
+        inline=True,
+    )
+
+
+def format_timezone_label(offset_minutes: int) -> str:
+    """Смещение от UTC: `UTC+3 (МСК)`, `UTC+5:30`."""
+    try:
+        offset = int(offset_minutes)
+    except (TypeError, ValueError):
+        offset = 0
+    sign = "+" if offset >= 0 else "-"
+    hours, minutes = divmod(abs(offset), 60)
+    label = f"UTC{sign}{hours}"
+    if minutes:
+        label += f":{minutes:02d}"
+    if offset == 180:
+        label += " (МСК)"
+    return label
+
+
+def notification_time_keyboard() -> dict:
+    """Пресеты времени (8) + ручной ввод + назад: 10 кнопок, 4 ряда."""
+    rows: list[list[dict]] = []
+    for index in range(0, len(NOTIF_TIME_PRESETS), 4):
+        rows.append(
+            [
+                callback_button(preset, "notif:time_set", time=preset)
+                for preset in NOTIF_TIME_PRESETS[index : index + 4]
+            ]
+        )
+    rows.append(
+        [callback_button("✏️ Ввести вручную", "notif:time_custom")]
+    )
+    rows.append([callback_button("◀ Назад", "notif:open")])
+    return keyboard(rows, inline=True)
+
+
+def notification_time_cancel_keyboard() -> dict:
+    """Отмена ручного ввода времени."""
+    return keyboard(
+        [[callback_button("❌ Отмена", "notif:time")]],
+        inline=True,
+    )
+
+
+def notification_timezone_keyboard(page: int = 0) -> dict:
+    """Часовые пояса по 6 на страницу: 9 кнопок, 5 рядов."""
+    values, page, pages = _page_slice(
+        list(NOTIFICATION_TIMEZONE_OFFSETS), page, TIMEZONE_PAGE_SIZE
+    )
+    rows: list[list[dict]] = [
+        [
+            callback_button(
+                format_timezone_label(minutes),
+                "notif:tz_set",
+                minutes=minutes,
+            )
+            for minutes in values[index : index + 2]
+        ]
+        for index in range(0, len(values), 2)
+    ]
+    if pages > 1:
+        rows.append(_nav_row("notif:tz_page", page, pages))
+    rows.append([callback_button("◀ Назад", "notif:open")])
+    return keyboard(rows, inline=True)
+
+
+def notification_digest_keyboard() -> dict:
+    """Кнопки под сводкой: открыть задания или настройки."""
+    return keyboard(
+        [
+            [
+                callback_button("📋 Открыть задания", "hw:list", archive=0, scope="all", page=0),
+                callback_button("🔔 Настройки", "notif:open"),
+            ]
+        ],
+        inline=True,
+    )
+
+
 __all__ = [
     "BTN_ADD_HOMEWORK",
     "BTN_APP",
@@ -224,22 +869,62 @@ __all__ = [
     "BTN_NOTIFICATIONS",
     "BTN_SCHEDULE",
     "BTN_SEARCH",
+    "HOMEWORK_PAGE_SIZE",
+    "HOMEWORK_SCOPES",
+    "HOMEWORK_SCOPE_ALL",
+    "HOMEWORK_SCOPE_GROUP",
+    "HOMEWORK_SCOPE_LABELS",
+    "HOMEWORK_SCOPE_NEXT",
+    "HOMEWORK_SCOPE_PERSONAL",
     "MAIN_MENU_BUTTONS",
     "MAX_INLINE_BUTTONS",
     "MAX_INLINE_ROWS",
     "MAX_MEMBER_BUTTONS",
+    "NOTIF_DAY_LABELS",
+    "NOTIF_DAYS_BEFORE",
+    "NOTIF_TIME_PRESETS",
+    "NOTIFICATION_TIMEZONE_OFFSETS",
     "PERMISSION_BUTTONS_PER_ROW",
     "POLICY_EVERYONE",
     "POLICY_OWNER_ONLY",
+    "SCHEDULE_PAGE_SIZE",
+    "SCHEDULE_SCOPE_EFFECTIVE",
+    "SCHEDULE_SCOPE_GROUP",
+    "SCHEDULE_SCOPE_LABELS",
+    "SCHEDULE_SCOPE_NEXT",
+    "SCHEDULE_SCOPE_PERSONAL",
+    "SUBJECT_PAGE_SIZE",
+    "TIMEZONE_PAGE_SIZE",
+    "add_deadline_keyboard",
+    "add_save_keyboard",
+    "add_scope_keyboard",
+    "add_subject_keyboard",
     "callback_button",
     "cancel_keyboard",
+    "empty_inline_keyboard",
     "empty_keyboard",
+    "format_timezone_label",
     "group_screen_keyboard",
+    "homework_attachments_keyboard",
+    "homework_card_keyboard",
+    "homework_deadline_keyboard",
+    "homework_delete_keyboard",
+    "homework_edit_keyboard",
+    "homework_list_keyboard",
     "keyboard",
     "leave_confirmation_keyboard",
     "main_keyboard",
+    "notification_digest_keyboard",
+    "notification_settings_keyboard",
+    "notification_time_cancel_keyboard",
+    "notification_time_keyboard",
+    "notification_timezone_keyboard",
     "onboarding_keyboard",
     "open_app_button",
+    "schedule_draft_keyboard",
+    "schedule_import_files_keyboard",
+    "schedule_import_scope_keyboard",
+    "schedule_view_keyboard",
     "settings_keyboard",
     "text_button",
     "vk_invite_link",

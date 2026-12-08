@@ -9,6 +9,7 @@ from bot.api_client import ApiError
 from vk_bot import formatting
 from vk_bot.keyboards import (
     cancel_keyboard,
+    empty_inline_keyboard,
     group_screen_keyboard,
     onboarding_keyboard,
 )
@@ -70,7 +71,7 @@ async def handle_cancel(bot, message) -> None:
 
 async def handle_cancel_callback(bot, callback) -> dict | None:
     bot.fsm.clear(callback.user_id)
-    await bot.edit(callback, formatting.CANCELLED_TEXT)
+    await bot.edit(callback, formatting.CANCELLED_TEXT, empty_inline_keyboard())
     await bot.send_main_menu(callback.peer_id, formatting.MENU_HINT_TEXT)
     return None
 

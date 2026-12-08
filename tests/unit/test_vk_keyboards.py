@@ -120,3 +120,121 @@ def test_vk_invite_link_requires_app_id_and_code():
     )
     assert keyboards.vk_invite_link(None, "ABC123") == ""
     assert keyboards.vk_invite_link(777, "") == ""
+
+
+# --- Шаг 27.4: клавиатуры заданий, расписания и уведомлений ---
+
+
+def _assert_inline_limits(markup: dict) -> None:
+    assert markup["inline"] is True
+    assert len(_buttons(markup)) <= keyboards.MAX_INLINE_BUTTONS
+    assert len(markup["buttons"]) <= keyboards.MAX_INLINE_ROWS
+
+
+def _homework_items(count: int) -> list[dict]:
+    return [
+        {
+            "id": number,
+            "subject": "Математика",
+            "description": f"Задание {number}",
+            "deadline": "2026-12-09",
+            "completed": False,
+            "can_edit": True,
+            "is_personal": False,
+            "attachments": [],
+        }
+        for number in range(1, count + 1)
+    ]
+
+
+def test_homework_list_keyboard_fits_limits_and_paginates():
+    markup = keyboards.homework_list_keyboard(
+        _homework_items(20), user_id=100, page=0
+    )
+    payloads = [
+        json.loads(button["action"]["payload"]) for button in _buttons(markup)
+    ]
+
+    _assert_inline_limits(markup)
+    cards = [p for p in payloads if p["command"] == "hw:card"]
+    assert len(cards) == keyboards.HOMEWORK_PAGE_SIZE
+    assert cards[0]["page"] == 0
+    assert any(p["command"] == "hw:list" and p.get("page") == 1 for p in payloads)
+
+
+def test_homework_card_and_edit_keyboards_fit_limits():
+    item = _homework_items(1)[0]
+    item["attachments"] = [
+        {"id": number, "file_type": "photo", "mime_type": "image/jpeg"}
+        for number in range(1, 6)
+    ]
+
+    _assert_inline_limits(
+        keyboards.homework_card_keyboard(item, user_id=100)
+    )
+    _assert_inline_limits(keyboards.homework_edit_keyboard(item))
+    _assert_inline_limits(keyboards.homework_attachments_keyboard(item))
+    _assert_inline_limits(
+        keyboards.homework_deadline_keyboard(item, has_schedule_date=True)
+    )
+
+
+def test_add_flow_keyboards_fit_limits_with_many_subjects():
+    subjects = [f"Предмет {number}" for number in range(1, 31)]
+
+    _assert_inline_limits(keyboards.add_scope_keyboard(True))
+    _assert_inline_limits(keyboards.add_subject_keyboard(subjects, page=0))
+    _assert_inline_limits(keyboards.add_deadline_keyboard(schedule_date="15.12"))
+    _assert_inline_limits(keyboards.add_save_keyboard())
+
+    markup = keyboards.add_subject_keyboard(subjects, page=0)
+    payloads = [
+        json.loads(button["action"]["payload"]) for button in _buttons(markup)
+    ]
+    subject_buttons = [p for p in payloads if p["command"] == "add:subject"]
+    assert len(subject_buttons) == keyboards.SUBJECT_PAGE_SIZE
+    assert any(p["command"] == "add:subject_page" for p in payloads)
+
+
+def test_schedule_keyboards_fit_limits():
+    _assert_inline_limits(
+        keyboards.schedule_view_keyboard(
+            active="today", scope="effective", page=0, total_pages=5
+        )
+    )
+    _assert_inline_limits(keyboards.schedule_import_scope_keyboard(True))
+    _assert_inline_limits(keyboards.schedule_import_files_keyboard())
+    _assert_inline_limits(keyboards.schedule_draft_keyboard())
+
+
+def test_notification_keyboards_fit_limits():
+    settings = {
+        "enabled": True,
+        "include_overdue": True,
+        "days_before": [0, 1, 2, 3, 7],
+        "notify_time": "19:00",
+        "timezone_offset_minutes": 180,
+    }
+
+    _assert_inline_limits(keyboards.notification_settings_keyboard(settings))
+    _assert_inline_limits(keyboards.notification_time_keyboard())
+    _assert_inline_limits(keyboards.notification_timezone_keyboard(page=0))
+    _assert_inline_limits(keyboards.notification_digest_keyboard())
+
+
+def test_timezone_keyboard_paginates_all_offsets():
+    markup = keyboards.notification_timezone_keyboard(page=0)
+    payloads = [
+        json.loads(button["action"]["payload"]) for button in _buttons(markup)
+    ]
+    offsets = [p["minutes"] for p in payloads if p["command"] == "notif:tz_set"]
+
+    assert len(offsets) == keyboards.TIMEZONE_PAGE_SIZE
+    assert offsets[0] == keyboards.NOTIFICATION_TIMEZONE_OFFSETS[0]
+    assert any(p["command"] == "notif:tz_page" for p in payloads)
+
+
+def test_format_timezone_label():
+    assert keyboards.format_timezone_label(180) == "UTC+3 (МСК)"
+    assert keyboards.format_timezone_label(330) == "UTC+5:30"
+    assert keyboards.format_timezone_label(-60) == "UTC-1"

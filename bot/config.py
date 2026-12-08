@@ -35,6 +35,9 @@ class Settings(BaseSettings):
     # Минимум 5 секунд: чаще опрашивать бессмысленно — окно догона у бэкенда
     # часовое, а лишние запросы только нагружают сервис.
     notification_poll_interval_seconds: int = Field(default=60, ge=5)
+    # Потолок файла, который бот скачивает из VK и шлёт на бэкенд. Должен
+    # совпадать с MAX_ATTACHMENT_BYTES бэкенда (по умолчанию 10 МБ).
+    max_attachment_bytes: int = 10 * 1024 * 1024
 
     @field_validator("vk_group_id", "vk_app_id", mode="before")
     @classmethod

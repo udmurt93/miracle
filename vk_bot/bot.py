@@ -48,6 +48,28 @@ class VkBot:
         """Сообщение с постоянным нижним меню."""
         await self.send(peer_id, text, keyboard=main_keyboard(self.vk_app_id))
 
+    async def send_long(
+        self,
+        peer_id: int,
+        text: str,
+        keyboard: dict | None = None,
+        attachment: str | list[str] | None = None,
+    ) -> None:
+        """Отправить длинный текст частями (лимит VK ~4096 символов).
+
+        Клавиатура и вложение крепятся к последней/первой части: иначе они
+        повторились бы под каждой частью.
+        """
+        parts = formatting.split_text(text)
+        for index, part in enumerate(parts):
+            is_last = index == len(parts) - 1
+            await self.send(
+                peer_id,
+                part,
+                keyboard=keyboard if is_last else None,
+                attachment=attachment if index == 0 else None,
+            )
+
     async def edit(
         self,
         callback: VkCallback,
@@ -55,6 +77,11 @@ class VkBot:
         keyboard: dict | None = None,
     ) -> None:
         """Перерисовать сообщение callback-кнопки; при сбое — новое сообщение."""
+        if len(text) > 4000:
+            # VK не примет такой текст в edit: отправляем новыми сообщениями,
+            # старое останется выше с неактуальными кнопками.
+            await self.send_long(callback.peer_id, text, keyboard=keyboard)
+            return
         try:
             await self.api.edit_message(
                 callback.peer_id,

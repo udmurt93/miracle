@@ -7,7 +7,20 @@
 
 from __future__ import annotations
 
-from vk_bot.keyboards import MAX_MEMBER_BUTTONS, POLICY_EVERYONE, vk_invite_link
+from datetime import date, datetime, timedelta
+
+from vk_bot.keyboards import (
+    HOMEWORK_PAGE_SIZE,
+    HOMEWORK_SCOPE_ALL,
+    HOMEWORK_SCOPE_LABELS,
+    MAX_MEMBER_BUTTONS,
+    NOTIF_DAY_LABELS,
+    NOTIF_DAYS_BEFORE,
+    POLICY_EVERYONE,
+    SCHEDULE_PAGE_SIZE,
+    format_timezone_label,
+    vk_invite_link,
+)
 
 GROUP_CARD_HEADER = "👥 Группа"
 GROUP_NAME_FALLBACK = "без названия"
@@ -166,6 +179,635 @@ def section_stub(title: str) -> str:
     )
 
 
+# --- Шаг 27.4: задания, расписание и уведомления ---
+
+NO_SUBJECT_TEXT = "Без предмета"
+HOMEWORK_HEADER = "📋 Задания"
+HOMEWORK_ARCHIVE_HEADER = "🗄 Архив заданий"
+HOMEWORK_EMPTY_TEXT = "Заданий нет."
+HOMEWORK_CARD_HEADER = "📋 Задание"
+HOMEWORK_DELETE_CONFIRM_TEXT = (
+    "🗑 Удалить задание? Действие необратимо: файлы тоже удалятся."
+)
+HOMEWORK_ATTACHMENTS_EMPTY_TEXT = "Вложений нет."
+
+SCHEDULE_HEADER = "📅 Расписание"
+SCHEDULE_DAY_EMPTY_TEXT = "Пар нет."
+SCHEDULE_WEEK_EMPTY_TEXT = "На эту неделю пар нет."
+SCHEDULE_IMPORT_HEADER = "🤖 Распознанное расписание"
+SCHEDULE_IMPORT_EMPTY_TEXT = "Ничего не распознано. Пришлите другой файл."
+
+NOTIFICATION_SETTINGS_HEADER = "🔔 Настройки уведомлений"
+NOTIFICATION_DIGEST_HEADER = "🔔 Напоминание о заданиях"
+NOTIFICATION_DIGEST_EMPTY_TEXT = "Актуальных заданий нет."
+NOTIFICATION_OVERDUE_HEADER = "🔴 Просрочено:"
+NOTIFICATION_BUCKET_LABELS = {
+    0: "🔥 На сегодня",
+    1: "📅 На завтра",
+    2: "📆 Через 2 дня",
+    3: "📆 Через 3 дня",
+    7: "🗓 Через неделю",
+}
+NOTIFICATION_DAYS_EMPTY = "не выбраны"
+
+WEEKDAY_FULL_NAMES = (
+    "понедельник",
+    "вторник",
+    "среда",
+    "четверг",
+    "пятница",
+    "суббота",
+    "воскресенье",
+)
+WEEKDAY_TITLES = (
+    "Понедельник",
+    "Вторник",
+    "Среда",
+    "Четверг",
+    "Пятница",
+    "Суббота",
+    "Воскресенье",
+)
+WEEK_TYPE_LABELS = {"odd": "нечётная", "even": "чётная"}
+
+DEADLINE_INPUT_FORMATS = ("%d.%m.%Y", "%d.%m", "%Y-%m-%d")
+
+
+def _deadline_as_date(value: object) -> date | None:
+    """Привести ISO-строку/date/datetime к date, мусор — None."""
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    if isinstance(value, str) and value.strip():
+        try:
+            return date.fromisoformat(value.strip()[:10])
+        except ValueError:
+            return None
+    return None
+
+
+def format_deadline(value: object, *, with_year: bool = False) -> str | None:
+    """Срок в виде «дд.мм» или «дд.мм.гггг»; None — срока нет."""
+    parsed = _deadline_as_date(value)
+    if parsed is None:
+        return None
+    if with_year:
+        return f"{parsed.day:02d}.{parsed.month:02d}.{parsed.year}"
+    return f"{parsed.day:02d}.{parsed.month:02d}"
+
+
+def parse_deadline_input(text: str, today: date | None = None) -> date | None:
+    """Разобрать введённую дату; непонятное — None.
+
+    Поддерживаются «15.12.2026», «15.12» и «2026-12-15». Без года берём
+    текущий, а прошедшую дату переносим на следующий год.
+    """
+    raw = (text or "").strip()
+    if not raw:
+        return None
+    reference = today or date.today()
+    for fmt in DEADLINE_INPUT_FORMATS:
+        try:
+            parsed = datetime.strptime(raw, fmt)
+        except ValueError:
+            continue
+        if fmt == "%d.%m":
+            candidate = parsed.date().replace(year=reference.year)
+            if candidate < reference:
+                candidate = candidate.replace(year=reference.year + 1)
+            return candidate
+        return parsed.date()
+    return None
+
+
+def _short_text(text: object, limit: int) -> str:
+    """Одна строка без переносов, обрезанная по границе слова (по возможности)."""
+    value = " ".join(str(text or "").split())
+    if len(value) <= limit:
+        return value
+    return value[: limit - 1].rstrip() + "…"
+
+
+def is_homework_completed(item: dict, user_id: int) -> bool:
+    """Выполнено ли задание пользователем: новый флаг или legacy-список."""
+    completed = item.get("completed")
+    if isinstance(completed, bool):
+        return completed
+    return user_id in (item.get("completed_by") or [])
+
+
+def subject_label(item: dict) -> str:
+    return (item.get("subject") or "").strip() or NO_SUBJECT_TEXT
+
+
+def _homework_line(
+    item: dict,
+    number: int,
+    user_id: int,
+    *,
+    today: date,
+) -> str:
+    line = (
+        f"{number}. {subject_label(item)}: "
+        f"{_short_text(item.get('description'), 90)}"
+    )
+    deadline = _deadline_as_date(item.get("deadline"))
+    if deadline is not None:
+        line += f" — до {format_deadline(deadline)}"
+        if is_homework_completed(item, user_id):
+            line += " ✅"
+        elif deadline < today:
+            line += " ⏰"
+    elif is_homework_completed(item, user_id):
+        line += " ✅"
+    attachments_count = len(item.get("attachments") or [])
+    if attachments_count:
+        line += f" 📎{attachments_count}"
+    if item.get("is_personal"):
+        line += " 👤"
+    return line
+
+
+def format_homework_list(
+    items: list[dict],
+    user_id: int,
+    *,
+    page: int = 0,
+    include_archived: bool = False,
+    scope: str = HOMEWORK_SCOPE_ALL,
+    today: date | None = None,
+) -> str:
+    """Текст страницы списка заданий; клавиатура собирается отдельно."""
+    today = today or date.today()
+    total = len(items)
+    pages = max(1, (total + HOMEWORK_PAGE_SIZE - 1) // HOMEWORK_PAGE_SIZE)
+    page = max(0, min(page, pages - 1))
+    start = page * HOMEWORK_PAGE_SIZE
+    visible = items[start : start + HOMEWORK_PAGE_SIZE]
+
+    lines = [HOMEWORK_ARCHIVE_HEADER if include_archived else HOMEWORK_HEADER]
+    lines.append(f"Область: {HOMEWORK_SCOPE_LABELS.get(scope, scope)}")
+    lines.append("")
+    if not visible:
+        lines.append(HOMEWORK_EMPTY_TEXT)
+    else:
+        for offset, item in enumerate(visible, start=1):
+            lines.append(
+                _homework_line(item, start + offset, user_id, today=today)
+            )
+    if pages > 1:
+        lines.append("")
+        lines.append(f"Страница {page + 1} из {pages}")
+    return "\n".join(lines)
+
+
+def _attachment_line(number: int, attachment: dict) -> str:
+    kind = "фото" if attachment.get("file_type") == "photo" else "файл"
+    mime = attachment.get("mime_type")
+    size = attachment.get("file_size")
+    details = [part for part in (mime, _format_size(size)) if part]
+    suffix = f" ({', '.join(details)})" if details else ""
+    return f"{number}. {kind}{suffix}"
+
+
+def _format_size(size: object) -> str | None:
+    if not isinstance(size, int) or size <= 0:
+        return None
+    if size >= 1024 * 1024:
+        return f"{size / (1024 * 1024):.1f} МБ"
+    if size >= 1024:
+        return f"{size / 1024:.0f} КБ"
+    return f"{size} Б"
+
+
+def format_homework_card(
+    item: dict, user_id: int, *, today: date | None = None
+) -> str:
+    """Карточка одного задания со всеми полями и вложениями."""
+    today = today or date.today()
+    completed = is_homework_completed(item, user_id)
+    deadline = _deadline_as_date(item.get("deadline"))
+    deadline_text = format_deadline(deadline, with_year=True) or "не указан"
+    if item.get("deadline_from_schedule") and deadline is not None:
+        deadline_text += " (по расписанию)"
+    if deadline is not None and not completed and deadline < today:
+        deadline_text += " ⏰ просрочено"
+
+    lines = [
+        HOMEWORK_CARD_HEADER,
+        f"Предмет: {subject_label(item)}",
+        f"Описание: {item.get('description') or '—'}",
+        f"Срок: {deadline_text}",
+        f"Область: {'👤 личное' if item.get('is_personal') else '👥 групповое'}",
+        f"Статус: {'✅ выполнено' if completed else '⏳ не выполнено'}",
+    ]
+    attachments = item.get("attachments") or []
+    if attachments:
+        lines.append("")
+        lines.append(f"Вложения ({len(attachments)}):")
+        for number, attachment in enumerate(attachments, start=1):
+            lines.append(_attachment_line(number, attachment))
+    return "\n".join(lines)
+
+
+def format_homework_edit_menu(item: dict, user_id: int) -> str:
+    return f"{format_homework_card(item, user_id)}\n\nЧто изменить?"
+
+
+def format_homework_deadline_menu(item: dict) -> str:
+    deadline = format_deadline(item.get("deadline"), with_year=True)
+    if deadline is None:
+        current = "не указан"
+    elif item.get("deadline_from_schedule"):
+        current = f"{deadline} (по расписанию)"
+    else:
+        current = deadline
+    return f"📅 Срок задания\nСейчас: {current}"
+
+
+def format_homework_attachments_screen(item: dict) -> str:
+    attachments = item.get("attachments") or []
+    lines = ["📎 Вложения задания"]
+    if not attachments:
+        lines.append(HOMEWORK_ATTACHMENTS_EMPTY_TEXT)
+    else:
+        for number, attachment in enumerate(attachments, start=1):
+            lines.append(_attachment_line(number, attachment))
+        lines.append("")
+        lines.append("Нажмите «❌», чтобы удалить файл.")
+    return "\n".join(lines)
+
+
+def format_homework_delete_confirm(item: dict) -> str:
+    return (
+        f"{HOMEWORK_DELETE_CONFIRM_TEXT}\n\n"
+        f"{subject_label(item)}: {_short_text(item.get('description'), 120)}"
+    )
+
+
+def format_saved_homework(result: dict) -> str:
+    """Ответ после ручного сохранения задания."""
+    subject = (result.get("subject") or "").strip()
+    description = _short_text(result.get("description"), 200)
+    text = f"✅ Записал: {subject + ': ' if subject else ''}{description}"
+    deadline = format_deadline(result.get("deadline"), with_year=True)
+    text += f". Срок: {deadline}" if deadline else ". Срок не указан"
+    return text
+
+
+def format_search_prompt() -> str:
+    return "🔍 Введите слово или фразу для поиска по заданиям:"
+
+
+def format_search_results(items: list[dict], user_id: int, query: str) -> str:
+    lines = [f"🔍 Поиск: {query}", ""]
+    if not items:
+        lines.append("Ничего не найдено.")
+        return "\n".join(lines)
+    today = date.today()
+    for number, item in enumerate(items[:20], start=1):
+        lines.append(_homework_line(item, number, user_id, today=today))
+    if len(items) > 20:
+        lines.append("")
+        lines.append(f"Показаны первые 20 из {len(items)}.")
+    return "\n".join(lines)
+
+
+# --- Расписание ---
+
+
+def _entry_sort_key(entry: dict) -> tuple:
+    number = entry.get("lesson_number")
+    if not isinstance(number, int) or isinstance(number, bool):
+        number = 99
+    return (int(entry.get("weekday") or 0), number, str(entry.get("subject") or ""))
+
+
+def _lesson_line(number: int, entry: dict) -> str:
+    subject = (entry.get("subject") or "").strip() or NO_SUBJECT_TEXT
+    parts = [f"{number}. {subject}"]
+    details: list[str] = []
+    if entry.get("lesson_time"):
+        details.append(str(entry["lesson_time"]))
+    if entry.get("room"):
+        details.append(f"каб. {entry['room']}")
+    if entry.get("teacher"):
+        details.append(str(entry["teacher"]))
+    week_type = WEEK_TYPE_LABELS.get(str(entry.get("week_type") or ""))
+    if week_type:
+        details.append(week_type)
+    if details:
+        parts.append(" — " + " · ".join(details))
+    return "".join(parts)
+
+
+def _scope_word(scope: str) -> str:
+    return {
+        "group": "общее",
+        "personal": "личное",
+        "effective": "действующее",
+    }.get(scope, scope)
+
+
+SCHEDULE_MODE_BIWEEKLY = "biweekly"
+
+
+def _parity_for_date(
+    target_date: date, today: date, current_week_parity: str | None
+) -> str | None:
+    """Чётность недели целевой даты относительно идущей недели."""
+    if current_week_parity not in ("odd", "even"):
+        return None
+    target_monday = target_date - timedelta(days=target_date.weekday())
+    today_monday = today - timedelta(days=today.weekday())
+    weeks = (target_monday - today_monday).days // 7
+    if weeks % 2 == 0:
+        return current_week_parity
+    return "even" if current_week_parity == "odd" else "odd"
+
+
+def _entry_applies(
+    entry: dict,
+    target_date: date,
+    day_parity: str | None,
+    schedule_mode: str,
+) -> bool:
+    """Показывать ли слот в этот день: совпадает день и тип недели."""
+    if int(entry.get("weekday") or 0) != target_date.weekday():
+        return False
+    week_type = entry.get("week_type") or "every"
+    if schedule_mode != SCHEDULE_MODE_BIWEEKLY:
+        return week_type == "every"
+    return week_type == "every" or week_type == day_parity
+
+
+def format_schedule_day(
+    entries: list[dict],
+    target_date: date,
+    *,
+    scope: str = "effective",
+    page: int = 0,
+    schedule_mode: str = "weekly",
+    current_week_parity: str | None = None,
+    today: date | None = None,
+) -> tuple[str, int]:
+    """Один день: текст и число страниц (длинный день листается)."""
+    today = today or date.today()
+    parity = _parity_for_date(target_date, today, current_week_parity)
+    day_entries = sorted(
+        (
+            entry
+            for entry in entries
+            if _entry_applies(entry, target_date, parity, schedule_mode)
+        ),
+        key=_entry_sort_key,
+    )
+    pages = max(1, (len(day_entries) + SCHEDULE_PAGE_SIZE - 1) // SCHEDULE_PAGE_SIZE)
+    page = max(0, min(page, pages - 1))
+    visible = day_entries[
+        page * SCHEDULE_PAGE_SIZE : (page + 1) * SCHEDULE_PAGE_SIZE
+    ]
+
+    lines = [
+        f"{SCHEDULE_HEADER} на {target_date.day:02d}.{target_date.month:02d}"
+        f" ({WEEKDAY_FULL_NAMES[target_date.weekday()]})",
+        f"Показываю: {_scope_word(scope)}",
+        "",
+    ]
+    if not visible:
+        lines.append(SCHEDULE_DAY_EMPTY_TEXT)
+    else:
+        for number, entry in enumerate(visible, start=1):
+            lines.append(_lesson_line(number, entry))
+    if pages > 1:
+        lines.append("")
+        lines.append(f"Страница {page + 1} из {pages}")
+    return "\n".join(lines), pages
+
+
+def format_schedule_week(
+    entries: list[dict],
+    week_start: date,
+    *,
+    scope: str = "effective",
+    page: int = 0,
+    schedule_mode: str = "weekly",
+    current_week_parity: str | None = None,
+    today: date | None = None,
+) -> tuple[str, int]:
+    """Неделя: пары сгруппированы по дням, список листается страницами."""
+    today = today or date.today()
+    ordered = sorted(
+        (
+            entry
+            for entry in entries
+            if 0 <= int(entry.get("weekday") or 0) <= 6
+            and _entry_applies(
+                entry,
+                week_start + timedelta(days=int(entry.get("weekday") or 0)),
+                _parity_for_date(
+                    week_start + timedelta(days=int(entry.get("weekday") or 0)),
+                    today,
+                    current_week_parity,
+                ),
+                schedule_mode,
+            )
+        ),
+        key=_entry_sort_key,
+    )
+    pages = max(1, (len(ordered) + SCHEDULE_PAGE_SIZE - 1) // SCHEDULE_PAGE_SIZE)
+    page = max(0, min(page, pages - 1))
+    visible = ordered[page * SCHEDULE_PAGE_SIZE : (page + 1) * SCHEDULE_PAGE_SIZE]
+
+    week_end = week_start + timedelta(days=6)
+    lines = [
+        f"{SCHEDULE_HEADER} на неделю "
+        f"{week_start.day:02d}.{week_start.month:02d} – "
+        f"{week_end.day:02d}.{week_end.month:02d}",
+        f"Показываю: {_scope_word(scope)}",
+    ]
+    if not visible:
+        lines.append("")
+        lines.append(SCHEDULE_WEEK_EMPTY_TEXT)
+    else:
+        current_weekday: int | None = None
+        for entry in visible:
+            weekday = int(entry.get("weekday") or 0)
+            if weekday != current_weekday:
+                current_weekday = weekday
+                day_date = week_start + timedelta(days=weekday)
+                lines.append("")
+                lines.append(
+                    f"{WEEKDAY_TITLES[weekday]} "
+                    f"({day_date.day:02d}.{day_date.month:02d})"
+                )
+            number = entry.get("lesson_number")
+            lines.append(
+                _lesson_line(
+                    number if isinstance(number, int) and number > 0 else 1,
+                    entry,
+                )
+            )
+    if pages > 1:
+        lines.append("")
+        lines.append(f"Страница {page + 1} из {pages}")
+    return "\n".join(lines), pages
+
+
+def format_schedule_empty(scope: str = "effective") -> str:
+    return (
+        f"{SCHEDULE_HEADER}\n"
+        f"Показываю: {_scope_word(scope)}\n\n"
+        "Расписание пустое. Владелец может загрузить его через «🤖 Импорт "
+        "из файлов», участник — вести своё личное."
+    )
+
+
+def format_schedule_import_prompt(scope: str, count: int, has_text: bool) -> str:
+    lines = [
+        f"🤖 Импорт расписания ({_scope_word(scope)})",
+        "Пришлите фото или файлы расписания (до 10). Можно добавить "
+        "несколько сообщений.",
+        "",
+        f"Файлов: {count}",
+    ]
+    if has_text:
+        lines.append("Текст: добавлен")
+    return "\n".join(lines)
+
+
+def format_schedule_draft(draft: dict, scope: str) -> str:
+    slots = list(draft.get("slots") or [])
+    new_subjects = list(draft.get("new_subjects") or [])
+    lines = [
+        f"{SCHEDULE_IMPORT_HEADER} ({_scope_word(scope)})",
+        f"Распознано пар: {len(slots)}",
+    ]
+    if not slots:
+        lines.append("")
+        lines.append(SCHEDULE_IMPORT_EMPTY_TEXT)
+        return "\n".join(lines)
+
+    current_weekday: int | None = None
+    for slot in sorted(slots, key=_entry_sort_key):
+        weekday = int(slot.get("weekday") or 0)
+        if weekday != current_weekday:
+            current_weekday = weekday
+            lines.append("")
+            lines.append(WEEKDAY_TITLES[weekday] if 0 <= weekday <= 6 else "День")
+        subject = (slot.get("subject") or "").strip() or NO_SUBJECT_TEXT
+        week_type = WEEK_TYPE_LABELS.get(str(slot.get("week_type") or ""))
+        suffix = f" ({week_type})" if week_type else ""
+        lines.append(f"• {subject}{suffix}")
+    if new_subjects:
+        lines.append("")
+        lines.append("Новые предметы: " + ", ".join(map(str, new_subjects)))
+    lines.append("")
+    lines.append("Сохранить: «Дополнить» или «Заменить».")
+    return "\n".join(lines)
+
+
+# --- Уведомления ---
+
+
+def _notification_days_text(days: list[int]) -> str:
+    if not days:
+        return NOTIFICATION_DAYS_EMPTY
+    return ", ".join(
+        NOTIF_DAY_LABELS.get(day, f"за {day} дн.").lower() for day in days
+    )
+
+
+def format_notification_settings(settings: dict) -> str:
+    enabled = bool(settings.get("enabled"))
+    overdue = bool(settings.get("include_overdue"))
+    offset = settings.get("timezone_offset_minutes")
+    if not isinstance(offset, int):
+        offset = 0
+    tz_mode = "вручную" if settings.get("timezone_is_manual") else "авто"
+    notify_time = settings.get("notify_time") or "19:00"
+
+    lines = [
+        NOTIFICATION_SETTINGS_HEADER,
+        f"Статус: {'✅ включены' if enabled else '🔕 выключены'}",
+        f"Время отправки: ⏰ {notify_time}",
+        f"Напоминания: {_notification_days_text(settings.get('days_before') or [])}",
+        f"Просроченные: {'✅ показывать' if overdue else '❌ скрыты'}",
+        f"Часовой пояс: {format_timezone_label(offset)} ({tz_mode})",
+    ]
+    return "\n".join(lines)
+
+
+def _notification_item_line(item: dict, *, with_deadline: bool = False) -> str:
+    subject = (item.get("subject") or "").strip()
+    description = _short_text(item.get("description"), 100)
+    line = f"• {subject + ': ' if subject else ''}{description}"
+    if with_deadline:
+        deadline = format_deadline(item.get("deadline"))
+        if deadline:
+            line += f" (до {deadline})"
+    if item.get("is_personal"):
+        line += " 👤"
+    return line
+
+
+def format_notification_digest(due: dict) -> str:
+    """Plain-text сводка для VK (без HTML, как и все сообщения бота)."""
+    lines = [NOTIFICATION_DIGEST_HEADER]
+    overdue = list(due.get("overdue") or [])
+    upcoming = list(due.get("upcoming") or [])
+    if not overdue and not upcoming:
+        lines.append("")
+        lines.append(NOTIFICATION_DIGEST_EMPTY_TEXT)
+        return "\n".join(lines)
+
+    if overdue:
+        lines.append("")
+        lines.append(NOTIFICATION_OVERDUE_HEADER)
+        for item in overdue:
+            lines.append(_notification_item_line(item, with_deadline=True))
+    for bucket in upcoming:
+        days_before = bucket.get("days_before")
+        label = NOTIFICATION_BUCKET_LABELS.get(
+            days_before, f"Через {days_before} дн."
+        )
+        target = format_deadline(bucket.get("target_date"), with_year=True)
+        header = f"{label} ({target}):" if target else f"{label}:"
+        lines.append("")
+        lines.append(header)
+        for item in bucket.get("items") or []:
+            lines.append(_notification_item_line(item))
+    return "\n".join(lines)
+
+
+def split_text(text: str, limit: int = 4000) -> list[str]:
+    """Разбить длинный текст по строкам, не разрывая слова без нужды.
+
+    VK принимает сообщение до ~4096 символов; лимит 4000 оставляет запас.
+    """
+    value = str(text or "")
+    if len(value) <= limit:
+        return [value]
+    parts: list[str] = []
+    current = ""
+    for line in value.splitlines(keepends=True):
+        while len(line) > limit:
+            if current:
+                parts.append(current.rstrip("\n"))
+                current = ""
+            parts.append(line[:limit])
+            line = line[limit:]
+        if len(current) + len(line) > limit:
+            parts.append(current.rstrip("\n"))
+            current = line
+        else:
+            current += line
+    if current:
+        parts.append(current.rstrip("\n"))
+    return parts or [""]
+
+
 __all__ = [
     "CANCELLED_TEXT",
     "GENERIC_ERROR_TEXT",
@@ -179,13 +821,35 @@ __all__ = [
     "NOT_OWNER_TEXT",
     "ONBOARDING_TEXT",
     "SERVICE_UNAVAILABLE_TEXT",
+    "NO_SUBJECT_TEXT",
+    "format_deadline",
     "format_group_card",
     "format_group_settings",
+    "format_homework_attachments_screen",
+    "format_homework_card",
+    "format_homework_deadline_menu",
+    "format_homework_delete_confirm",
+    "format_homework_edit_menu",
+    "format_homework_list",
+    "format_notification_digest",
+    "format_notification_settings",
     "format_qr_caption",
+    "format_saved_homework",
+    "format_schedule_day",
+    "format_schedule_draft",
+    "format_schedule_empty",
+    "format_schedule_import_prompt",
+    "format_schedule_week",
+    "format_search_prompt",
+    "format_search_results",
     "group_name",
     "invite_link",
+    "is_homework_completed",
     "member_name",
     "member_role",
+    "parse_deadline_input",
     "posting_policy_text",
     "section_stub",
+    "split_text",
+    "subject_label",
 ]
