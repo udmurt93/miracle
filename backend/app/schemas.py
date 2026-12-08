@@ -9,8 +9,9 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 class CreateGroupRequest(BaseModel):
     # None допустим только вместе с Bearer-токеном Mini App; бот, как и
-    # раньше, передаёт id явно.
+    # раньше, передаёт id явно. vk_user_id — альтернатива для VK-бота.
     telegram_user_id: int | None = None
+    vk_user_id: int | None = None
     full_name: str | None = Field(default=None, max_length=150)
 
 
@@ -20,11 +21,30 @@ class TelegramAuthRequest(BaseModel):
     init_data: str
 
 
+class VkAuthRequest(BaseModel):
+    """Launch params VK Mini App (query string с подписью `sign`).
+
+    first_name/username необязательны: VK не отдаёт username, а имя можно
+    прислать из VK Bridge, чтобы профиль сразу был заполнен.
+    """
+
+    launch_params: str
+    first_name: str | None = Field(default=None, max_length=150)
+    username: str | None = Field(default=None, max_length=100)
+
+
 class TelegramAuthOut(BaseModel):
+    """Ответ Bearer-входа. Ровно один из platform id заполнен.
+
+    Контракт прежний для Telegram (telegram_user_id), для VK добавлен
+    vk_user_id: telegram_user_id в этом случае None.
+    """
+
     access_token: str
     token_type: str = "bearer"
     expires_in: int
-    telegram_user_id: int
+    telegram_user_id: int | None = None
+    vk_user_id: int | None = None
     username: str | None = None
     group_id: int | None = None
 
@@ -67,16 +87,19 @@ class GroupStatusOut(BaseModel):
 
 class JoinGroupRequest(BaseModel):
     telegram_user_id: int | None = None
+    vk_user_id: int | None = None
     full_name: str | None = Field(default=None, max_length=150)
     invite_code: str = Field(max_length=64)
 
 
 class LeaveGroupRequest(BaseModel):
     telegram_user_id: int | None = None
+    vk_user_id: int | None = None
 
 
 class RegisterUserRequest(BaseModel):
     telegram_user_id: int | None = None
+    vk_user_id: int | None = None
     full_name: str | None = Field(default=None, max_length=150)
 
 
@@ -84,7 +107,8 @@ class UserOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
     id: int
-    telegram_user_id: int
+    telegram_user_id: int | None = None
+    vk_user_id: int | None = None
     full_name: str | None
     # Имя и @username из Telegram (без ведущего "@").
     first_name: str | None = None
@@ -102,7 +126,8 @@ class MemberOut(BaseModel):
     даже если его собственный флаг сброшен.
     """
 
-    telegram_user_id: int
+    telegram_user_id: int | None = None
+    vk_user_id: int | None = None
     full_name: str | None
     first_name: str | None = None
     username: str | None = None
@@ -122,19 +147,23 @@ class UserProfileUpdateRequest(BaseModel):
 
 
 class UserProfileOut(BaseModel):
-    telegram_user_id: int
+    telegram_user_id: int | None = None
+    vk_user_id: int | None = None
     first_name: str | None = None
     username: str | None = None
 
 
 class SetMemberPermissionRequest(BaseModel):
     requester_telegram_user_id: int | None = None
-    target_telegram_user_id: int
+    requester_vk_user_id: int | None = None
+    target_telegram_user_id: int | None = None
+    target_vk_user_id: int | None = None
     can_post: bool
 
 
 class SetPolicyRequest(BaseModel):
     requester_telegram_user_id: int | None = None
+    requester_vk_user_id: int | None = None
     policy: str
 
 
@@ -176,6 +205,7 @@ class ScheduleEntryCreateRequest(BaseModel):
     """
 
     telegram_user_id: int | None = None
+    vk_user_id: int | None = None
     # 0 = понедельник … 6 = воскресенье: диапазон проверяется схемой (422),
     # а не констрейнтом БД — валидация живёт в сервисном слое.
     weekday: int = Field(ge=0, le=6)
@@ -192,6 +222,7 @@ class ScheduleEntryCreateRequest(BaseModel):
 
 class ScheduleEntryDeleteRequest(BaseModel):
     telegram_user_id: int | None = None
+    vk_user_id: int | None = None
     entry_id: int
     scope: ScheduleEditScope = "group"
 
@@ -218,6 +249,7 @@ class ScheduleModeUpdateRequest(BaseModel):
     """Переключение режима расписания группы. Доступно только владельцу."""
 
     telegram_user_id: int | None = None
+    vk_user_id: int | None = None
     schedule_mode: ScheduleMode
     # «Какая неделя идёт сейчас» — нужно только при первом включении biweekly:
     # якорь чётности из этого значения ставит CRUD.
@@ -239,6 +271,7 @@ class PersonalScheduleRequest(BaseModel):
     """Копирование/сброс личного расписания участника."""
 
     telegram_user_id: int | None = None
+    vk_user_id: int | None = None
 
 
 # Сколько файлов расписания принимаем в одном черновике (Шаг 22.1).
@@ -272,6 +305,7 @@ class ScheduleDraftRequest(BaseModel):
     """
 
     telegram_user_id: int | None = None
+    vk_user_id: int | None = None
     scope: ScheduleEditScope = "group"
     # Быстрое заполнение одного дня (Шаг 19): пользователь уже выбрал день в
     # боте, поэтому день недели принудительно выставляется кодом после разбора,
@@ -335,6 +369,7 @@ class ScheduleBulkSaveRequest(BaseModel):
     """
 
     telegram_user_id: int | None = None
+    vk_user_id: int | None = None
     scope: ScheduleEditScope = "group"
     replace: bool = False
     slots: list[ScheduleBulkSlotIn]
@@ -420,12 +455,14 @@ class AttachmentAddRequest(AttachmentCreate):
     """
 
     telegram_user_id: int | None = None
+    vk_user_id: int | None = None
 
 
 class HomeworkDraftRequest(BaseModel):
     """Черновой разбор сообщения: пользователь ещё не подтвердил задание."""
 
     telegram_user_id: int | None = None
+    vk_user_id: int | None = None
     raw_text: str = Field(max_length=8000)
     clarifications: list[str] = []
     # scope="personal" — черновик личного задания: доступен любому участнику
@@ -455,6 +492,7 @@ class HomeworkConfirmRequest(BaseModel):
     """Подтверждённый черновик: сохраняем как есть, LLM не вызывается."""
 
     telegram_user_id: int | None = None
+    vk_user_id: int | None = None
     raw_text: str = Field(max_length=8000)
     subject: str | None = Field(default=None, max_length=150)
     description: str | None = Field(default=None, max_length=4000)
@@ -649,7 +687,8 @@ class DueNotificationOut(BaseModel):
     """Сводка одному пользователю за конкретную локальную дату."""
 
     user_id: int
-    telegram_user_id: int
+    telegram_user_id: int | None = None
+    vk_user_id: int | None = None
     local_date: date
     timezone_offset_minutes: int
     overdue: list[NotificationHomeworkOut]

@@ -307,7 +307,10 @@ def _trigger_date_for(
 
 
 def collect_due_notifications(
-    session: Session, *, now_utc: datetime
+    session: Session,
+    *,
+    now_utc: datetime,
+    platform: str | None = None,
 ) -> list[DueNotificationOut]:
     """Кому и что отправить в этот момент (по местному времени каждого).
 
@@ -315,13 +318,17 @@ def collect_due_notifications(
     Молчание — норма: если за дату нечего показать (всё выполнено, нет
     подходящих сроков или выключен `include_overdue` без горизонтов),
     пользователь в результат НЕ попадает.
+
+    `platform` (Шаг 27.1): "telegram" — только пользователи с
+    telegram_user_id, "vk" — только с vk_user_id. None — все, как раньше:
+    бот-планировщик до VK не меняет поведение.
     """
     if now_utc.tzinfo is None:
         # Защита от наивного времени: трактуем его как UTC, а не как локальное
         # время процесса (иначе результат зависел бы от TZ сервера).
         now_utc = now_utc.replace(tzinfo=timezone.utc)
 
-    rows = session.execute(
+    stmt = (
         select(User, NotificationSettings)
         .outerjoin(
             NotificationSettings,
@@ -329,7 +336,13 @@ def collect_due_notifications(
         )
         .where(User.group_id.is_not(None))
         .order_by(User.id.asc())
-    ).all()
+    )
+    if platform == "telegram":
+        stmt = stmt.where(User.telegram_user_id.is_not(None))
+    elif platform == "vk":
+        stmt = stmt.where(User.vk_user_id.is_not(None))
+
+    rows = session.execute(stmt).all()
 
     results: list[DueNotificationOut] = []
     for user, settings_row in rows:
@@ -391,6 +404,7 @@ def collect_due_notifications(
             DueNotificationOut(
                 user_id=user.id,
                 telegram_user_id=user.telegram_user_id,
+                vk_user_id=user.vk_user_id,
                 local_date=trigger_date,
                 timezone_offset_minutes=snapshot.timezone_offset_minutes,
                 overdue=overdue_out,

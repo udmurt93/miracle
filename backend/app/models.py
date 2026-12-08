@@ -5,6 +5,7 @@ from datetime import date, datetime
 from sqlalchemy import (
     BigInteger,
     Boolean,
+    CheckConstraint,
     Date,
     DateTime,
     ForeignKey,
@@ -71,9 +72,24 @@ class Group(Base):
 
 class User(Base):
     __tablename__ = "users"
+    # Пользователь принадлежит хотя бы одной платформе. telegram_user_id
+    # остаётся unique/index, но теперь nullable: у VK-пользователя его нет.
+    __table_args__ = (
+        CheckConstraint(
+            "telegram_user_id IS NOT NULL OR vk_user_id IS NOT NULL",
+            name="ck_users_has_platform_id",
+        ),
+    )
 
     id: Mapped[int] = mapped_column(primary_key=True)
-    telegram_user_id: Mapped[int] = mapped_column(BigInteger, unique=True, nullable=False)
+    telegram_user_id: Mapped[int | None] = mapped_column(
+        BigInteger, unique=True, nullable=True
+    )
+    # ID пользователя ВКонтакте. Для VK-бота и VK Mini App — основной
+    # идентификатор; у Telegram-пользователей остаётся NULL.
+    vk_user_id: Mapped[int | None] = mapped_column(
+        BigInteger, unique=True, nullable=True, index=True
+    )
     full_name: Mapped[str | None] = mapped_column(String, nullable=True)
     # Имя и @username из Telegram: нужны для списка участников и профиля.
     # Оба необязательны — Telegram может их не прислать.

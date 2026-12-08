@@ -184,6 +184,7 @@ def test_owner_lists_group_members_with_roles(client) -> None:
     assert response.json() == [
         {
             "telegram_user_id": 1001,
+            "vk_user_id": None,
             "full_name": "Иван",
             "first_name": None,
             "username": None,
@@ -192,6 +193,7 @@ def test_owner_lists_group_members_with_roles(client) -> None:
         },
         {
             "telegram_user_id": 1002,
+            "vk_user_id": None,
             "full_name": "Пётр",
             "first_name": None,
             "username": None,
@@ -200,6 +202,7 @@ def test_owner_lists_group_members_with_roles(client) -> None:
         },
         {
             "telegram_user_id": 1003,
+            "vk_user_id": None,
             "full_name": "Аня",
             "first_name": None,
             "username": None,

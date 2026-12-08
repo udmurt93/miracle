@@ -13,7 +13,11 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from backend.app import crud
-from backend.app.auth import BearerUserId, resolve_telegram_user_id
+from backend.app.auth import (
+    BearerIdentity,
+    UserIdentity,
+    resolve_user_identity,
+)
 from backend.app.db import get_db
 from backend.app.llm.parser import (
     SUPPORTED_IMAGE_MIME_TYPES,
@@ -76,14 +80,15 @@ XLSX_MIME_TYPES = (
 )
 
 
-def _resolve_member(session: Session, telegram_user_id: int) -> tuple[User, Group]:
+def _resolve_member(
+    session: Session, identity: UserIdentity
+) -> tuple[User, Group]:
     """Найти пользователя и его группу.
 
     404, если пользователя нет; 404, если он ещё не вступил ни в одну группу.
+    Пользователь ищется по платформенному id (Telegram или VK).
     """
-    user = session.scalar(
-        select(User).where(User.telegram_user_id == telegram_user_id)
-    )
+    user = crud.find_user_by_identity(session, identity)
     if user is None:
         raise HTTPException(status_code=404, detail="User not found")
     if user.group_id is None:
@@ -96,7 +101,7 @@ def _resolve_member(session: Session, telegram_user_id: int) -> tuple[User, Grou
 
 
 def _resolve_edit_target(
-    session: Session, telegram_user_id: int, scope: ScheduleEditScope
+    session: Session, identity: UserIdentity, scope: ScheduleEditScope
 ) -> tuple[User, Group, int | None]:
     """Кого и в какой области можно править: (user, group, user_id области).
 
@@ -107,7 +112,7 @@ def _resolve_edit_target(
     Права живут здесь, а не в CRUD: CRUD не знает про роли, он лишь пишет в
     указанную область.
     """
-    user, group = _resolve_member(session, telegram_user_id)
+    user, group = _resolve_member(session, identity)
     if scope == "group":
         if group.owner_user_id != user.id:
             raise HTTPException(
@@ -517,9 +522,10 @@ def _collect_draft_sources(
 @router.get("", response_model=list[ScheduleEntryOut])
 def list_schedule_endpoint(
     telegram_user_id: int | None = None,
+    vk_user_id: int | None = None,
     scope: ScheduleScope = "effective",
     session: Session = Depends(get_db),
-    bearer_id: BearerUserId = None,
+    bearer: BearerIdentity = None,
 ) -> list[ScheduleEntryOut]:
     """Расписание: доступно любому участнику (не только владельцу).
 
@@ -527,8 +533,8 @@ def list_schedule_endpoint(
     личное расписание, иначе общее. scope="group" — только общее,
     scope="personal" — только личное (может быть пустым).
     """
-    telegram_user_id = resolve_telegram_user_id(telegram_user_id, bearer_id)
-    user, group = _resolve_member(session, telegram_user_id)
+    identity = resolve_user_identity(telegram_user_id, vk_user_id, bearer)
+    user, group = _resolve_member(session, identity)
 
     if scope == "group":
         entries = crud.list_schedule(session, group.id, user_id=None)
@@ -546,7 +552,7 @@ def add_schedule_entry_endpoint(
     payload: ScheduleEntryCreateRequest,
     response: Response,
     session: Session = Depends(get_db),
-    bearer_id: BearerUserId = None,
+    bearer: BearerIdentity = None,
 ) -> ScheduleEntryOut:
     """Добавить предмет в расписание дня.
 
@@ -565,9 +571,11 @@ def add_schedule_entry_endpoint(
     бы как поломка автодедлайна. Режим и чётность общие для группы, поэтому
     правило одинаково для обеих областей.
     """
-    telegram_user_id = resolve_telegram_user_id(payload.telegram_user_id, bearer_id)
+    identity = resolve_user_identity(
+        payload.telegram_user_id, payload.vk_user_id, bearer
+    )
     _user, group, target_user_id = _resolve_edit_target(
-        session, telegram_user_id, payload.scope
+        session, identity, payload.scope
     )
 
     if (
@@ -613,7 +621,7 @@ def add_schedule_entry_endpoint(
 def delete_schedule_entry_endpoint(
     payload: ScheduleEntryDeleteRequest,
     session: Session = Depends(get_db),
-    bearer_id: BearerUserId = None,
+    bearer: BearerIdentity = None,
 ) -> dict[str, bool]:
     """Удалить слот расписания своей области.
 
@@ -624,9 +632,11 @@ def delete_schedule_entry_endpoint(
     POST, а не DELETE — по образцу `POST /groups/leave`: в клиенте бота
     используется один простой метод вместо набора HTTP-глаголов.
     """
-    telegram_user_id = resolve_telegram_user_id(payload.telegram_user_id, bearer_id)
+    identity = resolve_user_identity(
+        payload.telegram_user_id, payload.vk_user_id, bearer
+    )
     _user, group, target_user_id = _resolve_edit_target(
-        session, telegram_user_id, payload.scope
+        session, identity, payload.scope
     )
 
     deleted = crud.delete_schedule_entry(
@@ -643,7 +653,7 @@ def delete_schedule_entry_endpoint(
 def update_schedule_mode_endpoint(
     payload: ScheduleModeUpdateRequest,
     session: Session = Depends(get_db),
-    bearer_id: BearerUserId = None,
+    bearer: BearerIdentity = None,
 ) -> ScheduleModeOut:
     """Переключить режим расписания группы ("weekly" / "biweekly").
 
@@ -654,8 +664,10 @@ def update_schedule_mode_endpoint(
     Переход на "weekly" не удаляет ни слоты, ни якорь: возврат в biweekly не
     должен требовать повторного ввода чётности (см. 13.1).
     """
-    telegram_user_id = resolve_telegram_user_id(payload.telegram_user_id, bearer_id)
-    user, group = _resolve_member(session, telegram_user_id)
+    identity = resolve_user_identity(
+        payload.telegram_user_id, payload.vk_user_id, bearer
+    )
+    user, group = _resolve_member(session, identity)
     _require_owner(user, group)
 
     try:
@@ -676,7 +688,7 @@ def update_schedule_mode_endpoint(
 def copy_personal_schedule_endpoint(
     payload: PersonalScheduleRequest,
     session: Session = Depends(get_db),
-    bearer_id: BearerUserId = None,
+    bearer: BearerIdentity = None,
 ) -> list[ScheduleEntryOut]:
     """Скопировать общее расписание группы в своё личное.
 
@@ -685,8 +697,10 @@ def copy_personal_schedule_endpoint(
     расписание — 400: копировать нечего, и молча стереть личное было бы
     неожиданно.
     """
-    telegram_user_id = resolve_telegram_user_id(payload.telegram_user_id, bearer_id)
-    user, group = _resolve_member(session, telegram_user_id)
+    identity = resolve_user_identity(
+        payload.telegram_user_id, payload.vk_user_id, bearer
+    )
+    user, group = _resolve_member(session, identity)
 
     if not crud.has_group_schedule(session, group.id):
         raise HTTPException(status_code=400, detail="Group schedule is empty")
@@ -701,7 +715,7 @@ def copy_personal_schedule_endpoint(
 def clear_personal_schedule_endpoint(
     payload: PersonalScheduleRequest,
     session: Session = Depends(get_db),
-    bearer_id: BearerUserId = None,
+    bearer: BearerIdentity = None,
 ) -> dict[str, int]:
     """Сбросить личное расписание участника.
 
@@ -709,8 +723,10 @@ def clear_personal_schedule_endpoint(
     расписание группы не трогается, и после сброса участник снова живёт по
     нему (scope="effective").
     """
-    telegram_user_id = resolve_telegram_user_id(payload.telegram_user_id, bearer_id)
-    user, group = _resolve_member(session, telegram_user_id)
+    identity = resolve_user_identity(
+        payload.telegram_user_id, payload.vk_user_id, bearer
+    )
+    user, group = _resolve_member(session, identity)
 
     deleted_count = crud.clear_personal_schedule(session, group.id, user.id)
     session.commit()
@@ -721,7 +737,7 @@ def clear_personal_schedule_endpoint(
 def draft_schedule_endpoint(
     payload: ScheduleDraftRequest,
     session: Session = Depends(get_db),
-    bearer_id: BearerUserId = None,
+    bearer: BearerIdentity = None,
 ) -> ScheduleDraftOut:
     """Разобрать расписание из текста и/или файлов. В БД НИЧЕГО не пишется.
 
@@ -738,9 +754,11 @@ def draft_schedule_endpoint(
     Доступ проверяется как для правки выбранной области: чужой не-владелец не
     должен даже готовить импорт в общее расписание.
     """
-    telegram_user_id = resolve_telegram_user_id(payload.telegram_user_id, bearer_id)
+    identity = resolve_user_identity(
+        payload.telegram_user_id, payload.vk_user_id, bearer
+    )
     _user, group, _target_user_id = _resolve_edit_target(
-        session, telegram_user_id, payload.scope
+        session, identity, payload.scope
     )
     known_subjects = _known_subjects(session, group.id)
 
@@ -804,7 +822,7 @@ def bulk_save_schedule_endpoint(
     payload: ScheduleBulkSaveRequest,
     response: Response,
     session: Session = Depends(get_db),
-    bearer_id: BearerUserId = None,
+    bearer: BearerIdentity = None,
 ) -> list[ScheduleEntryOut]:
     """Сохранить пачку слотов (подтверждение импорта) в выбранной области.
 
@@ -812,9 +830,11 @@ def bulk_save_schedule_endpoint(
     в режиме "weekly" отклоняются, ничего не оставив в БД. `replace=True`
     заменяет только свою область.
     """
-    telegram_user_id = resolve_telegram_user_id(payload.telegram_user_id, bearer_id)
+    identity = resolve_user_identity(
+        payload.telegram_user_id, payload.vk_user_id, bearer
+    )
     _user, group, target_user_id = _resolve_edit_target(
-        session, telegram_user_id, payload.scope
+        session, identity, payload.scope
     )
 
     if not payload.slots:

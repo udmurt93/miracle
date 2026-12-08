@@ -6,14 +6,17 @@
 
 ## Текущее состояние
 
-- **Шаг 26 закрыт.** Деплой на Railway: единый `entrypoint.py`
-  (автомиграции с ретраями → uvicorn → ожидание `/health` → бот → супервизор
-  с корректным SIGTERM), `Dockerfile` + `.dockerignore`, `railway.toml`
-  (`healthcheckPath = "/health"`) и инструкция `DEPLOY.md`. Схема БД,
-  миграции и бизнес-логика не менялись.
-- **Тесты:** `pytest tests -q` → **1012 passed**, строго офлайн (без Telegram API
+- **Шаг 27.1 закрыт.** Бэкенд-поддержка ВКонтакте: `users.vk_user_id`
+  (уникальный, nullable), `telegram_user_id` стал nullable + CHECK «хотя бы один
+  платформенный id»; `POST /auth/vk` проверяет подпись launch params
+  (`VK_APP_SECRET`, опционально `VK_APP_ID`) и выдаёт Bearer JWT с claim
+  `platform`; все бот-эндпоинты принимают `vk_user_id` наравне с
+  `telegram_user_id`, Bearer-токен имеет приоритет; `/notifications/due`
+  фильтрует по `platform`; `GET /` редиректит на `/app`. VK-бот и VK Mini App
+  ещё не реализованы.
+- **Тесты:** `pytest tests -q` → **1050 passed**, строго офлайн (без Telegram API
   и Gemini).
-- **Alembic head:** `d7a1b2c3e4f5` (Шаг 25.1).
+- **Alembic head:** `e8b2c4d6a901` (Шаг 27.1).
 - **Стек:** Python 3.12, FastAPI, SQLAlchemy 2.0 (sync), Alembic, PostgreSQL 15 +
   psycopg 3, aiogram 3, google-genai + резервный OpenAI-совместимый провайдер,
   pytest. Mini App — ванильный ES-модульный JS без сборки.
@@ -28,14 +31,14 @@
 | `backend/app/models.py` | Group, User, Subject, HomeworkItem, Attachment, Completion, ScheduleEntry, NotificationSettings |
 | `backend/app/crud.py` | работа с БД; `flush()` в CRUD, `commit()` в роутере |
 | `backend/app/schemas.py` | Pydantic-схемы HTTP API |
-| `backend/app/auth.py` | initData → JWT, Bearer-dependency, согласование id |
+| `backend/app/auth.py` | initData/launch params → JWT, Bearer-dependency, согласование id (Telegram/VK) |
 | `backend/app/notifications.py` | местное время, окно срабатывания, сборка сводок |
 | `backend/app/storage.py` | вложения: белый список, magic bytes, save/read/delete; `local` или `s3` |
 | `backend/app/s3_client.py` | S3-совместимое хранилище: path-style URL, подпись AWS SigV4 (stdlib + httpx) |
 | `backend/app/routers/` | `auth`, `groups`, `homework`, `attachments`, `schedule`, `notifications` |
 | `backend/app/llm/client.py` | единственная точка вызова LLM-провайдера |
 | `backend/app/llm/parser.py` | ДЗ, дедуп, расписание, CSV/XLSX, мультифайлы |
-| `backend/alembic/versions/` | миграции до `d7a1b2c3e4f5` |
+| `backend/alembic/versions/` | миграции до `e8b2c4d6a901` |
 | `bot/api_client.py` | единственный HTTP-клиент бота (секрет на всех запросах) |
 | `bot/middlewares.py` | синхронизация профиля `first_name`/`username` |
 | `bot/formatting.py` | чистые HTML-форматтеры и клавиатуры |
@@ -111,6 +114,11 @@
 - Осиротевшая группа после выхода владельца.
 - Миграция Шага 6 требует чистой БД при прод-деплое.
 - Нет теста полного pipeline с реальным LLM (нужен ключ/лимиты).
+- VK-бот и VK Mini App ещё не написаны: бэкенд готов, клиентов нет.
+- `completed_by` в ответах ДЗ содержит только Telegram id — отметки VK-
+  пользователей туда не попадают (нужен отдельный контракт).
+- `downgrade` VK-миграции упадёт, если в БД есть VK-пользователи без
+  `telegram_user_id` — откат требует ручного решения.
 
 ## История
 
@@ -127,13 +135,14 @@
 | 25 | профиль `first_name`/`username`, `X-Internal-Secret` на всех запросах бота, синхронизация профиля, имена в группе и Mini App, UX-фиксы |
 | 26.1 | Railway Bucket/S3 для вложений (SigV4-клиент без boto3), нормализация `DATABASE_URL`, `/health` с проверкой БД |
 | 26.2 | контейнер для Railway: `entrypoint.py`, `Dockerfile`, `.dockerignore`, `railway.toml`, `DEPLOY.md` |
+| 27.1 | VK-бэкенд: `vk_user_id` и CHECK платформенного id, подпись launch params и `POST /auth/vk`, `vk_user_id` во всех API, фильтр `/notifications/due?platform`, `GET /` → `/app` |
 
 ## Что дальше
 
 1. **Деплой на Railway:** развернуть по `DEPLOY.md`, проверить `/health`,
    `/start`, Mini App, вложения в Railway Bucket и парсинг Gemini на живом
    контуре.
-2. **ВКонтакте:** VK-бот и VK Mini App на том же API (авторизация, экраны
-   заданий/расписания/группы), без изменения ядра бэкенда.
+2. **ВКонтакте:** VK-бот и VK Mini App на готовом API (бэкенд Шага 27.1
+   принимает `vk_user_id` и `POST /auth/vk`), без изменения ядра бэкенда.
 3. **Post-MVP:** праздники/переносы, Redis для FSM и альбомов, постраничность,
    закрытие legacy-пути API.

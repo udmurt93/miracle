@@ -15,10 +15,10 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session, joinedload
 
 from backend.app import crud, storage
-from backend.app.auth import BearerUserId, resolve_telegram_user_id
+from backend.app.auth import BearerIdentity, resolve_user_identity
 from backend.app.config import get_settings
 from backend.app.db import get_db
-from backend.app.models import Attachment, Group, User
+from backend.app.models import Attachment, Group
 
 router = APIRouter(prefix="/attachments", tags=["attachments"])
 
@@ -40,8 +40,9 @@ def _not_found() -> HTTPException:
 def download_attachment_endpoint(
     attachment_id: int,
     telegram_user_id: int | None = None,
+    vk_user_id: int | None = None,
     session: Session = Depends(get_db),
-    bearer_id: BearerUserId = None,
+    bearer: BearerIdentity = None,
 ):
     """Отдать файл вложения. Inline — только для безопасных изображений.
 
@@ -49,12 +50,8 @@ def download_attachment_endpoint(
     PDF/архив в контексте домена. Имя файла собирается из id и расширения
     из белого списка, поэтому клиентское имя не попадает в заголовок.
     """
-    resolved_telegram_user_id = resolve_telegram_user_id(
-        telegram_user_id, bearer_id
-    )
-    user = session.scalar(
-        select(User).where(User.telegram_user_id == resolved_telegram_user_id)
-    )
+    identity = resolve_user_identity(telegram_user_id, vk_user_id, bearer)
+    user = crud.find_user_by_identity(session, identity)
     if user is None or user.group_id is None:
         raise _not_found()
 
@@ -104,8 +101,9 @@ def download_attachment_endpoint(
 def delete_attachment_endpoint(
     attachment_id: int,
     telegram_user_id: int | None = None,
+    vk_user_id: int | None = None,
     session: Session = Depends(get_db),
-    bearer_id: BearerUserId = None,
+    bearer: BearerIdentity = None,
 ) -> Response:
     """Удалить вложение (Шаг 23.1).
 
@@ -114,12 +112,8 @@ def delete_attachment_endpoint(
     (404 для остальных). Сначала удаляется строка и commit(), затем файл: при
     откате транзакции запись в БД должна остаться рабочей.
     """
-    resolved_telegram_user_id = resolve_telegram_user_id(
-        telegram_user_id, bearer_id
-    )
-    user = session.scalar(
-        select(User).where(User.telegram_user_id == resolved_telegram_user_id)
-    )
+    identity = resolve_user_identity(telegram_user_id, vk_user_id, bearer)
+    user = crud.find_user_by_identity(session, identity)
     if user is None or user.group_id is None:
         raise _not_found()
     group = session.get(Group, user.group_id)

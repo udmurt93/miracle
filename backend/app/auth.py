@@ -11,12 +11,14 @@ Bearer-токен — JWT HS256 с `sub` = telegram_user_id и `exp`. Секре
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import hmac
 import json
 import time
+from dataclasses import dataclass
 from typing import Annotated
-from urllib.parse import parse_qsl
+from urllib.parse import parse_qsl, urlencode
 
 import jwt
 from fastapi import Depends, Header, HTTPException
@@ -24,6 +26,10 @@ from fastapi import Depends, Header, HTTPException
 from backend.app.config import get_settings
 
 TOKEN_ALGORITHM = "HS256"
+# Платформа, к которой относится `sub` в Bearer-токене. Токены без claim
+# (выпущенные до Шага 27.1) считаются Telegram-токенами.
+PLATFORM_TELEGRAM = "telegram"
+PLATFORM_VK = "vk"
 # Допустимое расхождение часов с Telegram: initData, «пришедший из будущего»
 # больше чем на 5 минут, считаем подделкой.
 FUTURE_TOLERANCE_SECONDS = 300
@@ -121,33 +127,61 @@ def verify_telegram_init_data(
 
 
 def create_access_token(
-    telegram_user_id: int,
+    user_id: int,
     secret: str,
     *,
     ttl_seconds: int = 86400,
     now: int | None = None,
+    platform: str = PLATFORM_TELEGRAM,
 ) -> str:
-    """Выпустить JWT HS256 с telegram_user_id в `sub`."""
+    """Выпустить JWT HS256 с id пользователя в `sub` и платформой.
+
+    `platform` обязателен для VK: один и тот же числовой id может принадлежать
+    и Telegram, и VK, поэтому без claim токены были бы взаимозаменяемы.
+    Telegram-токены сохраняют прежний контракт (claim тоже пишется, но старые
+    токены без него читаются как Telegram).
+    """
     issued_at = int(time.time()) if now is None else now
     payload = {
-        "sub": str(telegram_user_id),
+        "sub": str(user_id),
         "iat": issued_at,
         "exp": issued_at + ttl_seconds,
+        "platform": platform,
     }
     return jwt.encode(payload, secret, algorithm=TOKEN_ALGORITHM)
 
 
-def verify_access_token(
+@dataclass(frozen=True)
+class AuthIdentity:
+    """Кто пришёл по Bearer-токену: платформа и её id пользователя."""
+
+    platform: str
+    user_id: int
+
+    @property
+    def telegram_user_id(self) -> int | None:
+        return self.user_id if self.platform == PLATFORM_TELEGRAM else None
+
+    @property
+    def vk_user_id(self) -> int | None:
+        return self.user_id if self.platform == PLATFORM_VK else None
+
+
+@dataclass(frozen=True)
+class UserIdentity:
+    """Пользователь, определённый по токену или legacy-параметру."""
+
+    telegram_user_id: int | None = None
+    vk_user_id: int | None = None
+
+
+def verify_access_token_identity(
     token: str,
     secret: str,
     *,
     now: int | None = None,
-) -> int:
-    """Проверить JWT и вернуть telegram_user_id из `sub`.
-
-    `exp` проверяется вручную: PyJWT не принимает «текущее время» аргументом,
-    а тестам нужна детерминированная проверка без sleep.
-    """
+) -> AuthIdentity:
+    """Проверить JWT и вернуть платформу вместе с id из `sub`."""
     try:
         payload = jwt.decode(
             token,
@@ -171,10 +205,100 @@ def verify_access_token(
     if current_time >= expires_at:
         raise AuthError("Access token has expired")
 
+    platform = payload.get("platform", PLATFORM_TELEGRAM)
+    if platform not in (PLATFORM_TELEGRAM, PLATFORM_VK):
+        raise AuthError("Access token platform is invalid")
+
     try:
-        return int(payload["sub"])
+        return AuthIdentity(platform=platform, user_id=int(payload["sub"]))
     except (TypeError, ValueError) as exc:
         raise AuthError("Access token subject is invalid") from exc
+
+
+def verify_access_token(
+    token: str,
+    secret: str,
+    *,
+    now: int | None = None,
+) -> int:
+    """Проверить JWT и вернуть id из `sub` (прежний контракт).
+
+    Для VK-токена возвращается vk_user_id; вызывающий, которому важна
+    платформа, должен использовать `verify_access_token_identity`.
+    """
+    return verify_access_token_identity(token, secret, now=now).user_id
+
+
+def _vk_signature(params: dict[str, str], app_secret: str) -> str:
+    """Подпись launch params VK: HMAC-SHA256 по отсортированным `vk_` полям.
+
+    VK подписывает только параметры с префиксом `vk_`, остальные (например,
+    `sign` или добавленные клиентом) в расчёт не входят.
+    """
+    vk_params = {key: value for key, value in params.items() if key.startswith("vk_")}
+    data_check_string = urlencode(sorted(vk_params.items()))
+    digest = hmac.new(
+        app_secret.encode(),
+        data_check_string.encode(),
+        hashlib.sha256,
+    ).digest()
+    return base64.urlsafe_b64encode(digest).decode().rstrip("=")
+
+
+def verify_vk_launch_params(
+    launch_params: str,
+    app_secret: str,
+    *,
+    app_id: int | None = None,
+) -> dict:
+    """Проверить подпись launch params VK Mini App.
+
+    Возвращает словарь с `vk_user_id`, `first_name`, `last_name`, `app_id`.
+    Любая проблема (пустой секрет, битая query-строка, отсутствующий/неверный
+    `sign`, отсутствующий или неположительный `vk_user_id`, чужой `vk_app_id`)
+    — `AuthError`.
+    """
+    if not app_secret:
+        raise AuthError("VK app secret is not configured")
+
+    try:
+        pairs = parse_qsl(
+            (launch_params or "").lstrip("?"),
+            keep_blank_values=True,
+            strict_parsing=True,
+        )
+    except ValueError as exc:
+        raise AuthError("VK launch params are not a valid query string") from exc
+
+    data = dict(pairs)
+    received_sign = data.get("sign")
+    if not received_sign:
+        raise AuthError("VK launch params sign is missing")
+
+    expected_sign = _vk_signature(data, app_secret)
+    if not hmac.compare_digest(expected_sign, received_sign.rstrip("=")):
+        raise AuthError("VK launch params signature is invalid")
+
+    vk_user_id_raw = data.get("vk_user_id")
+    try:
+        vk_user_id = int(vk_user_id_raw) if vk_user_id_raw is not None else None
+    except (TypeError, ValueError) as exc:
+        raise AuthError("VK launch params vk_user_id is invalid") from exc
+    if vk_user_id is None or vk_user_id <= 0:
+        raise AuthError("VK launch params vk_user_id is missing")
+
+    vk_app_id_raw = data.get("vk_app_id")
+    if app_id is not None:
+        # Сравниваем строковое представление: launch params всегда строки.
+        if vk_app_id_raw is None or str(vk_app_id_raw) != str(app_id):
+            raise AuthError("VK launch params vk_app_id does not match")
+
+    return {
+        "vk_user_id": vk_user_id,
+        "app_id": int(vk_app_id_raw) if vk_app_id_raw else None,
+        "first_name": data.get("vk_first_name"),
+        "last_name": data.get("vk_last_name"),
+    }
 
 
 def get_token_secret(settings) -> str:
@@ -184,6 +308,37 @@ def get_token_secret(settings) -> str:
     if settings.telegram_bot_token:
         return hashlib.sha256(settings.telegram_bot_token.encode()).hexdigest()
     raise AuthError("Auth secret is not configured")
+
+
+def get_optional_bearer_identity(
+    authorization: str | None = Header(default=None),
+    x_internal_secret: str | None = Header(default=None),
+) -> AuthIdentity | None:
+    """FastAPI-dependency: платформа и id из Bearer, либо None без заголовка.
+
+    Заголовок есть, но он битый/просроченный — 401. Legacy-путь без Bearer
+    закрывается `X-Internal-Secret`, если `INTERNAL_API_SECRET` задан.
+    """
+    if not authorization:
+        expected = get_settings().internal_api_secret
+        if expected and (
+            not x_internal_secret
+            or not hmac.compare_digest(expected, x_internal_secret)
+        ):
+            raise HTTPException(status_code=401, detail="Invalid internal secret")
+        return None
+
+    scheme, _, token = authorization.partition(" ")
+    if scheme.lower() != "bearer" or not token.strip():
+        raise HTTPException(status_code=401, detail="Invalid Authorization header")
+
+    try:
+        secret = get_token_secret(get_settings())
+        return verify_access_token_identity(token.strip(), secret)
+    except AuthError as exc:
+        raise HTTPException(
+            status_code=401, detail="Invalid or expired access token"
+        ) from exc
 
 
 def get_optional_bearer_user_id(
@@ -244,6 +399,63 @@ def resolve_telegram_user_id(
     return explicit_id
 
 
-# Аннотация с дефолтом None: FastAPI подставляет сюда dependency, а прямой
+def resolve_user_identity(
+    explicit_telegram_id: int | None,
+    explicit_vk_id: int | None,
+    bearer: AuthIdentity | None,
+) -> UserIdentity:
+    """Согласовать платформенные id из тела/query с Bearer-токеном.
+
+    Правило (Шаг 27.1):
+    - есть Bearer — используется пользователь из токена; явные id другой
+      платформы или несовпадающий id — попытка подмены (403);
+    - без Bearer — ровно один из `telegram_user_id` / `vk_user_id`;
+      оба сразу — 400, ни одного — 401 (прежний контракт).
+    """
+    if bearer is not None:
+        if bearer.platform == PLATFORM_VK:
+            if explicit_telegram_id is not None:
+                raise HTTPException(
+                    status_code=403,
+                    detail="telegram_user_id does not match the access token",
+                )
+            if explicit_vk_id is not None and explicit_vk_id != bearer.user_id:
+                raise HTTPException(
+                    status_code=403,
+                    detail="vk_user_id does not match the access token",
+                )
+            return UserIdentity(vk_user_id=bearer.user_id)
+
+        if explicit_vk_id is not None:
+            raise HTTPException(
+                status_code=403,
+                detail="vk_user_id does not match the access token",
+            )
+        if explicit_telegram_id is not None and (
+            explicit_telegram_id != bearer.user_id
+        ):
+            raise HTTPException(
+                status_code=403,
+                detail="telegram_user_id does not match the access token",
+            )
+        return UserIdentity(telegram_user_id=bearer.user_id)
+
+    if explicit_telegram_id is not None and explicit_vk_id is not None:
+        raise HTTPException(
+            status_code=400,
+            detail="Provide either telegram_user_id or vk_user_id, not both",
+        )
+    if explicit_telegram_id is None and explicit_vk_id is None:
+        raise HTTPException(status_code=401, detail="Authentication required")
+    return UserIdentity(
+        telegram_user_id=explicit_telegram_id,
+        vk_user_id=explicit_vk_id,
+    )
+
+
+# Аннотации с дефолтом None: FastAPI подставляет сюда dependency, а прямой
 # вызов функции в тестах получает None (а не объект Depends).
 BearerUserId = Annotated[int | None, Depends(get_optional_bearer_user_id)]
+BearerIdentity = Annotated[
+    AuthIdentity | None, Depends(get_optional_bearer_identity)
+]

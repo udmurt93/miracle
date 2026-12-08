@@ -59,6 +59,12 @@ class Settings(BaseSettings):
     telegram_bot_token: str = ""
     # Username бота — из него собирается deep-link приглашения. Без "@".
     telegram_bot_username: str = "MiracleTracker_bot"
+    # Секрет VK Mini App: им подписываются launch params (query string).
+    # Пустая строка — VK-вход не настроен (503, как пустой TELEGRAM_BOT_TOKEN).
+    vk_app_secret: str = ""
+    # ID приложения VK: если задан, `vk_app_id` из launch params обязан
+    # совпадать. None — проверка выключена (локальная разработка и тесты).
+    vk_app_id: int | None = None
     # Секрет JWT. Если не задан, используется SHA-256 от токена бота: отдельная
     # настройка нужна, чтобы можно было менять её независимо от токена.
     auth_secret: str | None = None

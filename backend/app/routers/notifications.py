@@ -10,13 +10,17 @@ from __future__ import annotations
 
 import hmac
 from datetime import datetime, timezone
+from typing import Literal
 
 from fastapi import APIRouter, Depends, Header, HTTPException, Response
-from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from backend.app import notifications
-from backend.app.auth import BearerUserId, resolve_telegram_user_id
+from backend.app import crud, notifications
+from backend.app.auth import (
+    BearerIdentity,
+    UserIdentity,
+    resolve_user_identity,
+)
 from backend.app.config import get_settings
 from backend.app.db import get_db
 from backend.app.models import NotificationSettings, User
@@ -46,10 +50,8 @@ def _to_settings_out(row: NotificationSettings) -> NotificationSettingsOut:
     )
 
 
-def _resolve_user(session: Session, telegram_user_id: int) -> User:
-    user = session.scalar(
-        select(User).where(User.telegram_user_id == telegram_user_id)
-    )
+def _resolve_user(session: Session, identity: UserIdentity) -> User:
+    user = crud.find_user_by_identity(session, identity)
     if user is None:
         raise HTTPException(status_code=404, detail="User not found")
     return user
@@ -74,16 +76,17 @@ def require_internal_secret(
 @router.get("/settings", response_model=NotificationSettingsOut)
 def get_notification_settings_endpoint(
     telegram_user_id: int | None = None,
+    vk_user_id: int | None = None,
     session: Session = Depends(get_db),
-    bearer_id: BearerUserId = None,
+    bearer: BearerIdentity = None,
 ) -> NotificationSettingsOut:
     """Действующие настройки напоминаний текущего пользователя.
 
     Отсутствие строки — не ошибка: возвращаются дефолты, и строка создаётся,
     чтобы клиент мог сразу делать PATCH.
     """
-    telegram_user_id = resolve_telegram_user_id(telegram_user_id, bearer_id)
-    user = _resolve_user(session, telegram_user_id)
+    identity = resolve_user_identity(telegram_user_id, vk_user_id, bearer)
+    user = _resolve_user(session, identity)
     row = notifications.get_or_create_notification_settings(session, user.id)
     session.commit()
     session.refresh(row)
@@ -94,12 +97,13 @@ def get_notification_settings_endpoint(
 def update_notification_settings_endpoint(
     payload: NotificationSettingsUpdateRequest,
     telegram_user_id: int | None = None,
+    vk_user_id: int | None = None,
     session: Session = Depends(get_db),
-    bearer_id: BearerUserId = None,
+    bearer: BearerIdentity = None,
 ) -> NotificationSettingsOut:
     """Частично обновить настройки текущего пользователя."""
-    telegram_user_id = resolve_telegram_user_id(telegram_user_id, bearer_id)
-    user = _resolve_user(session, telegram_user_id)
+    identity = resolve_user_identity(telegram_user_id, vk_user_id, bearer)
+    user = _resolve_user(session, identity)
     row = notifications.update_notification_settings(session, user.id, payload)
     session.commit()
     session.refresh(row)
@@ -112,10 +116,17 @@ def update_notification_settings_endpoint(
     dependencies=[Depends(require_internal_secret)],
 )
 def due_notifications_endpoint(
+    platform: Literal["telegram", "vk"] | None = None,
     session: Session = Depends(get_db),
 ) -> list[DueNotificationOut]:
-    """Готовые сводки на текущий момент (для планировщика)."""
-    return notifications.collect_due_notifications(session, now_utc=_utc_now())
+    """Готовые сводки на текущий момент (для планировщика).
+
+    `platform` (Шаг 27.1): "telegram"/"vk" — только пользователи этой
+    платформы; без параметра — все, как раньше (Telegram-бот не меняется).
+    """
+    return notifications.collect_due_notifications(
+        session, now_utc=_utc_now(), platform=platform
+    )
 
 
 @router.post(

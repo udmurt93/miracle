@@ -10,6 +10,7 @@ from sqlalchemy import case, delete, func, or_, select, update
 from sqlalchemy.orm import Session, joinedload, selectinload
 
 from backend.app import storage
+from backend.app.auth import UserIdentity
 from backend.app.config import get_settings
 from backend.app.llm.schemas import ParsedHomework
 from backend.app.models import (
@@ -96,21 +97,55 @@ def _generate_unique_invite_code(session: Session) -> str:
     )
 
 
+def find_user_by_identity(session: Session, identity: UserIdentity) -> User | None:
+    """Найти пользователя по платформенному id (Telegram или VK)."""
+    if identity.telegram_user_id is not None:
+        return session.scalar(
+            select(User).where(User.telegram_user_id == identity.telegram_user_id)
+        )
+    if identity.vk_user_id is not None:
+        return session.scalar(
+            select(User).where(User.vk_user_id == identity.vk_user_id)
+        )
+    return None
+
+
+def _find_user_by_platform_id(
+    session: Session,
+    telegram_user_id: int | None,
+    vk_user_id: int | None,
+) -> User | None:
+    """Найти пользователя по одному из платформенных id."""
+    if telegram_user_id is not None:
+        return session.scalar(
+            select(User).where(User.telegram_user_id == telegram_user_id)
+        )
+    if vk_user_id is not None:
+        return session.scalar(select(User).where(User.vk_user_id == vk_user_id))
+    return None
+
+
 def get_or_create_bare_user(
     session: Session,
-    telegram_user_id: int,
+    telegram_user_id: int | None = None,
     full_name: str | None = None,
+    *,
+    vk_user_id: int | None = None,
 ) -> User:
-    """Вернуть пользователя по telegram_user_id, создав его при необходимости.
+    """Вернуть пользователя по id платформы, создав его при необходимости.
 
     Пользователь создаётся без группы: он может существовать до того, как
-    вступит в группу или создаст свою.
+    вступит в группу или создаст свою. Позиционный контракт
+    `(session, telegram_user_id, full_name)` сохранён для старых вызовов;
+    VK-пользователь создаётся через keyword `vk_user_id`.
     """
-    user = session.scalar(
-        select(User).where(User.telegram_user_id == telegram_user_id)
-    )
+    user = _find_user_by_platform_id(session, telegram_user_id, vk_user_id)
     if user is None:
-        user = User(telegram_user_id=telegram_user_id, full_name=full_name)
+        user = User(
+            telegram_user_id=telegram_user_id,
+            vk_user_id=vk_user_id,
+            full_name=full_name,
+        )
         session.add(user)
         session.flush()
         return user
@@ -122,15 +157,21 @@ def get_or_create_bare_user(
 
 def create_group(
     session: Session,
-    owner_telegram_user_id: int,
+    owner_telegram_user_id: int | None = None,
     owner_full_name: str | None = None,
+    *,
+    owner_vk_user_id: int | None = None,
 ) -> tuple[Group, User]:
     """Создать группу, сделав её владельцем указанного пользователя.
 
     Пользователь становится владельцем и получает право публиковать ДЗ.
+    Владелец может быть Telegram- или VK-пользователем.
     """
     owner = get_or_create_bare_user(
-        session, owner_telegram_user_id, owner_full_name
+        session,
+        owner_telegram_user_id,
+        owner_full_name,
+        vk_user_id=owner_vk_user_id,
     )
     group = Group(
         invite_code=_generate_unique_invite_code(session),
@@ -148,8 +189,10 @@ def create_group(
 def join_group_by_code(
     session: Session,
     invite_code: str,
-    telegram_user_id: int,
+    telegram_user_id: int | None = None,
     full_name: str | None = None,
+    *,
+    vk_user_id: int | None = None,
 ) -> Group | None:
     """Присоединить пользователя к группе по инвайт-коду.
 
@@ -164,7 +207,9 @@ def join_group_by_code(
     if group is None:
         return None
 
-    user = get_or_create_bare_user(session, telegram_user_id, full_name)
+    user = get_or_create_bare_user(
+        session, telegram_user_id, full_name, vk_user_id=vk_user_id
+    )
     # Осознанно замещаем группу: это миграция членства, а не то, что
     # get_or_create_bare_user мог бы сделать «случайно».
     user.group_id = group.id
@@ -213,7 +258,12 @@ def can_edit_homework(
     return user_can_post(session, user)
 
 
-def leave_group(session: Session, telegram_user_id: int) -> bool:
+def leave_group(
+    session: Session,
+    telegram_user_id: int | None = None,
+    *,
+    vk_user_id: int | None = None,
+) -> bool:
     """Выйти из текущей группы.
 
     False, если пользователя нет или он и так не в группе.
@@ -224,9 +274,7 @@ def leave_group(session: Session, telegram_user_id: int) -> bool:
     вложений на диске: они принадлежали только ему и после выхода стали бы
     недоступным мусором. Групповые задания, созданные им, остаются в группе.
     """
-    user = session.scalar(
-        select(User).where(User.telegram_user_id == telegram_user_id)
-    )
+    user = _find_user_by_platform_id(session, telegram_user_id, vk_user_id)
     if user is None or user.group_id is None:
         return False
 
@@ -291,20 +339,20 @@ def list_group_members(session: Session, group_id: int) -> list[User]:
 def set_member_can_post(
     session: Session,
     group_id: int,
-    target_telegram_user_id: int,
-    can_post: bool,
+    target_telegram_user_id: int | None = None,
+    can_post: bool = False,
+    *,
+    target_vk_user_id: int | None = None,
 ) -> bool:
     """Выдать/снять право публикации участнику группы.
 
-    False, если такого пользователя в этой группе нет.
+    False, если такого пользователя в этой группе нет. Участник может быть
+    Telegram- или VK-пользователем.
     """
-    user = session.scalar(
-        select(User).where(
-            User.telegram_user_id == target_telegram_user_id,
-            User.group_id == group_id,
-        )
+    user = _find_user_by_platform_id(
+        session, target_telegram_user_id, target_vk_user_id
     )
-    if user is None:
+    if user is None or user.group_id != group_id:
         return False
 
     user.can_post = can_post

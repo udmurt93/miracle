@@ -12,7 +12,11 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from backend.app import crud, storage
-from backend.app.auth import BearerUserId, resolve_telegram_user_id
+from backend.app.auth import (
+    BearerIdentity,
+    UserIdentity,
+    resolve_user_identity,
+)
 from backend.app.config import get_settings
 from backend.app.db import get_db
 from backend.app.llm.parser import (
@@ -115,7 +119,13 @@ def _to_homework_out(
             parsed.clarification_question if parsed is not None else None
         ),
         created_at=item.created_at,
-        completed_by=[c.user.telegram_user_id for c in item.completions],
+        # completed_by исторически содержит Telegram id. У VK-пользователя
+        # его нет — не подставляем None в list[int].
+        completed_by=[
+            c.user.telegram_user_id
+            for c in item.completions
+            if c.user.telegram_user_id is not None
+        ],
         is_duplicate=is_duplicate,
         is_personal=item.personal_user_id is not None,
         can_edit=can_edit,
@@ -154,14 +164,15 @@ def _call_llm(func, *args, **kwargs):
         ) from exc
 
 
-def _resolve_group_for_user(session: Session, telegram_user_id: int) -> tuple[User, Group]:
+def _resolve_group_for_user(
+    session: Session, identity: UserIdentity
+) -> tuple[User, Group]:
     """Найти пользователя и его группу.
 
     404, если пользователя нет; 404, если он ещё не вступил ни в одну группу.
+    Пользователь ищется по платформенному id (Telegram или VK).
     """
-    user = session.scalar(
-        select(User).where(User.telegram_user_id == telegram_user_id)
-    )
+    user = crud.find_user_by_identity(session, identity)
     if user is None:
         raise HTTPException(status_code=404, detail="User not found")
     if user.group_id is None:
@@ -174,7 +185,7 @@ def _resolve_group_for_user(session: Session, telegram_user_id: int) -> tuple[Us
 
 
 def _resolve_homework_author(
-    session: Session, telegram_user_id: int, scope: str
+    session: Session, identity: UserIdentity, scope: str
 ) -> tuple[User, Group]:
     """Пользователь и группа для создания/черновика задания.
 
@@ -182,9 +193,7 @@ def _resolve_homework_author(
     публикации требуется ТОЛЬКО для scope="group"; личное задание может
     создать любой участник (это его собственный список).
     """
-    user = session.scalar(
-        select(User).where(User.telegram_user_id == telegram_user_id)
-    )
+    user = crud.find_user_by_identity(session, identity)
     if user is None:
         raise HTTPException(status_code=404, detail="User not found")
     if user.group_id is None:
@@ -323,7 +332,7 @@ def _delete_stored_files(records: list[dict]) -> None:
 def draft_homework_endpoint(
     payload: HomeworkDraftRequest,
     session: Session = Depends(get_db),
-    bearer_id: BearerUserId = None,
+    bearer: BearerIdentity = None,
 ) -> HomeworkDraftOut:
     """Разобрать сообщение и вернуть черновик. В БД НИЧЕГО не записывается.
 
@@ -331,8 +340,10 @@ def draft_homework_endpoint(
     среди существующих. Запись появляется лишь после подтверждения
     (POST /homework), поэтому мусор вроде «машина» в списке не оседает.
     """
-    telegram_user_id = resolve_telegram_user_id(payload.telegram_user_id, bearer_id)
-    user, group = _resolve_homework_author(session, telegram_user_id, payload.scope)
+    identity = resolve_user_identity(
+        payload.telegram_user_id, payload.vk_user_id, bearer
+    )
+    user, group = _resolve_homework_author(session, identity, payload.scope)
 
     # Предметы активного расписания участника (Шаг 18) — приоритетный список
     # для парсера: «матан» должно вернуться как «Математический анализ», иначе
@@ -421,11 +432,13 @@ def draft_homework_endpoint(
 def confirm_homework_endpoint(
     payload: HomeworkConfirmRequest,
     session: Session = Depends(get_db),
-    bearer_id: BearerUserId = None,
+    bearer: BearerIdentity = None,
 ) -> HomeworkOut:
     """Сохранить подтверждённый черновик. LLM здесь не вызывается вообще."""
-    telegram_user_id = resolve_telegram_user_id(payload.telegram_user_id, bearer_id)
-    user, group = _resolve_homework_author(session, telegram_user_id, payload.scope)
+    identity = resolve_user_identity(
+        payload.telegram_user_id, payload.vk_user_id, bearer
+    )
+    user, group = _resolve_homework_author(session, identity, payload.scope)
 
     if payload.duplicate_of_id is not None:
         existing = session.get(HomeworkItem, payload.duplicate_of_id)
@@ -496,11 +509,12 @@ def confirm_homework_endpoint(
 @router.get("", response_model=list[HomeworkOut])
 def list_homework_endpoint(
     telegram_user_id: int | None = None,
+    vk_user_id: int | None = None,
     include_archived: bool = False,
     sort_by: Literal["subject", "deadline"] = "subject",
     scope: Literal["all", "group", "personal"] = "all",
     session: Session = Depends(get_db),
-    bearer_id: BearerUserId = None,
+    bearer: BearerIdentity = None,
 ) -> list[HomeworkOut]:
     """Список заданий группы. По умолчанию без архива (просрочка > 7 дней).
 
@@ -511,8 +525,8 @@ def list_homework_endpoint(
     `scope` (Шаг 23.1): "all" — групповые + СВОИ личные (чужие личные не
     видны никогда), "group" — только групповые, "personal" — только свои.
     """
-    telegram_user_id = resolve_telegram_user_id(telegram_user_id, bearer_id)
-    user, group = _resolve_group_for_user(session, telegram_user_id)
+    identity = resolve_user_identity(telegram_user_id, vk_user_id, bearer)
+    user, group = _resolve_group_for_user(session, identity)
     items = crud.list_homework(
         session,
         group.id,
@@ -541,16 +555,17 @@ def list_homework_endpoint(
 @router.get("/search", response_model=list[HomeworkOut])
 def search_homework_endpoint(
     telegram_user_id: int | None = None,
+    vk_user_id: int | None = None,
     q: str = Query(default="", max_length=200),
     session: Session = Depends(get_db),
-    bearer_id: BearerUserId = None,
+    bearer: BearerIdentity = None,
 ) -> list[HomeworkOut]:
     """Поиск по предмету и описанию всех заданий группы, включая архивные."""
     if not q.strip():
         raise HTTPException(status_code=400, detail="Search query is empty")
 
-    telegram_user_id = resolve_telegram_user_id(telegram_user_id, bearer_id)
-    user, group = _resolve_group_for_user(session, telegram_user_id)
+    identity = resolve_user_identity(telegram_user_id, vk_user_id, bearer)
+    user, group = _resolve_group_for_user(session, identity)
     items = crud.search_homework(session, group.id, q, user_id=user.id)
     deadlines = crud.resolve_homework_deadlines(
         session, group.id, items, user_id=user.id
@@ -570,7 +585,7 @@ def add_attachment_endpoint(
     homework_id: int,
     payload: AttachmentAddRequest,
     session: Session = Depends(get_db),
-    bearer_id: BearerUserId = None,
+    bearer: BearerIdentity = None,
 ) -> AttachmentOut:
     """Добавить вложение к уже сохранённому заданию своей группы.
 
@@ -580,10 +595,12 @@ def add_attachment_endpoint(
     запрашивающего, поэтому чужое неотличимо от несуществующего (404).
     Лимит `MAX_ATTACHMENTS_PER_HOMEWORK` проверяется до сохранения файла.
     """
-    telegram_user_id = resolve_telegram_user_id(payload.telegram_user_id, bearer_id)
+    identity = resolve_user_identity(
+        payload.telegram_user_id, payload.vk_user_id, bearer
+    )
     # scope="personal" здесь значит «без проверки права публикации»: оно нужно
     # только для групповых заданий и проверяется ниже в _require_homework_edit.
-    user, group = _resolve_homework_author(session, telegram_user_id, "personal")
+    user, group = _resolve_homework_author(session, identity, "personal")
 
     item = crud.get_homework_by_id(session, group.id, homework_id)
     if item is None:
@@ -615,16 +632,17 @@ def add_attachment_endpoint(
 def get_homework_endpoint(
     homework_id: int,
     telegram_user_id: int | None = None,
+    vk_user_id: int | None = None,
     session: Session = Depends(get_db),
-    bearer_id: BearerUserId = None,
+    bearer: BearerIdentity = None,
 ) -> HomeworkOut:
     """Одно задание своей группы вместе с вложениями (для отправки файлов в боте).
 
     Задание чужой группы неотличимо от несуществующего: 404 в обоих случаях.
     Чужое ЛИЧНОЕ задание — тоже 404 (Шаг 23.1).
     """
-    telegram_user_id = resolve_telegram_user_id(telegram_user_id, bearer_id)
-    user, group = _resolve_group_for_user(session, telegram_user_id)
+    identity = resolve_user_identity(telegram_user_id, vk_user_id, bearer)
+    user, group = _resolve_group_for_user(session, identity)
 
     item = _get_homework_for_view(session, user, group, homework_id)
     deadlines = crud.resolve_homework_deadlines(
@@ -641,8 +659,9 @@ def get_homework_endpoint(
 def toggle_completion_endpoint(
     homework_id: int,
     telegram_user_id: int | None = None,
+    vk_user_id: int | None = None,
     session: Session = Depends(get_db),
-    bearer_id: BearerUserId = None,
+    bearer: BearerIdentity = None,
 ) -> dict[str, bool]:
     """Переключить отметку выполнения своей группы.
 
@@ -650,8 +669,8 @@ def toggle_completion_endpoint(
     несуществующего (404). Без этой проверки любой зарегистрированный
     пользователь мог бы отмечать/снимать чужие задания, зная id.
     """
-    telegram_user_id = resolve_telegram_user_id(telegram_user_id, bearer_id)
-    user, group = _resolve_group_for_user(session, telegram_user_id)
+    identity = resolve_user_identity(telegram_user_id, vk_user_id, bearer)
+    user, group = _resolve_group_for_user(session, identity)
 
     item = _get_homework_for_view(session, user, group, homework_id)
 
@@ -665,8 +684,9 @@ def update_homework_endpoint(
     homework_id: int,
     payload: HomeworkUpdateRequest,
     telegram_user_id: int | None = None,
+    vk_user_id: int | None = None,
     session: Session = Depends(get_db),
-    bearer_id: BearerUserId = None,
+    bearer: BearerIdentity = None,
 ) -> HomeworkOut:
     """Частично обновить задание (Шаг 23.1).
 
@@ -678,8 +698,8 @@ def update_homework_endpoint(
     даты, явная дата выключает плавающий режим, `deadline=null` снимает срок,
     а смена предмета у плавающего задания пересчитывает его автоматически.
     """
-    telegram_user_id = resolve_telegram_user_id(telegram_user_id, bearer_id)
-    user, group = _resolve_group_for_user(session, telegram_user_id)
+    identity = resolve_user_identity(telegram_user_id, vk_user_id, bearer)
+    user, group = _resolve_group_for_user(session, identity)
 
     item = crud.get_homework_by_id(session, group.id, homework_id)
     if item is None:
@@ -713,8 +733,9 @@ def update_homework_endpoint(
 def delete_homework_endpoint(
     homework_id: int,
     telegram_user_id: int | None = None,
+    vk_user_id: int | None = None,
     session: Session = Depends(get_db),
-    bearer_id: BearerUserId = None,
+    bearer: BearerIdentity = None,
 ) -> Response:
     """Удалить задание вместе с вложениями и отметками выполнения (Шаг 23.1).
 
@@ -722,8 +743,8 @@ def delete_homework_endpoint(
     транзакция откатится, строки в БД останутся рабочими. Отсутствие файла
     на диске не ломает ответ (`delete_attachment_file` молча пропускает).
     """
-    telegram_user_id = resolve_telegram_user_id(telegram_user_id, bearer_id)
-    user, group = _resolve_group_for_user(session, telegram_user_id)
+    identity = resolve_user_identity(telegram_user_id, vk_user_id, bearer)
+    user, group = _resolve_group_for_user(session, identity)
 
     item = crud.get_homework_by_id(session, group.id, homework_id)
     if item is None:

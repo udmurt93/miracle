@@ -94,6 +94,7 @@ def test_patch_users_me_updates_and_normalizes(client) -> None:
     assert response.status_code == 200, response.text
     assert response.json() == {
         "telegram_user_id": 7002,
+        "vk_user_id": None,
         "first_name": None,
         "username": "new_name",
     }

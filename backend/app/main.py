@@ -2,7 +2,7 @@ import logging
 from pathlib import Path
 
 from fastapi import Depends, FastAPI
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import text
 from sqlalchemy.orm import Session
@@ -49,6 +49,16 @@ def health(session: Session = Depends(get_db)):
             content={"status": "error", "detail": "database unavailable"},
         )
     return {"status": "ok"}
+
+
+@app.get("/", include_in_schema=False)
+def root_redirect() -> RedirectResponse:
+    """Корень сайта → Mini App: чтобы домен не отдавал 404.
+
+    307 сохраняет метод и явно сообщает клиенту, что это временный редирект
+    на приложение, а не отдельная страница.
+    """
+    return RedirectResponse(url="/app", status_code=307)
 
 
 # Mini App — обычная статика без сборщика. `/app` и `/app/` отдают один и тот
