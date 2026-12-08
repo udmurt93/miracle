@@ -3,6 +3,16 @@
  * Без внешних шрифтов и иконок: системный шрифт + inline SVG.
  */
 
+:root {
+  /* VK Bridge присылает insets через VKWebAppUpdateConfig (platform.js).
+   * Отступы складываются с CSS safe-area, чтобы верхняя панель ВК не
+   * перекрывала интерфейс. */
+  --vk-inset-top: 0px;
+  --vk-inset-bottom: 0px;
+  --app-safe-top: max(env(safe-area-inset-top, 0px), var(--vk-inset-top));
+  --app-safe-bottom: max(env(safe-area-inset-bottom, 0px), var(--vk-inset-bottom));
+}
+
 :root,
 :root[data-theme="light"] {
   color-scheme: light;
@@ -152,7 +162,7 @@ img {
 
 .screen {
   min-height: 100dvh;
-  padding: 18px 18px calc(88px + env(safe-area-inset-bottom));
+  padding: calc(18px + var(--app-safe-top)) 18px calc(88px + var(--app-safe-bottom));
 }
 
 .view-host {
@@ -189,7 +199,7 @@ a:focus-visible {
   grid-template-columns: repeat(4, 1fr);
   width: 100%;
   max-width: 520px;
-  padding: 6px 8px calc(6px + env(safe-area-inset-bottom));
+  padding: 6px 8px calc(6px + var(--app-safe-bottom));
   transform: translateX(-50%);
   border-top: 1px solid var(--divider);
   background: var(--glass);
@@ -230,7 +240,7 @@ a:focus-visible {
   align-items: center;
   justify-content: center;
   min-height: 100dvh;
-  padding: 28px 22px calc(28px + env(safe-area-inset-bottom));
+  padding: calc(28px + var(--app-safe-top)) 22px calc(28px + var(--app-safe-bottom));
 }
 
 .onboarding-inner {
@@ -1051,7 +1061,7 @@ a:focus-visible {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  padding: 10px 18px calc(16px + env(safe-area-inset-bottom));
+  padding: 10px 18px calc(16px + var(--app-safe-bottom));
   border-top: 1px solid var(--divider);
   background: var(--bg);
 }
@@ -1510,7 +1520,7 @@ a:focus-visible {
 }
 
 .modal-footer {
-  padding: 10px 18px calc(16px + env(safe-area-inset-bottom));
+  padding: 10px 18px calc(16px + var(--app-safe-bottom));
   border-top: 1px solid var(--divider);
   background: var(--bg);
 }
@@ -1537,7 +1547,7 @@ a:focus-visible {
 
 .lightbox-close {
   position: absolute;
-  top: calc(14px + env(safe-area-inset-top));
+  top: calc(14px + var(--app-safe-top));
   right: 14px;
   display: flex;
   align-items: center;
@@ -2960,7 +2970,7 @@ a:focus-visible {
 .toast-root {
   position: fixed;
   left: 50%;
-  bottom: calc(78px + env(safe-area-inset-bottom));
+  bottom: calc(78px + var(--app-safe-bottom));
   z-index: 400;
   display: flex;
   flex-direction: column;

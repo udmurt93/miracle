@@ -1,13 +1,28 @@
 /**
- * Адаптер платформы: Telegram Mini App + автономный браузерный fallback.
+ * Адаптер платформы: Telegram Mini App + VK Mini App + автономный браузерный
+ * fallback.
  *
- * Все обращения к window.Telegram идут через этот модуль. Страница должна
- * работать в обычном браузере без VPN и без загруженного telegram-web-app.js,
+ * Все обращения к window.Telegram и window.vkBridge идут через этот модуль.
+ * Страница должна работать в обычном браузере без VPN и без загруженных SDK,
  * поэтому ни одна функция здесь не является обязательной.
  */
 
 const TELEGRAM_WAIT_MS = 1500;
+const VK_WAIT_MS = 1500;
+const VK_PROFILE_TIMEOUT_MS = 1500;
 const POLL_MS = 50;
+
+export const PLATFORM_TELEGRAM = 'telegram';
+export const PLATFORM_VK = 'vk';
+export const PLATFORM_DEV = 'dev';
+export const PLATFORM_WEB = 'web';
+
+/**
+ * Исходный query string фиксируем при импорте, до любых изменений URL.
+ * VK требует передать launch params в POST /auth/vk ровно в том виде,
+ * в котором их выдал клиент.
+ */
+const ORIGINAL_SEARCH = window.location.search || '';
 
 export function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -15,6 +30,10 @@ export function sleep(ms) {
 
 function telegram() {
   return window.Telegram?.WebApp || null;
+}
+
+function vkBridge() {
+  return window.vkBridge || null;
 }
 
 function hashParams() {
@@ -26,13 +45,116 @@ function searchParams() {
   return new URLSearchParams(window.location.search || '');
 }
 
+function originalSearchParams() {
+  return new URLSearchParams(ORIGINAL_SEARCH);
+}
+
+/** ВК передал подписанные launch params в query string. */
+export function isVk() {
+  const params = originalSearchParams();
+  return params.has('vk_user_id') && params.has('sign');
+}
+
 /**
- * Если открыты по dev-ссылке — ждать Telegram бессмысленно.
- * Если Telegram уже передал tgWebAppData в hash, ждём SDK мягко: скрипт грузится
- * с `async` и при живом VPN появится в пределах пары сотен миллисекунд.
+ * Автоопределение платформы.
+ *
+ * Порядок важен: Telegram SDK с непустым initData — самый надёжный признак;
+ * затем подписанный VK-запуск (`vk_user_id` + `sign`); затем dev-ссылка.
+ */
+export function getPlatform() {
+  if (telegram()?.initData) {
+    return PLATFORM_TELEGRAM;
+  }
+  if (isVk()) {
+    return PLATFORM_VK;
+  }
+  if (getDevUserId() !== null) {
+    return PLATFORM_DEV;
+  }
+  return PLATFORM_WEB;
+}
+
+/** Исходный query string без ведущего `?` — payload для POST /auth/vk. */
+export function getLaunchParams() {
+  return ORIGINAL_SEARCH.replace(/^\?/, '');
+}
+
+export function getVkUserId() {
+  const raw = originalSearchParams().get('vk_user_id');
+  if (!raw) {
+    return null;
+  }
+  const value = Number(raw);
+  return Number.isFinite(value) && value > 0 ? Math.trunc(value) : null;
+}
+
+export function getVkAppId() {
+  const raw = originalSearchParams().get('vk_app_id');
+  if (!raw) {
+    return null;
+  }
+  const value = Number(raw);
+  return Number.isFinite(value) && value > 0 ? Math.trunc(value) : null;
+}
+
+/**
+ * Стартовый код приглашения из VK-диплинка.
+ *
+ * Поддерживаются оба вида: `#join_CODE` и просто `#CODE`. Telegram-хэш
+ * (`tgWebAppData=...`) сюда не попадает: `=` в хэше означает query, а не код.
+ */
+export function getVkInviteCode() {
+  if (!isVk()) {
+    return '';
+  }
+  const raw = (window.location.hash || '').replace(/^#/, '').split('&')[0];
+  if (!raw || raw.includes('=')) {
+    return '';
+  }
+  let value = raw;
+  try {
+    value = decodeURIComponent(raw);
+  } catch {
+    // Битый процентный escape не должен ломать запуск — используем как есть.
+  }
+  return value.replace(/^\/+/, '').replace(/^join_/i, '').trim();
+}
+
+/**
+ * Ссылка приглашения под текущую платформу.
+ *
+ * VK с известным app id даёт диплинк `https://vk.com/app<id>#join_<CODE>`;
+ * без app id остаётся только код. В Telegram используется ссылка бэкенда.
+ */
+export function inviteLinkFor(code, telegramLink = '') {
+  const value = String(code || '').trim();
+  if (!value) {
+    return telegramLink || '';
+  }
+  if (isVk()) {
+    const appId = getVkAppId();
+    return appId ? `https://vk.com/app${appId}#join_${value}` : value;
+  }
+  return telegramLink || value;
+}
+
+/**
+ * Если открыты по dev-ссылке — ждать SDK бессмысленно.
+ * В VK bridge грузится с `async`; ждём его мягко, но авторизация всё равно
+ * возможна по launch params без bridge.
+ * Если Telegram уже передал tgWebAppData в hash, ждём SDK мягко: скрипт
+ * грузится с `async` и при живом VPN появится в пределах пары сотен
+ * миллисекунд.
  */
 export async function waitForPlatform() {
-  if (getDevUserId() !== null) {
+  if (getPlatform() === PLATFORM_DEV) {
+    return;
+  }
+  if (isVk()) {
+    const startedAt = Date.now();
+    while (!vkBridge() && Date.now() - startedAt < VK_WAIT_MS) {
+      await sleep(POLL_MS);
+    }
     return;
   }
   if (!hashParams().has('tgWebAppData')) {
@@ -78,6 +200,130 @@ export function getDevUserId() {
   }
   const value = Number(raw);
   return Number.isFinite(value) && value > 0 ? Math.trunc(value) : null;
+}
+
+/**
+ * Отправка метода в VK Bridge с коротким таймаутом.
+ *
+ * Возвращает `null`, если bridge недоступен, метод не ответил вовремя или
+ * упал. Никакие ошибки наружу не пробрасываются: в офлайне/чужом клиенте
+ * приложение должно продолжить работу.
+ */
+export function vkSend(method, params = {}, timeoutMs = 4000) {
+  const bridge = vkBridge();
+  if (!bridge?.send) {
+    return Promise.resolve(null);
+  }
+
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (value) => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      clearTimeout(timer);
+      resolve(value);
+    };
+    const timer = setTimeout(() => finish(null), timeoutMs);
+
+    try {
+      Promise.resolve(bridge.send(method, params)).then(
+        (value) => finish(value ?? true),
+        () => finish(null),
+      );
+    } catch {
+      finish(null);
+    }
+  });
+}
+
+/** Профиль из VK Bridge; при таймауте — данные из launch params. */
+export async function getVkProfile() {
+  const params = originalSearchParams();
+  let firstName = String(params.get('vk_first_name') || '').trim();
+  let lastName = String(params.get('vk_last_name') || '').trim();
+  let username = null;
+
+  const info = await vkSend('VKWebAppGetUserInfo', {}, VK_PROFILE_TIMEOUT_MS);
+  if (info && typeof info === 'object') {
+    firstName = String(info.first_name || firstName || '').trim();
+    lastName = String(info.last_name || lastName || '').trim();
+    if (info.username) {
+      username = String(info.username).trim() || null;
+    }
+  }
+
+  // Бэкенд нормализует username сам, но ведущий "@" здесь не нужен.
+  if (username) {
+    username = username.replace(/^@+/, '') || null;
+  }
+
+  const fullName = [firstName, lastName].filter(Boolean).join(' ').trim();
+  return { first_name: fullName || null, username };
+}
+
+function insetValue(insets, key) {
+  if (!insets) {
+    return 0;
+  }
+  const source = Array.isArray(insets) ? insets[0] : insets;
+  const value = Number(source?.[key]);
+  return Number.isFinite(value) && value > 0 ? value : 0;
+}
+
+function applyVkInsets(insets) {
+  const root = document.documentElement;
+  const top = insetValue(insets, 'top');
+  const bottom = insetValue(insets, 'bottom');
+  if (top > 0) {
+    root.style.setProperty('--vk-inset-top', `${top}px`);
+  }
+  if (bottom > 0) {
+    root.style.setProperty('--vk-inset-bottom', `${bottom}px`);
+  }
+}
+
+/**
+ * VK Bridge присылает VKWebAppUpdateConfig с insets. CSS использует
+ * переменные `--vk-inset-*`, поэтому верхняя панель не перекрывается.
+ */
+export function setupVkViewport() {
+  if (!isVk()) {
+    return;
+  }
+  const bridge = vkBridge();
+  if (!bridge?.subscribe) {
+    return;
+  }
+  try {
+    bridge.subscribe((event) => {
+      const detail = event?.detail;
+      if (detail?.type !== 'VKWebAppUpdateConfig') {
+        return;
+      }
+      applyVkInsets(detail.data?.insets);
+    });
+  } catch {
+    // Старые версии bridge могут не поддерживать subscribe.
+  }
+}
+
+/**
+ * Инициализация VK Mini App. Все вызовы мягкие: если bridge недоступен,
+ * приложение продолжает работать через launch params и обычный браузерный UI.
+ */
+export async function initVk() {
+  if (!isVk()) {
+    return;
+  }
+  setupVkViewport();
+  await vkSend('VKWebAppInit', {}, VK_PROFILE_TIMEOUT_MS);
+  await vkSend(
+    'VKWebAppSetViewSettings',
+    { status_bar_style: 'dark', action_bar_color: '#ffffff' },
+    VK_PROFILE_TIMEOUT_MS,
+  );
 }
 
 /**
@@ -139,9 +385,17 @@ export function expand() {
   }
 }
 
-/** Копирование текста: Clipboard API с fallback на textarea. */
+/** Копирование текста: VK Bridge → Clipboard API → textarea. */
 export async function copyText(text) {
   const value = String(text ?? '');
+
+  if (isVk()) {
+    const result = await vkSend('VKWebAppCopyText', { text: value }, 1500);
+    if (result !== null) {
+      return true;
+    }
+  }
+
   try {
     if (navigator.clipboard?.writeText) {
       await navigator.clipboard.writeText(value);

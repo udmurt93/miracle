@@ -5,12 +5,12 @@
  * приглашения, QR, политику публикации и участников. Отдельный под-экран
  * (только владельцу) меняет права публикации и режим расписания.
  *
- * Имена/коды выводятся через textContent — данные приходят из Telegram и не
- * должны интерпретироваться как HTML.
+ * Имена/коды выводятся через textContent — данные приходят из Telegram/VK и
+ * не должны интерпретироваться как HTML.
  */
 
 import * as icons from '../icons.js';
-import { copyText, haptic } from '../platform.js';
+import { copyText, haptic, inviteLinkFor } from '../platform.js';
 import { el, icon, initials } from '../ui.js';
 import * as notificationsView from './notifications.js';
 
@@ -28,6 +28,18 @@ function memberUsername(member) {
   return String(member.username || '').trim().replace(/^@+/, '');
 }
 
+function memberPlatformId(member) {
+  const telegramId = member.telegram_user_id;
+  if (telegramId !== null && telegramId !== undefined && telegramId !== '') {
+    return `#${telegramId}`;
+  }
+  const vkId = member.vk_user_id;
+  if (vkId !== null && vkId !== undefined && vkId !== '') {
+    return `VK #${vkId}`;
+  }
+  return '';
+}
+
 function memberPrimary(member) {
   const firstName = String(member.first_name || '').trim();
   if (firstName) {
@@ -37,7 +49,12 @@ function memberPrimary(member) {
   if (username) {
     return `@${username}`;
   }
-  return `Участник #${member.telegram_user_id}`;
+  const fullName = String(member.full_name || '').trim();
+  if (fullName) {
+    return fullName;
+  }
+  const platformId = memberPlatformId(member);
+  return platformId ? `Участник ${platformId}` : 'Участник';
 }
 
 function memberSecondary(member) {
@@ -189,7 +206,10 @@ async function openQrModal(ctx, group) {
     loader,
     image,
     el('div', { class: 'qr-code', text: group.invite_code || '' }),
-    el('div', { class: 'qr-link', text: group.invite_link || '' }),
+    el('div', {
+      class: 'qr-link',
+      text: inviteLinkFor(group.invite_code, group.invite_link),
+    }),
     error,
   );
 
@@ -260,6 +280,7 @@ function confirmLeave(ctx) {
 function renderGroupMain(container, ctx, group, members) {
   const isOwner = Boolean(group.is_owner);
   const policy = POLICY_SHORT[group.posting_policy] || 'только владелец';
+  const inviteLink = inviteLinkFor(group.invite_code, group.invite_link);
 
   const qrButton = el(
     'button',
@@ -325,7 +346,7 @@ function renderGroupMain(container, ctx, group, members) {
           }),
           inviteItem({
             label: 'Ссылка-приглашение',
-            value: group.invite_link || '',
+            value: inviteLink,
             toastText: 'Ссылка скопирована',
             ctx,
           }),
@@ -443,7 +464,7 @@ function renderGroupSettings(container, ctx, group, members) {
       const toggle = el('input', {
         type: 'checkbox',
         class: 'switch-input switch-input--compact',
-        'aria-label': `Право добавлять ДЗ: ${member.full_name || 'участник'}`,
+        'aria-label': `Право добавлять ДЗ: ${member.full_name || memberPrimary(member)}`,
       });
       toggle.checked = Boolean(member.can_post);
       toggle.addEventListener('change', async () => {
@@ -452,6 +473,7 @@ function renderGroupSettings(container, ctx, group, members) {
           await ctx.api.setMemberPermission(
             member.telegram_user_id,
             toggle.checked,
+            member.vk_user_id,
           );
           haptic('success');
           ctx.toast(

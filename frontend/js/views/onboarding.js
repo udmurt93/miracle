@@ -1,13 +1,24 @@
 /**
  * Авторизация и онбординг Mini App.
  *
- * Приоритет источников входа: signed initData → ?dev_user_id= (только при
- * WEBAPP_DEV_MODE=true на бэкенде) → экран «откройте через бота».
- * Инвайт из start_param применяется автоматически до запроса группы.
+ * Приоритет источников входа: Telegram initData → подписанные launch params
+ * VK → ?dev_user_id= (только при WEBAPP_DEV_MODE=true на бэкенде) → экран
+ * «откройте из мессенджера». Инвайт из Telegram start_param или VK-хэша
+ * `#join_CODE` применяется автоматически до запроса группы.
  */
 
 import * as icons from '../icons.js';
-import { getDevUserId, getInitData, getStartParam, haptic } from '../platform.js';
+import {
+  getDevUserId,
+  getInitData,
+  getLaunchParams,
+  getPlatform,
+  getStartParam,
+  getVkInviteCode,
+  getVkProfile,
+  haptic,
+  PLATFORM_VK,
+} from '../platform.js';
 import { el, icon } from '../ui.js';
 
 function normalizeInvite(raw) {
@@ -22,29 +33,46 @@ function normalizeInvite(raw) {
 }
 
 export async function authenticate(ctx) {
+  const platformName = getPlatform();
   const initData = getInitData();
   const devUserId = getDevUserId();
   const startParam = getStartParam();
+  const isVk = platformName === PLATFORM_VK;
 
-  if (!initData && devUserId === null) {
+  if (!isVk && !initData && devUserId === null) {
     return { status: 'no-telegram' };
   }
 
   let auth;
   try {
-    auth = initData
-      ? await ctx.api.loginTelegram(initData)
-      : await ctx.api.loginDev(devUserId, `dev_${devUserId}`);
+    if (isVk) {
+      // VK Bridge может быть недоступен (офлайн/старый WebView) — имя тогда
+      // возьмётся из launch params, а вход всё равно продолжится.
+      const profile = await getVkProfile();
+      auth = await ctx.api.loginVk(
+        getLaunchParams(),
+        profile.first_name,
+        profile.username,
+      );
+    } else {
+      auth = initData
+        ? await ctx.api.loginTelegram(initData)
+        : await ctx.api.loginDev(devUserId, `dev_${devUserId}`);
+    }
   } catch (error) {
     return { status: 'error', error };
   }
 
   ctx.api.setToken(auth.access_token);
   ctx.state.auth = auth;
-  ctx.state.myId = auth.telegram_user_id;
+  // VK-пользователь не имеет telegram_user_id — для UI и отметок нужен
+  // платформенный id.
+  ctx.state.myId = auth.telegram_user_id ?? auth.vk_user_id ?? null;
 
   // Глубокий инвайт: группа ещё не выбрана, значит код можно применить.
-  const inviteCode = normalizeInvite(startParam);
+  const inviteCode = normalizeInvite(
+    isVk ? getVkInviteCode() : startParam,
+  );
   if (auth.group_id === null && inviteCode) {
     try {
       await ctx.api.joinGroup(inviteCode);
@@ -81,7 +109,7 @@ export function renderNoTelegram(container, ctx) {
         el('p', { class: 'brand-subtitle', text: 'Умный трекер домашних заданий' }),
         el('p', {
           class: 'onboarding-hint',
-          text: 'Откройте приложение через Telegram-бота @MiracleTracker_bot',
+          text: 'Откройте приложение из Telegram или ВКонтакте',
         }),
         ctx.state.authError
           ? el('p', {

@@ -103,6 +103,18 @@ export function loginDev(telegramUserId, username = null) {
   });
 }
 
+/** Обмен подписанных launch params VK Mini App на Bearer-токен. */
+export function loginVk(launchParams, firstName = null, username = null) {
+  return request('/auth/vk', {
+    method: 'POST',
+    body: {
+      launch_params: launchParams,
+      first_name: firstName,
+      username,
+    },
+  });
+}
+
 /* --- Группа --- */
 
 export function getMyGroup() {
@@ -129,12 +141,22 @@ export function updatePublishPolicy(policy) {
   return request('/groups/policy', { method: 'POST', body: { policy } });
 }
 
-/** Выдать/отозвать право публикации у участника (только владелец). */
-export function setMemberPermission(targetTelegramUserId, canPost) {
+/**
+ * Выдать/отозвать право публикации у участника (только владелец).
+ *
+ * Ровно один из id заполнен: Telegram-участник идёт по telegram id, VK —
+ * по vk_user_id.
+ */
+export function setMemberPermission(
+  targetTelegramUserId,
+  canPost,
+  targetVkUserId = null,
+) {
   return request('/groups/members/permission', {
     method: 'POST',
     body: {
-      target_telegram_user_id: targetTelegramUserId,
+      target_telegram_user_id: targetTelegramUserId ?? null,
+      target_vk_user_id: targetVkUserId ?? null,
       can_post: Boolean(canPost),
     },
   });

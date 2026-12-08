@@ -97,7 +97,7 @@ function attachmentCard(attachment, index, ctx, urls) {
     html: icons.download(20),
     onClick: async () => {
       if (!attachment.download_url) {
-        ctx.toast('Файл доступен только в Telegram');
+        ctx.toast('Файл недоступен для скачивания');
         return;
       }
       try {

@@ -21,8 +21,11 @@
   <div id="toast-root" class="toast-root" aria-live="polite"></div>
 
   <!-- async обязателен: без сети (локальный браузер без VPN) страница не ждёт
-       таймаут загрузки telegram.org и сразу показывает fallback-UI. -->
+       таймаут загрузки внешних SDK и сразу показывает fallback-UI. Оба SDK
+       необязательны: приложение само определяет платформу и не падает, если
+       один из них не загрузился. -->
   <script src="https://telegram.org/js/telegram-web-app.js" async></script>
+  <script src="https://unpkg.com/@vkontakte/vk-bridge/dist/browser.min.js" async></script>
   <script type="module" src="/app/js/app.js"></script>
 </body>
 </html>

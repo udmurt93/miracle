@@ -321,6 +321,8 @@ async function main() {
   await platform.waitForPlatform();
   platform.ready();
   platform.expand();
+  // VK Bridge необязателен: инициализация мягкая и не блокирует вход.
+  await platform.initVk();
   registerPlatformEvents();
   applyTheme();
   await bootstrap();

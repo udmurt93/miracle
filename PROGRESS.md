@@ -6,15 +6,19 @@
 
 ## Текущее состояние
 
-- **Шаг 27.1 закрыт.** Бэкенд-поддержка ВКонтакте: `users.vk_user_id`
-  (уникальный, nullable), `telegram_user_id` стал nullable + CHECK «хотя бы один
-  платформенный id»; `POST /auth/vk` проверяет подпись launch params
-  (`VK_APP_SECRET`, опционально `VK_APP_ID`) и выдаёт Bearer JWT с claim
-  `platform`; все бот-эндпоинты принимают `vk_user_id` наравне с
-  `telegram_user_id`, Bearer-токен имеет приоритет; `/notifications/due`
-  фильтрует по `platform`; `GET /` редиректит на `/app`. VK-бот и VK Mini App
-  ещё не реализованы.
-- **Тесты:** `pytest tests -q` → **1050 passed**, строго офлайн (без Telegram API
+- **Шаг 27.2 закрыт.** Один фронтенд для Telegram и VK Mini App: рядом с
+  Telegram SDK подключается VK Bridge (оба `async`, оба необязательны);
+  `platform.js` определяет платформу по `initData` / `vk_user_id`+`sign` /
+  `?dev_user_id=`, сохраняет исходный query string, инициализирует
+  `VKWebAppInit` и монохромные `VKWebAppSetViewSettings`, получает профиль
+  через `VKWebAppGetUserInfo` с таймаутом, копирует текст через
+  `VKWebAppCopyText` с фолбэком, учитывает `insets` из
+  `VKWebAppUpdateConfig`; вход идёт через `POST /auth/vk`, диплинк
+  `#join_CODE`/`#CODE`, ссылка приглашения — `https://vk.com/app<id>#join_<CODE>`.
+  Участники без `telegram_user_id` показываются по имени/`@username`/`VK #id`,
+  экран входа нейтрален, вложения качаются тем же Bearer-механизмом. `/app`
+  и статика не отдают блокирующих iframe заголовков.
+- **Тесты:** `pytest tests -q` → **1057 passed**, строго офлайн (без Telegram API
   и Gemini).
 - **Alembic head:** `e8b2c4d6a901` (Шаг 27.1).
 - **Стек:** Python 3.12, FastAPI, SQLAlchemy 2.0 (sync), Alembic, PostgreSQL 15 +
@@ -136,13 +140,15 @@
 | 26.1 | Railway Bucket/S3 для вложений (SigV4-клиент без boto3), нормализация `DATABASE_URL`, `/health` с проверкой БД |
 | 26.2 | контейнер для Railway: `entrypoint.py`, `Dockerfile`, `.dockerignore`, `railway.toml`, `DEPLOY.md` |
 | 27.1 | VK-бэкенд: `vk_user_id` и CHECK платформенного id, подпись launch params и `POST /auth/vk`, `vk_user_id` во всех API, фильтр `/notifications/due?platform`, `GET /` → `/app` |
+| 27.2 | VK Mini App на общем фронтенде: VK Bridge и автоопределение платформы, `POST /auth/vk`, `#join_`-диплинки и VK-ссылка приглашения, кросс-платформенные имена, `VKWebAppCopyText`/insets, iframe-заголовки без блокировки |
 
 ## Что дальше
 
 1. **Деплой на Railway:** развернуть по `DEPLOY.md`, проверить `/health`,
    `/start`, Mini App, вложения в Railway Bucket и парсинг Gemini на живом
    контуре.
-2. **ВКонтакте:** VK-бот и VK Mini App на готовом API (бэкенд Шага 27.1
-   принимает `vk_user_id` и `POST /auth/vk`), без изменения ядра бэкенда.
+2. **ВКонтакте:** VK-бот на готовом API; VK Mini App уже работает на общем
+   фронтенде (Шаг 27.2), осталось подключить приложение в кабинете VK и
+   проверить мобильный WebView на живом контуре.
 3. **Post-MVP:** праздники/переносы, Redis для FSM и альбомов, постраничность,
    закрытие legacy-пути API.

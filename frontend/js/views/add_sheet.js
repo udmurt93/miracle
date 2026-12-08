@@ -27,7 +27,11 @@ function canPostHomework(ctx) {
   }
   const myId = ctx.state.myId;
   const members = Array.isArray(ctx.state.members) ? ctx.state.members : [];
-  const me = members.find((member) => member.telegram_user_id === myId);
+  const me = members.find(
+    (member) =>
+      (member.telegram_user_id != null && member.telegram_user_id === myId) ||
+      (member.vk_user_id != null && member.vk_user_id === myId),
+  );
   return Boolean(me && (me.can_post || me.is_owner));
 }
 

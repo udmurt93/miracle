@@ -490,3 +490,142 @@ def test_group_view_renders_first_name_and_username(client, webapp_env) -> None:
     # Данные из Telegram выводятся текстом, а не как HTML.
     assert "text: memberPrimary(member)" in text
     assert "text: secondary" in text
+
+
+# --- Шаг 27.2: VK Mini App на общем фронтенде ---
+
+
+VK_BRIDGE_URL = "https://unpkg.com/@vkontakte/vk-bridge/dist/browser.min.js"
+
+
+def test_app_index_includes_vk_bridge_next_to_telegram(client, webapp_env) -> None:
+    """Оба SDK подключаются необязательными async-скриптами."""
+    html = client.get("/app").text
+
+    assert VK_BRIDGE_URL in html
+    assert f'src="{VK_BRIDGE_URL}" async' in html
+    assert 'src="https://telegram.org/js/telegram-web-app.js" async' in html
+
+    # Telegram-скрипт остаётся первым: VK Bridge не должен его вытеснять.
+    assert html.index("telegram-web-app.js") < html.index(VK_BRIDGE_URL)
+    # Локальный ES-модуль грузится после обоих SDK.
+    assert html.index(VK_BRIDGE_URL) < html.index('/app/js/app.js')
+
+
+def test_app_and_static_do_not_block_vk_iframe(client, webapp_env) -> None:
+    """Десктопный ВК открывает /app в iframe: блокирующих заголовков нет."""
+    for path in (
+        "/app",
+        "/app/",
+        "/app/css/styles.css",
+        "/app/js/app.js",
+        "/app/js/platform.js",
+    ):
+        response = client.get(path)
+        assert response.status_code == 200, path
+
+        x_frame_options = response.headers.get("x-frame-options", "").lower()
+        assert x_frame_options not in {"deny", "sameorigin"}, path
+
+        csp = response.headers.get("content-security-policy", "").lower()
+        assert "frame-ancestors 'none'" not in csp, path
+        assert "frame-ancestors 'self'" not in csp, path
+
+
+def test_platform_js_has_vk_detection_bridge_and_copy(client, webapp_env) -> None:
+    platform = client.get("/app/js/platform.js")
+    assert platform.status_code == 200
+    text = platform.text
+
+    # Определение VK по исходным launch params (search сохраняется до URL-правок).
+    for marker in (
+        "ORIGINAL_SEARCH",
+        "export function getPlatform(",
+        "PLATFORM_VK",
+        "params.has('vk_user_id') && params.has('sign')",
+        "export function getLaunchParams(",
+    ):
+        assert marker in text
+
+    # Инициализация, профиль, буфер обмена и insets.
+    for marker in (
+        "VKWebAppInit",
+        "VKWebAppSetViewSettings",
+        "status_bar_style: 'dark'",
+        "action_bar_color: '#ffffff'",
+        "VKWebAppGetUserInfo",
+        "VKWebAppCopyText",
+        "VKWebAppUpdateConfig",
+        "--vk-inset-top",
+        "https://vk.com/app",
+    ):
+        assert marker in text
+
+    # Диплинк #join_CODE и #CODE.
+    assert "export function getVkInviteCode(" in text
+    assert "replace(/^join_/i, '')" in text
+
+
+def test_vk_auth_is_wired_into_api_and_onboarding(client, webapp_env) -> None:
+    api = client.get("/app/js/api.js")
+    assert api.status_code == 200
+    assert "export function loginVk(" in api.text
+    assert "/auth/vk" in api.text
+    assert "launch_params: launchParams" in api.text
+    assert "first_name: firstName" in api.text
+
+    onboarding = client.get("/app/js/views/onboarding.js")
+    assert onboarding.status_code == 200
+    text = onboarding.text
+    assert "loginVk" in text
+    assert "getVkInviteCode" in text
+    assert "PLATFORM_VK" in text
+    assert "auth.telegram_user_id ?? auth.vk_user_id" in text
+
+    # Нейтральный экран авторизации вместо «только Telegram».
+    assert "Откройте приложение из Telegram или ВКонтакте" in text
+    assert "Откройте приложение через Telegram" not in text
+
+
+def test_group_and_attachment_ui_are_cross_platform(client, webapp_env) -> None:
+    group = client.get("/app/js/views/group.js")
+    assert group.status_code == 200
+    text = group.text
+
+    # VK-участник без telegram_user_id не превращается в «null».
+    assert "member.vk_user_id" in text
+    assert "VK #" in text
+    assert "Участник #${member.telegram_user_id}" not in text
+    assert "inviteLinkFor" in text
+    assert "targetVkUserId" in client.get("/app/js/api.js").text
+
+    add_sheet = client.get("/app/js/views/add_sheet.js")
+    assert add_sheet.status_code == 200
+    assert "member.vk_user_id != null" in add_sheet.text
+
+    task_modal = client.get("/app/js/views/task_modal.js")
+    assert task_modal.status_code == 200
+    assert "fetchAttachmentBlob" in task_modal.text
+    assert "Файл доступен только в Telegram" not in task_modal.text
+
+
+def test_app_entry_initializes_vk_bridge_and_safe_insets(client, webapp_env) -> None:
+    app = client.get("/app/js/app.js")
+    assert app.status_code == 200
+    assert "platform.initVk()" in app.text
+    assert "platform.waitForPlatform()" in app.text
+
+    css = (FRONTEND_DIR / "css" / "styles.css").read_text(encoding="utf-8")
+    assert "--vk-inset-top" in css
+    assert "--vk-inset-bottom" in css
+    assert "--app-safe-top" in css
+    assert "--app-safe-bottom" in css
+
+
+def test_vk_auth_endpoint_handles_request(client, webapp_env) -> None:
+    """POST /auth/vk существует; без секрета/с плохой подписью — не 404/405."""
+    response = client.post(
+        "/auth/vk",
+        json={"launch_params": "vk_user_id=1&sign=bad"},
+    )
+    assert response.status_code in {401, 503}
