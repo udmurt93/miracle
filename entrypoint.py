@@ -6,7 +6,8 @@
 2. запускает FastAPI через uvicorn;
 3. ждёт готовности `/health`;
 4. запускает Telegram-бота (если задан токен и он не отключён);
-5. присматривает за дочерними процессами и корректно гасит их по SIGTERM.
+5. запускает VK-бота на Groups Long Poll (если заданы токен и ID сообщества);
+6. присматривает за дочерними процессами и корректно гасит их по SIGTERM.
 
 Логика вынесена в чистые функции, чтобы её можно было проверить юнит-тестами
 без Docker, сети и реальных сигналов (см. `tests/unit/test_entrypoint.py`).
@@ -35,10 +36,13 @@ ALEMBIC_INI = PROJECT_ROOT / "alembic.ini"
 # Точки входа подпроцессов (модули запускаются через sys.executable -m).
 APP_MODULE = "backend.app.main:app"
 BOT_MODULE = "bot.main"
+VK_BOT_MODULE = "vk_bot.main"
 
 # Имя переменной URL бэкенда для бота (см. bot/config.py).
 BOT_BACKEND_URL_ENV = "BACKEND_URL"
 TELEGRAM_TOKEN_ENV = "TELEGRAM_BOT_TOKEN"
+VK_BOT_TOKEN_ENV = "VK_BOT_TOKEN"
+VK_GROUP_ID_ENV = "VK_GROUP_ID"
 
 # Значения, отключающие булеву настройку.
 _FALSE_VALUES = {"0", "false", "no", "off"}
@@ -63,6 +67,8 @@ class EntrypointConfig:
     run_bot: bool
     health_wait_timeout: float
     telegram_bot_token: str
+    vk_bot_token: str = ""
+    vk_group_id: str = ""
 
 
 def _env_bool(environ: dict[str, str], name: str, default: bool = True) -> bool:
@@ -90,6 +96,8 @@ def load_config(environ: dict[str, str] | None = None) -> EntrypointConfig:
         run_bot=_env_bool(env, "RUN_BOT", default=True),
         health_wait_timeout=float(env.get("HEALTH_WAIT_TIMEOUT", "30.0")),
         telegram_bot_token=env.get(TELEGRAM_TOKEN_ENV, ""),
+        vk_bot_token=env.get(VK_BOT_TOKEN_ENV, ""),
+        vk_group_id=env.get(VK_GROUP_ID_ENV, ""),
     )
 
 
@@ -99,6 +107,21 @@ def bot_disabled_reason(config: EntrypointConfig) -> str | None:
         return "RUN_BOT is disabled"
     if not config.telegram_bot_token.strip():
         return "TELEGRAM_BOT_TOKEN is empty"
+    return None
+
+
+def vk_bot_disabled_reason(config: EntrypointConfig) -> str | None:
+    """Причина, по которой VK-бот не запускается, или `None`.
+
+    VK-бот — необязательный третий процесс: без токена/ID сообщества
+    контейнер продолжает работать с Telegram-ботом и API.
+    """
+    if not config.run_bot:
+        return "RUN_BOT is disabled"
+    if not config.vk_bot_token.strip():
+        return "VK_BOT_TOKEN is empty"
+    if not config.vk_group_id.strip():
+        return "VK_GROUP_ID is empty"
     return None
 
 
@@ -134,6 +157,11 @@ def build_uvicorn_command(port: str) -> list[str]:
 def build_bot_command() -> list[str]:
     """Команда Telegram-бота."""
     return [sys.executable, "-m", BOT_MODULE]
+
+
+def build_vk_bot_command() -> list[str]:
+    """Команда VK-бота (Groups Long Poll)."""
+    return [sys.executable, "-m", VK_BOT_MODULE]
 
 
 def build_bot_env(
@@ -338,6 +366,18 @@ def run() -> int:
             env=build_bot_env(port=config.port),
         )
         supervisor.add("bot", bot_process)
+
+    vk_reason = vk_bot_disabled_reason(config)
+    if vk_reason is not None:
+        logger.info("VK bot is not started: %s", vk_reason)
+    else:
+        logger.info("Starting VK bot")
+        vk_bot_process = subprocess.Popen(
+            build_vk_bot_command(),
+            cwd=str(PROJECT_ROOT),
+            env=build_bot_env(port=config.port),
+        )
+        supervisor.add("vk_bot", vk_bot_process)
 
     return supervisor.supervise()
 

@@ -24,6 +24,7 @@ from backend.app.schemas import (
     LeaveGroupRequest,
     MemberOut,
     RegisterUserRequest,
+    RegenerateInviteCodeRequest,
     SetMemberPermissionRequest,
     SetPolicyRequest,
     UserOut,
@@ -67,6 +68,7 @@ def _to_group_status(session: Session, user: User, group: Group) -> GroupStatusO
     )
     return GroupStatusOut(
         id=group.id,
+        name=group.name,
         invite_code=group.invite_code,
         invite_link=build_invite_link(group.invite_code),
         posting_policy=group.posting_policy,
@@ -122,6 +124,7 @@ def create_group_endpoint(
         identity.telegram_user_id,
         payload.full_name,
         owner_vk_user_id=identity.vk_user_id,
+        name=payload.name,
     )
     session.commit()
     session.refresh(group)
@@ -221,6 +224,35 @@ def leave_group_endpoint(
         )
     session.commit()
     return {"left": True}
+
+
+@router.post("/groups/invite-code/regenerate", response_model=GroupStatusOut)
+def regenerate_invite_code_endpoint(
+    payload: RegenerateInviteCodeRequest,
+    session: Session = Depends(get_db),
+    bearer: BearerIdentity = None,
+) -> GroupStatusOut:
+    """Владелец меняет инвайт-код: старый код сразу перестаёт работать."""
+    identity = resolve_user_identity(
+        payload.telegram_user_id, payload.vk_user_id, bearer
+    )
+    user = _get_user_or_404(session, identity)
+    if user.group_id is None:
+        raise HTTPException(status_code=404, detail="User is not in a group")
+
+    group = session.get(Group, user.group_id)
+    if group is None:
+        raise HTTPException(status_code=404, detail="User is not in a group")
+    if group.owner_user_id != user.id:
+        raise HTTPException(
+            status_code=403,
+            detail="Only the group owner can regenerate the invite code",
+        )
+
+    crud.regenerate_invite_code(session, group)
+    session.commit()
+    session.refresh(group)
+    return _to_group_status(session, user, group)
 
 
 @router.get("/groups/members", response_model=list[MemberOut])

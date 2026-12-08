@@ -1,0 +1,409 @@
+"""Юнит-тесты диспетчера и сценариев VK-бота (Шаг 27.3).
+
+Бэкенд подменяется функциями `bot.api_client`, VK API — заглушкой `FakeApi`.
+Сценарии прогоняются через настоящий диспетчер: команды, нижнее меню, FSM и
+callback-payload проверяются как в процессе Long Poll.
+"""
+
+from __future__ import annotations
+
+import json
+
+import pytest
+
+from bot import api_client
+from vk_bot.fsm import Fsm
+from vk_bot.handlers import dispatch_callback, dispatch_message
+from vk_bot.keyboards import BTN_GROUP, empty_keyboard
+from vk_bot.longpoll import VkCallback, VkMessage
+
+STATUS = {
+    "id": 1,
+    "name": "11А",
+    "invite_code": "ABC1234",
+    "invite_link": "https://t.me/miracle_bot?start=join_ABC1234",
+    "posting_policy": "owner_only",
+    "is_owner": True,
+    "can_post": True,
+}
+
+MEMBERS = [
+    {
+        "telegram_user_id": 3002,
+        "first_name": "Иван",
+        "is_owner": True,
+        "can_post": True,
+    },
+    {
+        "telegram_user_id": 3003,
+        "first_name": "Пётр",
+        "is_owner": False,
+        "can_post": False,
+    },
+    {
+        "vk_user_id": 2002,
+        "first_name": "Ваня",
+        "is_owner": False,
+        "can_post": True,
+    },
+]
+
+
+class FakeApi:
+    """Заглушка VK API для QR: запоминает загруженные байты."""
+
+    def __init__(self) -> None:
+        self.uploads: list[bytes] = []
+
+    async def upload_photo(self, file_bytes, **kwargs):
+        self.uploads.append(file_bytes)
+        return "photo1_2"
+
+
+class FakeProfiles:
+    def __init__(self) -> None:
+        self.registered: list[int] = []
+
+    async def register(self, user_id: int):
+        self.registered.append(user_id)
+        return None
+
+    async def full_name(self, user_id: int):
+        return "Иван Вконтактов"
+
+    async def sync(self, user_id: int, profile=None) -> None:
+        return None
+
+
+class FakeBot:
+    def __init__(self) -> None:
+        self.api = FakeApi()
+        self.fsm = Fsm()
+        self.profiles = FakeProfiles()
+        self.vk_app_id = 777
+        self.group_id = 555
+        self.sent: list[dict] = []
+        self.edits: list[dict] = []
+        self.menus: list[str] = []
+
+    async def send(self, peer_id, text, keyboard=None, attachment=None):
+        self.sent.append(
+            {
+                "peer_id": peer_id,
+                "text": text,
+                "keyboard": keyboard,
+                "attachment": attachment,
+            }
+        )
+
+    async def edit(self, callback, text, keyboard=None):
+        self.edits.append(
+            {
+                "peer_id": callback.peer_id,
+                "text": text,
+                "keyboard": keyboard,
+            }
+        )
+
+    async def send_main_menu(self, peer_id, text):
+        self.menus.append(text)
+
+
+def message(text: str = "", user_id: int = 100, payload: dict | None = None):
+    return VkMessage(
+        user_id=user_id,
+        peer_id=user_id,
+        text=text,
+        payload=payload or {},
+        message_id=1,
+    )
+
+
+def callback(command: str, user_id: int = 100, payload: dict | None = None):
+    return VkCallback(
+        user_id=user_id,
+        peer_id=user_id,
+        event_id="ev-1",
+        payload={"command": command, **(payload or {})},
+        conversation_message_id=33,
+    )
+
+
+@pytest.fixture
+def fake_bot() -> FakeBot:
+    return FakeBot()
+
+
+@pytest.fixture
+def backend(monkeypatch):
+    """Заглушки api_client: записывают вызовы, отдают валидные ответы."""
+
+    calls: dict = {
+        "get_my_group": [],
+        "list_members": [],
+        "create_group": [],
+        "join_group": [],
+        "leave_group": [],
+        "regenerate_invite_code": [],
+        "set_policy": [],
+        "set_member_permission": [],
+    }
+    state: dict = {"status": dict(STATUS), "members": list(MEMBERS)}
+
+    async def get_my_group(user_id, *, platform="telegram"):
+        calls["get_my_group"].append((user_id, platform))
+        return state["status"]
+
+    async def list_members(user_id, *, platform="telegram"):
+        calls["list_members"].append((user_id, platform))
+        return state["members"]
+
+    async def create_group(user_id, full_name=None, *, name=None, platform="telegram"):
+        calls["create_group"].append((user_id, name, platform))
+        return state["status"]
+
+    async def join_group(user_id, full_name=None, invite_code="", *, platform="telegram"):
+        calls["join_group"].append((user_id, invite_code, platform))
+        return state["status"]
+
+    async def leave_group(user_id, *, platform="telegram"):
+        calls["leave_group"].append((user_id, platform))
+        return True
+
+    async def regenerate_invite_code(user_id, *, platform="telegram"):
+        calls["regenerate_invite_code"].append((user_id, platform))
+        return {**state["status"], "invite_code": "NEWCODE"}
+
+    async def set_policy(user_id, policy, *, platform="telegram"):
+        calls["set_policy"].append((user_id, policy, platform))
+        return state["status"]
+
+    async def set_member_permission(
+        requester_id, target_id, can_post, *, platform="telegram", target_platform=None
+    ):
+        calls["set_member_permission"].append(
+            (requester_id, target_id, can_post, platform, target_platform)
+        )
+        return state["status"]
+
+    for name, func in {
+        "get_my_group": get_my_group,
+        "list_members": list_members,
+        "create_group": create_group,
+        "join_group": join_group,
+        "leave_group": leave_group,
+        "regenerate_invite_code": regenerate_invite_code,
+        "set_policy": set_policy,
+        "set_member_permission": set_member_permission,
+    }.items():
+        monkeypatch.setattr(api_client, name, func)
+
+    return calls, state
+
+
+@pytest.mark.anyio
+async def test_start_without_group_shows_onboarding(fake_bot, backend):
+    calls, state = backend
+    state["status"] = None
+
+    await dispatch_message(fake_bot, message("/start"))
+
+    assert calls["get_my_group"] == [(100, "vk")]
+    assert fake_bot.profiles.registered == [100]
+    assert "нет группы" in fake_bot.sent[0]["text"]
+    commands = [
+        json.loads(button["action"]["payload"])["command"]
+        for row in fake_bot.sent[0]["keyboard"]["buttons"]
+        for button in row
+    ]
+    assert commands == ["onboarding:create", "onboarding:join"]
+
+
+@pytest.mark.anyio
+async def test_start_payload_command_starts_bot(fake_bot, backend):
+    await dispatch_message(fake_bot, message(payload={"command": "start"}))
+
+    assert fake_bot.profiles.registered == [100]
+
+
+@pytest.mark.anyio
+async def test_start_with_group_shows_card(fake_bot, backend):
+    await dispatch_message(fake_bot, message("/start"))
+
+    assert "11А" in fake_bot.sent[0]["text"]
+    assert "ABC1234" in fake_bot.sent[0]["text"]
+    assert fake_bot.menus
+
+
+@pytest.mark.anyio
+async def test_create_group_flow_reads_name_from_next_message(fake_bot, backend):
+    calls, _ = backend
+
+    await dispatch_callback(fake_bot, callback("onboarding:create"))
+    assert fake_bot.fsm.get_state(100) == "waiting_for_group_name"
+    assert "название" in fake_bot.edits[-1]["text"].casefold()
+
+    await dispatch_message(fake_bot, message("  11А  "))
+
+    assert calls["create_group"] == [(100, "11А", "vk")]
+    assert fake_bot.fsm.get_state(100) is None
+    assert "11А" in fake_bot.sent[-1]["text"]
+
+
+@pytest.mark.anyio
+async def test_join_by_command_uses_uppercase_code(fake_bot, backend):
+    calls, _ = backend
+
+    await dispatch_message(fake_bot, message("/join abc1234"))
+
+    assert calls["join_group"] == [(100, "ABC1234", "vk")]
+    assert fake_bot.fsm.get_state(100) is None
+
+
+@pytest.mark.anyio
+async def test_join_by_button_then_code(fake_bot, backend):
+    calls, _ = backend
+
+    await dispatch_callback(fake_bot, callback("onboarding:join"))
+    assert fake_bot.fsm.get_state(100) == "waiting_for_code"
+
+    await dispatch_message(fake_bot, message("abc1234"))
+
+    assert calls["join_group"] == [(100, "ABC1234", "vk")]
+
+
+@pytest.mark.anyio
+async def test_join_unknown_code_keeps_state(fake_bot, backend, monkeypatch):
+    async def failing_join(*args, **kwargs):
+        raise api_client.ApiError(404, "group not found")
+
+    monkeypatch.setattr(api_client, "join_group", failing_join)
+    fake_bot.fsm.set_state(100, "waiting_for_code")
+
+    await dispatch_message(fake_bot, message("nope"))
+
+    assert fake_bot.fsm.get_state(100) == "waiting_for_code"
+    assert "Код не найден" in fake_bot.sent[-1]["text"]
+
+
+@pytest.mark.anyio
+async def test_help_and_cancel(fake_bot, backend):
+    await dispatch_message(fake_bot, message("/help"))
+    assert "Miracle" in fake_bot.menus[-1]
+
+    fake_bot.fsm.set_state(100, "waiting_for_code")
+    await dispatch_message(fake_bot, message("Отмена"))
+    assert fake_bot.fsm.get_state(100) is None
+    assert "отменено" in fake_bot.menus[-1].casefold()
+
+
+@pytest.mark.anyio
+async def test_lower_menu_group_button_shows_card(fake_bot, backend):
+    await dispatch_message(fake_bot, message(BTN_GROUP))
+
+    assert "11А" in fake_bot.sent[-1]["text"]
+    assert fake_bot.sent[-1]["keyboard"]["inline"] is True
+
+
+@pytest.mark.anyio
+async def test_group_qr_uploads_png_and_sends_attachment(fake_bot, backend):
+    await dispatch_callback(fake_bot, callback("group:qr"))
+
+    assert len(fake_bot.api.uploads) == 1
+    assert fake_bot.api.uploads[0].startswith(b"\x89PNG")
+    assert fake_bot.sent[-1]["attachment"] == "photo1_2"
+    assert "https://vk.com/app777#join_ABC1234" in fake_bot.sent[-1]["text"]
+
+
+@pytest.mark.anyio
+async def test_owner_regenerates_invite_code(fake_bot, backend):
+    calls, state = backend
+    state["status"] = {**STATUS, "invite_code": "NEWCODE"}
+
+    result = await dispatch_callback(fake_bot, callback("group:regen"))
+
+    assert calls["regenerate_invite_code"] == [(100, "vk")]
+    assert result["type"] == "show_snackbar"
+    assert "NEWCODE" in fake_bot.edits[-1]["text"]
+
+
+@pytest.mark.anyio
+async def test_member_cannot_regenerate_invite_code(
+    fake_bot, backend, monkeypatch
+):
+    async def forbidden(*args, **kwargs):
+        raise api_client.ApiError(403, "owner only")
+
+    monkeypatch.setattr(api_client, "regenerate_invite_code", forbidden)
+
+    result = await dispatch_callback(fake_bot, callback("group:regen"))
+
+    assert result["type"] == "show_snackbar"
+    assert "владельцу" in result["text"]
+    assert fake_bot.edits == []
+
+
+@pytest.mark.anyio
+async def test_policy_toggle_calls_backend(fake_bot, backend):
+    calls, _ = backend
+
+    result = await dispatch_callback(
+        fake_bot,
+        callback("settings:policy", payload={"policy": "everyone"}),
+    )
+
+    assert calls["set_policy"] == [(100, "everyone", "vk")]
+    assert result["type"] == "show_snackbar"
+
+
+@pytest.mark.anyio
+async def test_permission_toggle_keeps_target_platform(fake_bot, backend):
+    calls, _ = backend
+
+    await dispatch_callback(
+        fake_bot,
+        callback(
+            "settings:perm",
+            payload={
+                "platform": "tg",
+                "user_id": 3003,
+                "can_post": True,
+            },
+        ),
+    )
+
+    assert calls["set_member_permission"] == [
+        (100, 3003, True, "vk", "telegram")
+    ]
+
+
+@pytest.mark.anyio
+async def test_leave_confirmation_removes_menu(fake_bot, backend):
+    calls, _ = backend
+
+    await dispatch_callback(fake_bot, callback("group:leave"))
+    assert "ABC1234" in fake_bot.sent[-1]["text"]
+
+    await dispatch_callback(fake_bot, callback("leave:confirm"))
+
+    assert calls["leave_group"] == [(100, "vk")]
+    assert fake_bot.sent[-1]["keyboard"] == empty_keyboard()
+
+
+@pytest.mark.anyio
+async def test_sections_are_stubs(fake_bot, backend):
+    await dispatch_message(fake_bot, message("/schedule"))
+    assert "следующем обновлении" in fake_bot.menus[-1]
+
+    await dispatch_message(fake_bot, message("/add"))
+    assert "следующем обновлении" in fake_bot.menus[-1]
+
+    await dispatch_callback(fake_bot, callback("section:notifications"))
+    assert "следующем обновлении" in fake_bot.menus[-1]
+
+
+@pytest.mark.anyio
+async def test_unknown_text_shows_help(fake_bot, backend):
+    await dispatch_message(fake_bot, message("привет"))
+
+    assert "Miracle" in fake_bot.menus[-1]

@@ -7,9 +7,34 @@ URL и разбирать ответы. На любой не-2xx ответ (к�
 
 from __future__ import annotations
 
+from typing import Literal
+
 import httpx
 
 from bot.config import settings
+
+
+# Платформа пользователя: с Шага 27.3 один клиент обслуживает Telegram-бота
+# (legacy `telegram_user_id`) и VK-бота (`vk_user_id`). Дефолт сохраняет
+# прежний контракт вызовов один-в-один.
+Platform = Literal["telegram", "vk"]
+
+
+def _platform_id_key(platform: Platform) -> str:
+    """Имя поля идентификатора для платформы."""
+    return "vk_user_id" if platform == "vk" else "telegram_user_id"
+
+
+def _identity_param(user_id: int, platform: Platform) -> dict:
+    """Query-параметр идентификатора: `telegram_user_id` или `vk_user_id`."""
+    return {_platform_id_key(platform): user_id}
+
+
+def _identity_body(
+    prefix: str, user_id: int, platform: Platform
+) -> dict:
+    """Поле идентификатора в JSON-теле (`requester_`/`target_` + ключ)."""
+    return {f"{prefix}{_platform_id_key(platform)}": user_id}
 
 
 _client: httpx.AsyncClient | None = None
@@ -124,12 +149,20 @@ async def ping_backend() -> bool:
     return response.is_success
 
 
-async def register_user(telegram_user_id: int, full_name: str | None = None) -> dict:
+async def register_user(
+    telegram_user_id: int,
+    full_name: str | None = None,
+    *,
+    platform: Platform = "telegram",
+) -> dict:
     """POST /users/register — создать/обновить пользователя без группы."""
     response = await _request(
         "POST",
         "/users/register",
-        json={"telegram_user_id": telegram_user_id, "full_name": full_name},
+        json={
+            **_identity_body("", telegram_user_id, platform),
+            "full_name": full_name,
+        },
     )
     return response.json()
 
@@ -139,8 +172,9 @@ async def update_profile(
     *,
     first_name: str | None = None,
     username: str | None = None,
+    platform: Platform = "telegram",
 ) -> dict:
-    """PATCH /users/me — синхронизировать имя и @username из Telegram.
+    """PATCH /users/me — синхронизировать имя и @username из платформы.
 
     Вызывается лёгким middleware при каждом апдейте, но реальный запрос
     уходит только при первом появлении профиля в процессе или его изменении.
@@ -148,19 +182,29 @@ async def update_profile(
     response = await _request(
         "PATCH",
         "/users/me",
-        params={"telegram_user_id": telegram_user_id},
+        params=_identity_param(telegram_user_id, platform),
         json={"first_name": first_name, "username": username},
     )
     return response.json()
 
 
-async def create_group(telegram_user_id: int, full_name: str | None = None) -> dict:
-    """POST /groups — создать группу; 409, если юзер уже состоит в группе."""
-    response = await _request(
-        "POST",
-        "/groups",
-        json={"telegram_user_id": telegram_user_id, "full_name": full_name},
-    )
+async def create_group(
+    telegram_user_id: int,
+    full_name: str | None = None,
+    *,
+    name: str | None = None,
+    platform: Platform = "telegram",
+) -> dict:
+    """POST /groups — создать группу; 409, если юзер уже состоит в группе.
+
+    `name` (Шаг 27.3) — название группы, которое спрашивает VK-бот. None
+    сохраняет прежнее поведение Telegram-бота: группа без названия.
+    """
+    payload = _identity_body("", telegram_user_id, platform)
+    payload["full_name"] = full_name
+    if name is not None:
+        payload["name"] = name
+    response = await _request("POST", "/groups", json=payload)
     return response.json()
 
 
@@ -168,13 +212,15 @@ async def join_group(
     telegram_user_id: int,
     full_name: str | None = None,
     invite_code: str = "",
+    *,
+    platform: Platform = "telegram",
 ) -> dict:
     """POST /groups/join — вступить по инвайт-коду; 404 при неверном коде."""
     response = await _request(
         "POST",
         "/groups/join",
         json={
-            "telegram_user_id": telegram_user_id,
+            **_identity_body("", telegram_user_id, platform),
             "invite_code": invite_code,
             "full_name": full_name,
         },
@@ -182,12 +228,14 @@ async def join_group(
     return response.json()
 
 
-async def get_my_group(telegram_user_id: int) -> dict | None:
+async def get_my_group(
+    telegram_user_id: int, *, platform: Platform = "telegram"
+) -> dict | None:
     """GET /groups/me — группа пользователя; None, если он ещё не в группе."""
     response = await _request(
         "GET",
         "/groups/me",
-        params={"telegram_user_id": telegram_user_id},
+        params=_identity_param(telegram_user_id, platform),
         allowed_statuses=(404,),
     )
     if response.status_code == 404:
@@ -195,12 +243,14 @@ async def get_my_group(telegram_user_id: int) -> dict | None:
     return response.json()
 
 
-async def get_group_qr(telegram_user_id: int) -> bytes | None:
+async def get_group_qr(
+    telegram_user_id: int, *, platform: Platform = "telegram"
+) -> bytes | None:
     """GET /groups/me/qr — PNG QR-кода приглашения; None, если нет группы."""
     response = await _request(
         "GET",
         "/groups/me/qr",
-        params={"telegram_user_id": telegram_user_id},
+        params=_identity_param(telegram_user_id, platform),
         allowed_statuses=(404,),
     )
     if response.status_code == 404:
@@ -208,18 +258,34 @@ async def get_group_qr(telegram_user_id: int) -> bytes | None:
     return response.content
 
 
-async def leave_group(telegram_user_id: int) -> bool:
+async def leave_group(
+    telegram_user_id: int, *, platform: Platform = "telegram"
+) -> bool:
     """POST /groups/leave — выйти из группы. True при успехе, False при 404."""
     response = await _request(
         "POST",
         "/groups/leave",
-        json={"telegram_user_id": telegram_user_id},
+        json=_identity_body("", telegram_user_id, platform),
         allowed_statuses=(404,),
     )
     return response.status_code == 200
 
 
-async def list_members(telegram_user_id: int) -> list[dict] | None:
+async def regenerate_invite_code(
+    telegram_user_id: int, *, platform: Platform = "telegram"
+) -> dict:
+    """POST /groups/invite-code/regenerate — новый код (только владелец)."""
+    response = await _request(
+        "POST",
+        "/groups/invite-code/regenerate",
+        json=_identity_body("", telegram_user_id, platform),
+    )
+    return response.json()
+
+
+async def list_members(
+    telegram_user_id: int, *, platform: Platform = "telegram"
+) -> list[dict] | None:
     """GET /groups/members — состав группы; None, если юзера нет в группе.
 
     ApiError 403 (запросивший не владелец) пробрасывается как есть: хендлер
@@ -228,7 +294,7 @@ async def list_members(telegram_user_id: int) -> list[dict] | None:
     response = await _request(
         "GET",
         "/groups/members",
-        params={"telegram_user_id": telegram_user_id},
+        params=_identity_param(telegram_user_id, platform),
         allowed_statuses=(404,),
     )
     if response.status_code == 404:
@@ -237,27 +303,43 @@ async def list_members(telegram_user_id: int) -> list[dict] | None:
 
 
 async def set_member_permission(
-    requester_id: int, target_id: int, can_post: bool
+    requester_id: int,
+    target_id: int,
+    can_post: bool,
+    *,
+    platform: Platform = "telegram",
+    target_platform: Platform | None = None,
 ) -> dict:
-    """POST /groups/members/permission — владелец меняет право участника."""
+    """POST /groups/members/permission — владелец меняет право участника.
+
+    `platform` — платформа запрашивающего, `target_platform` — участника.
+    В VK-группе владелец может управлять и Telegram-участником, поэтому
+    платформы цели и запрашивающего независимы.
+    """
+    target_platform = target_platform or platform
     response = await _request(
         "POST",
         "/groups/members/permission",
         json={
-            "requester_telegram_user_id": requester_id,
-            "target_telegram_user_id": target_id,
+            **_identity_body("requester_", requester_id, platform),
+            **_identity_body("target_", target_id, target_platform),
             "can_post": can_post,
         },
     )
     return response.json()
 
 
-async def set_policy(requester_id: int, policy: str) -> dict:
+async def set_policy(
+    requester_id: int, policy: str, *, platform: Platform = "telegram"
+) -> dict:
     """POST /groups/policy — владелец меняет политику публикации."""
     response = await _request(
         "POST",
         "/groups/policy",
-        json={"requester_telegram_user_id": requester_id, "policy": policy},
+        json={
+            **_identity_body("requester_", requester_id, platform),
+            "policy": policy,
+        },
     )
     return response.json()
 
@@ -267,6 +349,8 @@ async def draft_homework(
     raw_text: str,
     clarifications: list[str] | None = None,
     scope: str = "group",
+    *,
+    platform: Platform = "telegram",
 ) -> dict:
     """POST /homework/draft — разобрать ДЗ, НЕ записывая его в базу.
 
@@ -283,7 +367,7 @@ async def draft_homework(
         "POST",
         "/homework/draft",
         json={
-            "telegram_user_id": telegram_user_id,
+            **_identity_body("", telegram_user_id, platform),
             "raw_text": raw_text,
             "clarifications": clarifications or [],
             "scope": scope,
@@ -302,6 +386,8 @@ async def save_homework(
     attachments: list[dict] | None = None,
     deadline_from_schedule: bool = False,
     scope: str = "group",
+    *,
+    platform: Platform = "telegram",
 ) -> dict:
     """POST /homework — сохранить подтверждённый черновик.
 
@@ -327,7 +413,7 @@ async def save_homework(
         "POST",
         "/homework",
         json={
-            "telegram_user_id": telegram_user_id,
+            **_identity_body("", telegram_user_id, platform),
             "raw_text": raw_text,
             "subject": subject,
             "description": description,
@@ -342,7 +428,10 @@ async def save_homework(
 
 
 async def download_attachment(
-    telegram_user_id: int, attachment_id: int
+    telegram_user_id: int,
+    attachment_id: int,
+    *,
+    platform: Platform = "telegram",
 ) -> tuple[bytes, str | None] | None:
     """GET /attachments/{id} — байты файла и его MIME.
 
@@ -354,7 +443,7 @@ async def download_attachment(
     response = await _request(
         "GET",
         f"/attachments/{attachment_id}",
-        params={"telegram_user_id": telegram_user_id},
+        params=_identity_param(telegram_user_id, platform),
         allowed_statuses=(404,),
     )
     if response.status_code == 404:
@@ -367,7 +456,9 @@ async def download_attachment(
     return response.content, mime_type
 
 
-async def get_homework(telegram_user_id: int, homework_id: int) -> dict | None:
+async def get_homework(
+    telegram_user_id: int, homework_id: int, *, platform: Platform = "telegram"
+) -> dict | None:
     """GET /homework/{id} — одно задание со вложениями; None, если его нет.
 
     404 приходит и на несуществующее задание, и на задание чужой группы: бэкенд
@@ -376,7 +467,7 @@ async def get_homework(telegram_user_id: int, homework_id: int) -> dict | None:
     response = await _request(
         "GET",
         f"/homework/{homework_id}",
-        params={"telegram_user_id": telegram_user_id},
+        params=_identity_param(telegram_user_id, platform),
         allowed_statuses=(404,),
     )
     if response.status_code == 404:
@@ -385,7 +476,11 @@ async def get_homework(telegram_user_id: int, homework_id: int) -> dict | None:
 
 
 async def update_homework(
-    telegram_user_id: int, homework_id: int, fields: dict
+    telegram_user_id: int,
+    homework_id: int,
+    fields: dict,
+    *,
+    platform: Platform = "telegram",
 ) -> dict:
     """PATCH /homework/{id} — частично изменить задание (Шаг 23.2).
 
@@ -400,13 +495,15 @@ async def update_homework(
     response = await _request(
         "PATCH",
         f"/homework/{homework_id}",
-        params={"telegram_user_id": telegram_user_id},
+        params=_identity_param(telegram_user_id, platform),
         json=fields,
     )
     return response.json()
 
 
-async def delete_homework(telegram_user_id: int, homework_id: int) -> bool:
+async def delete_homework(
+    telegram_user_id: int, homework_id: int, *, platform: Platform = "telegram"
+) -> bool:
     """DELETE /homework/{id} — удалить задание вместе с вложениями.
 
     True при успехе (бэкенд отвечает 204 без тела). 404 (нет задания или оно
@@ -415,13 +512,17 @@ async def delete_homework(telegram_user_id: int, homework_id: int) -> bool:
     response = await _request(
         "DELETE",
         f"/homework/{homework_id}",
-        params={"telegram_user_id": telegram_user_id},
+        params=_identity_param(telegram_user_id, platform),
     )
     return response.is_success
 
 
 async def add_attachment(
-    telegram_user_id: int, homework_id: int, attachment: dict
+    telegram_user_id: int,
+    homework_id: int,
+    attachment: dict,
+    *,
+    platform: Platform = "telegram",
 ) -> dict:
     """POST /homework/{id}/attachments — добавить вложение к заданию.
 
@@ -430,7 +531,7 @@ async def add_attachment(
     права проверяет бэкенд: 400 (лимит/формат), 403, 404 — `ApiError`.
     """
     payload = dict(attachment)
-    payload["telegram_user_id"] = telegram_user_id
+    payload.update(_identity_body("", telegram_user_id, platform))
     response = await _request(
         "POST",
         f"/homework/{homework_id}/attachments",
@@ -440,7 +541,10 @@ async def add_attachment(
 
 
 async def delete_attachment(
-    telegram_user_id: int, attachment_id: int
+    telegram_user_id: int,
+    attachment_id: int,
+    *,
+    platform: Platform = "telegram",
 ) -> bool:
     """DELETE /attachments/{id} — удалить вложение задания (Шаг 23.2).
 
@@ -450,7 +554,7 @@ async def delete_attachment(
     response = await _request(
         "DELETE",
         f"/attachments/{attachment_id}",
-        params={"telegram_user_id": telegram_user_id},
+        params=_identity_param(telegram_user_id, platform),
     )
     return response.is_success
 
@@ -460,6 +564,8 @@ async def list_homework(
     include_archived: bool = False,
     sort_by: str | None = None,
     scope: str | None = None,
+    *,
+    platform: Platform = "telegram",
 ) -> list[dict] | None:
     """GET /homework — список ДЗ группы; None, если юзер ещё не в группе.
 
@@ -474,7 +580,7 @@ async def list_homework(
     отправляется: бэкенд отдаст свой дефолт `all`.
     """
     params: dict = {
-        "telegram_user_id": telegram_user_id,
+        **_identity_param(telegram_user_id, platform),
         "include_archived": include_archived,
     }
     if sort_by is not None:
@@ -492,7 +598,12 @@ async def list_homework(
     return response.json()
 
 
-async def search_homework(telegram_user_id: int, query: str) -> list[dict] | None:
+async def search_homework(
+    telegram_user_id: int,
+    query: str,
+    *,
+    platform: Platform = "telegram",
+) -> list[dict] | None:
     """GET /homework/search — поиск по предмету и описанию всех заданий группы.
 
     None, если юзера нет или он ещё не в группе (404). Пустой запрос бэкенд
@@ -502,7 +613,10 @@ async def search_homework(telegram_user_id: int, query: str) -> list[dict] | Non
     response = await _request(
         "GET",
         "/homework/search",
-        params={"telegram_user_id": telegram_user_id, "q": query},
+        params={
+            **_identity_param(telegram_user_id, platform),
+            "q": query,
+        },
         allowed_statuses=(404,),
     )
     if response.status_code == 404:
@@ -510,18 +624,26 @@ async def search_homework(telegram_user_id: int, query: str) -> list[dict] | Non
     return response.json()
 
 
-async def toggle_completion(homework_id: int, telegram_user_id: int) -> dict:
+async def toggle_completion(
+    homework_id: int,
+    telegram_user_id: int,
+    *,
+    platform: Platform = "telegram",
+) -> dict:
     """POST /homework/{id}/toggle-completion — переключить отметку выполнения."""
     response = await _request(
         "POST",
         f"/homework/{homework_id}/toggle-completion",
-        params={"telegram_user_id": telegram_user_id},
+        params=_identity_param(telegram_user_id, platform),
     )
     return response.json()
 
 
 async def list_schedule(
-    telegram_user_id: int, scope: str = "effective"
+    telegram_user_id: int,
+    scope: str = "effective",
+    *,
+    platform: Platform = "telegram",
 ) -> list[dict] | None:
     """GET /schedule — расписание в выбранной области; None, если юзера нет в группе.
 
@@ -532,7 +654,10 @@ async def list_schedule(
     response = await _request(
         "GET",
         "/schedule",
-        params={"telegram_user_id": telegram_user_id, "scope": scope},
+        params={
+            **_identity_param(telegram_user_id, platform),
+            "scope": scope,
+        },
         allowed_statuses=(404,),
     )
     if response.status_code == 404:
@@ -575,6 +700,7 @@ async def add_schedule_entry(
     lesson_time: str | None = None,
     room: str | None = None,
     teacher: str | None = None,
+    platform: Platform = "telegram",
 ) -> dict:
     """POST /schedule — добавить предмет в день недели.
 
@@ -592,7 +718,7 @@ async def add_schedule_entry(
     необязательны: None-поля в JSON не попадают.
     """
     payload = {
-        "telegram_user_id": telegram_user_id,
+        **_identity_body("", telegram_user_id, platform),
         "weekday": weekday,
         "subject": subject,
         "week_type": week_type,
@@ -615,6 +741,8 @@ async def set_schedule_mode(
     telegram_user_id: int,
     schedule_mode: str,
     current_week_parity: str | None = None,
+    *,
+    platform: Platform = "telegram",
 ) -> dict:
     """POST /schedule/mode — переключить режим расписания (только владелец).
 
@@ -627,7 +755,7 @@ async def set_schedule_mode(
         "POST",
         "/schedule/mode",
         json={
-            "telegram_user_id": telegram_user_id,
+            **_identity_body("", telegram_user_id, platform),
             "schedule_mode": schedule_mode,
             "current_week_parity": current_week_parity,
         },
@@ -636,7 +764,11 @@ async def set_schedule_mode(
 
 
 async def delete_schedule_entry(
-    telegram_user_id: int, entry_id: int, scope: str = "group"
+    telegram_user_id: int,
+    entry_id: int,
+    scope: str = "group",
+    *,
+    platform: Platform = "telegram",
 ) -> dict:
     """POST /schedule/delete — удалить слот своей области.
 
@@ -650,7 +782,7 @@ async def delete_schedule_entry(
         "POST",
         "/schedule/delete",
         json={
-            "telegram_user_id": telegram_user_id,
+            **_identity_body("", telegram_user_id, platform),
             "entry_id": entry_id,
             "scope": scope,
         },
@@ -658,7 +790,9 @@ async def delete_schedule_entry(
     return response.json()
 
 
-async def copy_personal_schedule(telegram_user_id: int) -> list[dict]:
+async def copy_personal_schedule(
+    telegram_user_id: int, *, platform: Platform = "telegram"
+) -> list[dict]:
     """POST /schedule/personal/copy — скопировать общее расписание в своё.
 
     Пустое общее расписание бэкенд отклоняет 400: копировать нечего, и молча
@@ -668,7 +802,7 @@ async def copy_personal_schedule(telegram_user_id: int) -> list[dict]:
     response = await _request(
         "POST",
         "/schedule/personal/copy",
-        json={"telegram_user_id": telegram_user_id},
+        json=_identity_body("", telegram_user_id, platform),
     )
     return response.json()
 
@@ -683,6 +817,7 @@ async def draft_schedule(
     mime_type: str | None = None,
     fixed_weekday: int | None = None,
     files: list[dict] | None = None,
+    platform: Platform = "telegram",
 ) -> dict:
     """POST /schedule/draft — распознать расписание из текста и/или файлов.
 
@@ -706,7 +841,10 @@ async def draft_schedule(
     400 (не разобрался источник), 403 (не владелец), 404 (нет группы),
     413 (файл больше 10 МБ), 502/503 (LLM) — `ApiError` для хендлера.
     """
-    payload: dict = {"telegram_user_id": telegram_user_id, "scope": scope}
+    payload: dict = {
+        **_identity_body("", telegram_user_id, platform),
+        "scope": scope,
+    }
     if raw_text is not None:
         payload["raw_text"] = raw_text
     if file_base64 is not None:
@@ -735,6 +873,7 @@ async def bulk_save_schedule(
     *,
     scope: str = "group",
     replace: bool = False,
+    platform: Platform = "telegram",
 ) -> list[dict]:
     """POST /schedule/bulk — сохранить пачку распознанных слотов.
 
@@ -750,7 +889,7 @@ async def bulk_save_schedule(
         "POST",
         "/schedule/bulk",
         json={
-            "telegram_user_id": telegram_user_id,
+            **_identity_body("", telegram_user_id, platform),
             "scope": scope,
             "replace": replace,
             "slots": [_slot_payload(slot) for slot in slots],
@@ -759,7 +898,9 @@ async def bulk_save_schedule(
     return response.json()
 
 
-async def clear_personal_schedule(telegram_user_id: int) -> dict:
+async def clear_personal_schedule(
+    telegram_user_id: int, *, platform: Platform = "telegram"
+) -> dict:
     """POST /schedule/personal/clear — сбросить личное расписание.
 
     Удаляются только личные слоты, общее расписание группы не трогается.
@@ -768,7 +909,7 @@ async def clear_personal_schedule(telegram_user_id: int) -> dict:
     response = await _request(
         "POST",
         "/schedule/personal/clear",
-        json={"telegram_user_id": telegram_user_id},
+        json=_identity_body("", telegram_user_id, platform),
     )
     return response.json()
 
@@ -788,7 +929,9 @@ def _internal_headers() -> dict[str, str]:
     return {"X-Internal-Secret": secret}
 
 
-async def get_notification_settings(telegram_user_id: int) -> dict:
+async def get_notification_settings(
+    telegram_user_id: int, *, platform: Platform = "telegram"
+) -> dict:
     """GET /notifications/settings — действующие настройки напоминаний.
 
     Отсутствие строки настроек на бэкенде — не ошибка: возвращаются дефолты,
@@ -797,13 +940,16 @@ async def get_notification_settings(telegram_user_id: int) -> dict:
     response = await _request(
         "GET",
         "/notifications/settings",
-        params={"telegram_user_id": telegram_user_id},
+        params=_identity_param(telegram_user_id, platform),
     )
     return response.json()
 
 
 async def update_notification_settings(
-    telegram_user_id: int, fields: dict
+    telegram_user_id: int,
+    fields: dict,
+    *,
+    platform: Platform = "telegram",
 ) -> dict:
     """PATCH /notifications/settings — частично изменить настройки.
 
@@ -813,7 +959,7 @@ async def update_notification_settings(
     response = await _request(
         "PATCH",
         "/notifications/settings",
-        params={"telegram_user_id": telegram_user_id},
+        params=_identity_param(telegram_user_id, platform),
         json=fields,
     )
     return response.json()

@@ -57,3 +57,9 @@ def test_storage_backend_rejects_unknown_value(monkeypatch) -> None:
     monkeypatch.setenv("STORAGE_BACKEND", "ftp")
     with pytest.raises(ValueError):
         Settings()
+
+
+def test_empty_vk_app_id_in_env_is_none(monkeypatch) -> None:
+    """`VK_APP_ID=` в .env — «не задан», а не ошибка разбора int."""
+    monkeypatch.setenv("VK_APP_ID", "")
+    assert Settings().vk_app_id is None

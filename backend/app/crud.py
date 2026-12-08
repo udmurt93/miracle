@@ -161,6 +161,7 @@ def create_group(
     owner_full_name: str | None = None,
     *,
     owner_vk_user_id: int | None = None,
+    name: str | None = None,
 ) -> tuple[Group, User]:
     """Создать группу, сделав её владельцем указанного пользователя.
 
@@ -176,6 +177,7 @@ def create_group(
     group = Group(
         invite_code=_generate_unique_invite_code(session),
         owner_user_id=owner.id,
+        name=name,
     )
     session.add(group)
     session.flush()
@@ -184,6 +186,16 @@ def create_group(
     owner.can_post = True
     session.flush()
     return group, owner
+
+
+def regenerate_invite_code(session: Session, group: Group) -> Group:
+    """Выдать группе новый инвайт-код; старый сразу перестаёт работать.
+
+    Проверка прав — на роутере: CRUD не знает, кто запросил смену.
+    """
+    group.invite_code = _generate_unique_invite_code(session)
+    session.flush()
+    return group
 
 
 def join_group_by_code(

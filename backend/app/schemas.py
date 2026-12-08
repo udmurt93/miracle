@@ -13,6 +13,9 @@ class CreateGroupRequest(BaseModel):
     telegram_user_id: int | None = None
     vk_user_id: int | None = None
     full_name: str | None = Field(default=None, max_length=150)
+    # Название группы (Шаг 27.3): VK-бот спрашивает его при создании.
+    # None — безымянная группа, как у Telegram-бота до этого шага.
+    name: str | None = Field(default=None, max_length=200)
 
 
 class TelegramAuthRequest(BaseModel):
@@ -68,6 +71,8 @@ class GroupStatusOut(BaseModel):
     """
 
     id: int
+    # Название группы; None — безымянная (Telegram-бот её не запрашивает).
+    name: str | None = None
     invite_code: str
     # Готовая ссылка-приглашение (?start=join_<code>), чтобы клиенты не
     # собирали её сами из username бота.
@@ -93,6 +98,13 @@ class JoinGroupRequest(BaseModel):
 
 
 class LeaveGroupRequest(BaseModel):
+    telegram_user_id: int | None = None
+    vk_user_id: int | None = None
+
+
+class RegenerateInviteCodeRequest(BaseModel):
+    """Владелец просит новый инвайт-код (старый перестаёт работать)."""
+
     telegram_user_id: int | None = None
     vk_user_id: int | None = None
 

@@ -24,8 +24,10 @@ from entrypoint import (
     build_bot_env,
     build_migration_command,
     build_uvicorn_command,
+    build_vk_bot_command,
     load_config,
     run_migrations,
+    vk_bot_disabled_reason,
     wait_for_health,
 )
 
@@ -85,6 +87,8 @@ def test_load_config_defaults():
     assert config.run_bot is True
     assert config.health_wait_timeout == 30.0
     assert config.telegram_bot_token == ""
+    assert config.vk_bot_token == ""
+    assert config.vk_group_id == ""
 
 
 @pytest.mark.parametrize("value", ["0", "false", "no", "FALSE", " off "])
@@ -119,6 +123,26 @@ def test_bot_disabled_reason():
     )
 
 
+def test_vk_bot_disabled_reason():
+    assert (
+        vk_bot_disabled_reason(
+            _config(vk_bot_token="vk-token", vk_group_id="555")
+        )
+        is None
+    )
+    assert "RUN_BOT" in vk_bot_disabled_reason(_config(run_bot=False))
+    assert "VK_BOT_TOKEN" in vk_bot_disabled_reason(_config(vk_group_id="555"))
+    assert "VK_GROUP_ID" in vk_bot_disabled_reason(_config(vk_bot_token="vk-token"))
+
+
+def test_load_config_reads_vk_settings():
+    config = load_config(
+        {"VK_BOT_TOKEN": "vk-token", "VK_GROUP_ID": "555"}
+    )
+    assert config.vk_bot_token == "vk-token"
+    assert config.vk_group_id == "555"
+
+
 # --- Команды и окружение --------------------------------------------------
 
 
@@ -149,6 +173,62 @@ def test_build_bot_command():
         "-m",
         "bot.main",
     ]
+
+
+def test_build_vk_bot_command():
+    assert build_vk_bot_command() == [
+        entrypoint.sys.executable,
+        "-m",
+        "vk_bot.main",
+    ]
+
+
+class _RecordingSupervisor:
+    """Супервизор без циклов: запоминает порядок добавления процессов."""
+
+    def __init__(self, *args, **kwargs) -> None:
+        self.started: list[str] = []
+
+    def add(self, name, process) -> None:
+        self.started.append(name)
+
+    def supervise(self) -> int:
+        return 0
+
+
+def _patch_run(monkeypatch, config) -> list[str]:
+    supervisor = _RecordingSupervisor()
+    monkeypatch.setattr(entrypoint, "Supervisor", lambda *a, **k: supervisor)
+    monkeypatch.setattr(entrypoint, "_install_signal_handlers", lambda _: None)
+    monkeypatch.setattr(entrypoint, "wait_for_health", lambda *a, **k: None)
+    monkeypatch.setattr(entrypoint, "load_config", lambda: config)
+    monkeypatch.setattr(
+        entrypoint,
+        "subprocess",
+        SimpleNamespace(Popen=lambda *a, **k: FakeProcess()),
+    )
+    return supervisor.started
+
+
+def test_run_starts_telegram_and_vk_bots(monkeypatch):
+    started = _patch_run(
+        monkeypatch,
+        _config(
+            run_migrations=False,
+            vk_bot_token="vk-token",
+            vk_group_id="555",
+        ),
+    )
+
+    assert entrypoint.run() == 0
+    assert started == ["uvicorn", "bot", "vk_bot"]
+
+
+def test_run_skips_vk_bot_without_token_or_group(monkeypatch):
+    started = _patch_run(monkeypatch, _config(run_migrations=False))
+
+    assert entrypoint.run() == 0
+    assert started == ["uvicorn", "bot"]
 
 
 def test_build_bot_env_sets_loopback_by_default():

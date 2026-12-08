@@ -6,26 +6,29 @@
 
 ## Текущее состояние
 
-- **Шаг 27.2 закрыт.** Один фронтенд для Telegram и VK Mini App: рядом с
-  Telegram SDK подключается VK Bridge (оба `async`, оба необязательны);
-  `platform.js` определяет платформу по `initData` / `vk_user_id`+`sign` /
-  `?dev_user_id=`, сохраняет исходный query string, инициализирует
-  `VKWebAppInit` и монохромные `VKWebAppSetViewSettings`, получает профиль
-  через `VKWebAppGetUserInfo` с таймаутом, копирует текст через
-  `VKWebAppCopyText` с фолбэком, учитывает `insets` из
-  `VKWebAppUpdateConfig`; вход идёт через `POST /auth/vk`, диплинк
-  `#join_CODE`/`#CODE`, ссылка приглашения — `https://vk.com/app<id>#join_<CODE>`.
-  Участники без `telegram_user_id` показываются по имени/`@username`/`VK #id`,
-  экран входа нейтрален, вложения качаются тем же Bearer-механизмом. `/app`
-  и статика не отдают блокирующих iframe заголовков.
-- **Тесты:** `pytest tests -q` → **1057 passed**, строго офлайн (без Telegram API
-  и Gemini).
+- **Шаг 27.3 закрыт.** VK-бот — отдельный процесс `python -m vk_bot.main`
+  без сторонних VK-фреймворков: собственный клиент `vk_bot/vk_api.py` на
+  `httpx` (методы, `random_id`, `messages.send`, ответы на callback,
+  трёхшаговая загрузка фото/документов), Groups Long Poll с обработкой
+  `failed` 1/2/3 и переподключением после сетевых сбоев, in-memory FSM и
+  JSON-клавиатуры (inline не больше 10 кнопок/6 рядов). Сценарии: `/start` и
+  онбординг (создание группы с названием / вход по коду), `/join`,
+  `/group` (карточка, участники, VK-ссылка `https://vk.com/app<id>#join_<CODE>`),
+  QR через `segno` + `photos.getMessagesUploadServer`, права и политика
+  публикации, смена кода приглашения владельцем, выход с подтверждением. Задания/расписание/уведомления —
+  модульные заглушки под Шаг 27.4. `entrypoint.py` поднимает VK-бота третьим
+  процессом после `/health` и не падает, если токен/ID сообщества пусты.
+  `bot/api_client.py` стал платформенным (`platform="vk"` → `vk_user_id`),
+  Telegram-контракт не изменился.
+- **Тесты:** `pytest tests -q` → **1140 passed**, строго офлайн (без Telegram,
+  VK и Gemini).
 - **Alembic head:** `e8b2c4d6a901` (Шаг 27.1).
 - **Стек:** Python 3.12, FastAPI, SQLAlchemy 2.0 (sync), Alembic, PostgreSQL 15 +
   psycopg 3, aiogram 3, google-genai + резервный OpenAI-совместимый провайдер,
   pytest. Mini App — ванильный ES-модульный JS без сборки.
 - **Запуск:** `docker compose up -d` → `alembic upgrade head` →
-  `uvicorn backend.app.main:app` → `python -m bot.main`. Подробно — `README.md`.
+  `uvicorn backend.app.main:app` → `python -m bot.main` и (при заданных
+  `VK_BOT_TOKEN`/`VK_GROUP_ID`) `python -m vk_bot.main`. Подробно — `README.md`.
   История решений — git log (`Step N: ...`).
 
 ## Карта проекта
@@ -43,7 +46,8 @@
 | `backend/app/llm/client.py` | единственная точка вызова LLM-провайдера |
 | `backend/app/llm/parser.py` | ДЗ, дедуп, расписание, CSV/XLSX, мультифайлы |
 | `backend/alembic/versions/` | миграции до `e8b2c4d6a901` |
-| `bot/api_client.py` | единственный HTTP-клиент бота (секрет на всех запросах) |
+| `bot/api_client.py` | единственный HTTP-клиент ботов (секрет на всех запросах), `platform="vk"` → `vk_user_id` |
+| `vk_bot/` | VK-бот: `vk_api`, `longpoll`, `fsm`, `keyboards`, `formatting`, `profiles`, `handlers/` |
 | `bot/middlewares.py` | синхронизация профиля `first_name`/`username` |
 | `bot/formatting.py` | чистые HTML-форматтеры и клавиатуры |
 | `bot/handlers/` | `start`, `groups`, `members`, `homework`, `schedule`, `notifications`, `menu`, `errors` |
@@ -52,7 +56,7 @@
 | `frontend/` | Mini App: `index.html`, `css/styles.css`, `js/views/*` |
 | `tests/unit/` | логика и бот на заглушках (сеть запрещена) |
 | `tests/integration/` | `TestClient` + статика Mini App |
-| `entrypoint.py` | запуск контейнера: миграции, uvicorn, healthcheck, бот, супервизор |
+| `entrypoint.py` | запуск контейнера: миграции, uvicorn, healthcheck, Telegram-бот и VK-бот, супервизор |
 | `Dockerfile`, `.dockerignore` | образ App для Railway (`python:3.12-slim`, `appuser`) |
 | `railway.toml`, `DEPLOY.md` | конфиг деплоя и пошаговая инструкция |
 
@@ -118,7 +122,9 @@
 - Осиротевшая группа после выхода владельца.
 - Миграция Шага 6 требует чистой БД при прод-деплое.
 - Нет теста полного pipeline с реальным LLM (нужен ключ/лимиты).
-- VK-бот и VK Mini App ещё не написаны: бэкенд готов, клиентов нет.
+- VK-бот: ядро и групповые сценарии готовы, задания/расписание/уведомления —
+  заглушки до Шага 27.4; Long Poll без переподключения при падении сети —
+  процесс перезапускает платформа.
 - `completed_by` в ответах ДЗ содержит только Telegram id — отметки VK-
   пользователей туда не попадают (нужен отдельный контракт).
 - `downgrade` VK-миграции упадёт, если в БД есть VK-пользователи без
@@ -141,14 +147,16 @@
 | 26.2 | контейнер для Railway: `entrypoint.py`, `Dockerfile`, `.dockerignore`, `railway.toml`, `DEPLOY.md` |
 | 27.1 | VK-бэкенд: `vk_user_id` и CHECK платформенного id, подпись launch params и `POST /auth/vk`, `vk_user_id` во всех API, фильтр `/notifications/due?platform`, `GET /` → `/app` |
 | 27.2 | VK Mini App на общем фронтенде: VK Bridge и автоопределение платформы, `POST /auth/vk`, `#join_`-диплинки и VK-ссылка приглашения, кросс-платформенные имена, `VKWebAppCopyText`/insets, iframe-заголовки без блокировки |
+| 27.3 | VK-бот: свой клиент VK API на `httpx`, Groups Long Poll, FSM и JSON-клавиатуры, онбординг/`/join`/группа/QR/права/выход, платформенный `api_client`, третий процесс в `entrypoint` |
 
 ## Что дальше
 
 1. **Деплой на Railway:** развернуть по `DEPLOY.md`, проверить `/health`,
    `/start`, Mini App, вложения в Railway Bucket и парсинг Gemini на живом
    контуре.
-2. **ВКонтакте:** VK-бот на готовом API; VK Mini App уже работает на общем
-   фронтенде (Шаг 27.2), осталось подключить приложение в кабинете VK и
-   проверить мобильный WebView на живом контуре.
-3. **Post-MVP:** праздники/переносы, Redis для FSM и альбомов, постраничность,
+2. **ВКонтакте:** подключить сообщество и Mini App в кабинете VK, задать
+   `VK_BOT_TOKEN`/`VK_GROUP_ID`/`VK_APP_ID` и проверить Long Poll, QR и
+   мобильный WebView на живом контуре.
+3. **Шаг 27.4:** задания, расписание и уведомления в VK-боте на готовом ядре.
+4. **Post-MVP:** праздники/переносы, Redis для FSM и альбомов, постраничность,
    закрытие legacy-пути API.

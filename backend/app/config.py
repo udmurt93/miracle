@@ -109,6 +109,14 @@ class Settings(BaseSettings):
         """`DATABASE_URL` из окружения всегда приходит в диалекте проекта."""
         return normalize_database_url(value)
 
+    @field_validator("vk_app_id", mode="before")
+    @classmethod
+    def _empty_vk_app_id_to_none(cls, value):
+        """Пустой `VK_APP_ID=` в .env — это «не задан», а не ошибка int."""
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
+
 
 @lru_cache
 def get_settings() -> Settings:
