@@ -36,8 +36,24 @@ def auth_env(monkeypatch: pytest.MonkeyPatch):
 
 
 def _sign(params: dict[str, str], secret: str = APP_SECRET) -> str:
-    vk_params = {key: value for key, value in params.items() if key.startswith("vk_")}
-    data_check_string = urlencode(sorted(vk_params.items()))
+    """Подпись по URL-encoded строке отсортированных `vk_`-параметров."""
+    vk_pairs = sorted(
+        (key, value) for key, value in params.items() if key.startswith("vk_")
+    )
+    data_check_string = urlencode(vk_pairs)
+    digest = hmac.new(
+        secret.encode(), data_check_string.encode(), hashlib.sha256
+    ).digest()
+    return base64.urlsafe_b64encode(digest).decode().rstrip("=")
+
+
+def _sign_decoded(params: dict[str, str], secret: str = APP_SECRET) -> str:
+    """Подпись по «сырой» (декодированной) строке — так VK не подписывает."""
+    data_check_string = "&".join(
+        f"{key}={value}"
+        for key, value in sorted(params.items())
+        if key.startswith("vk_")
+    )
     digest = hmac.new(
         secret.encode(), data_check_string.encode(), hashlib.sha256
     ).digest()
@@ -49,6 +65,7 @@ def _launch_params(
     user_id: int = VK_ID,
     app_id: int = APP_ID,
     secret: str = APP_SECRET,
+    extra: dict[str, str] | None = None,
 ) -> str:
     params = {
         "vk_app_id": str(app_id),
@@ -56,7 +73,26 @@ def _launch_params(
         "vk_language": "ru",
         "vk_first_name": "Иван",
     }
+    params.update(extra or {})
     params["sign"] = _sign(params, secret)
+    return urlencode(params)
+
+
+def _launch_params_decoded_sign(
+    *,
+    user_id: int = VK_ID,
+    app_id: int = APP_ID,
+    extra: dict[str, str] | None = None,
+) -> str:
+    """Launch params с подписью по декодированной строке (должны отклоняться)."""
+    params = {
+        "vk_app_id": str(app_id),
+        "vk_user_id": str(user_id),
+        "vk_language": "ru",
+        "vk_first_name": "Иван",
+    }
+    params.update(extra or {})
+    params["sign"] = _sign_decoded(params)
     return urlencode(params)
 
 
@@ -119,6 +155,45 @@ def test_vk_auth_rejects_bad_signature(client: TestClient) -> None:
     response = client.post(
         "/auth/vk",
         json={"launch_params": _launch_params(secret="wrong-secret")},
+    )
+
+    assert response.status_code == 401
+
+
+def test_vk_auth_accepts_empty_vk_param(client: TestClient) -> None:
+    response = client.post(
+        "/auth/vk",
+        json={
+            "launch_params": _launch_params(
+                extra={"vk_access_token_settings": ""}
+            )
+        },
+    )
+
+    assert response.status_code == 200, response.text
+
+
+def test_vk_auth_accepts_urlencoded_comma_list(client: TestClient) -> None:
+    response = client.post(
+        "/auth/vk",
+        json={
+            "launch_params": _launch_params(
+                extra={"vk_access_token_settings": "friends,notify"}
+            )
+        },
+    )
+
+    assert response.status_code == 200, response.text
+
+
+def test_vk_auth_rejects_decoded_comma_list_signature(client: TestClient) -> None:
+    response = client.post(
+        "/auth/vk",
+        json={
+            "launch_params": _launch_params_decoded_sign(
+                extra={"vk_access_token_settings": "friends,notify"}
+            )
+        },
     )
 
     assert response.status_code == 401

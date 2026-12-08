@@ -226,6 +226,11 @@ function attachHomework(dayEntries, dayItems) {
 }
 
 function isCompleted(item, myId) {
+  // Приоритет у флага `completed`: `completed_by` хранит только Telegram id,
+  // поэтому VK-пользователь по нему свою отметку не увидит.
+  if (typeof item.completed === 'boolean') {
+    return item.completed;
+  }
   return Array.isArray(item.completed_by) && item.completed_by.includes(myId);
 }
 
@@ -239,6 +244,7 @@ async function toggleHomework(item, ctx, rerender) {
       set.delete(ctx.state.myId);
     }
     item.completed_by = [...set];
+    item.completed = result.completed;
     ctx.haptic(result.completed ? 'success' : 'selection');
     rerender();
   } catch (error) {

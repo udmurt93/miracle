@@ -28,9 +28,16 @@ NOW = 1_800_000_000
 
 
 def _sign(params: dict[str, str], secret: str = APP_SECRET) -> str:
-    """Независимая от прод-кода реализация подписи VK launch params."""
-    vk_params = {key: value for key, value in params.items() if key.startswith("vk_")}
-    data_check_string = urlencode(sorted(vk_params.items()))
+    """Независимая от прод-кода реализация подписи VK launch params.
+
+    VK (как и официальные примеры на PHP/Node/Python) подписывает
+    URL-encoded строку отсортированных `vk_`-параметров: пустые значения
+    остаются `key=`, запятые и кириллица percent-encoded.
+    """
+    vk_pairs = sorted(
+        (key, value) for key, value in params.items() if key.startswith("vk_")
+    )
+    data_check_string = urlencode(vk_pairs)
     digest = hmac.new(
         secret.encode(), data_check_string.encode(), hashlib.sha256
     ).digest()
@@ -96,11 +103,75 @@ def test_tampered_param_is_rejected() -> None:
 def test_non_vk_params_do_not_participate_in_signature() -> None:
     # VK подписывает только `vk_`-поля, поэтому добавленный клиентом параметр
     # без префикса не ломает проверку.
-    raw = _launch_params() + "&custom=1&sign_extra=abc"
+    raw = _launch_params() + "&custom_param=1&sign_extra=abc"
 
     result = verify_vk_launch_params(raw, APP_SECRET, app_id=APP_ID)
 
     assert result["vk_user_id"] == 555
+
+
+def test_empty_vk_param_participates_in_signature() -> None:
+    """Пустой `vk_access_token_settings=` входит в подпись как `key=`."""
+    params = {
+        "vk_app_id": str(APP_ID),
+        "vk_user_id": "555",
+        "vk_access_token_settings": "",
+    }
+    signed = dict(params)
+    signed["sign"] = _sign(signed)
+
+    result = verify_vk_launch_params(urlencode(signed), APP_SECRET, app_id=APP_ID)
+    assert result["vk_user_id"] == 555
+
+    # Подпись, посчитанная без пустого параметра, уже не подходит: значит,
+    # он действительно участвует в расчёте, а не выбрасывается парсером.
+    without_blank = {
+        key: value
+        for key, value in params.items()
+        if key != "vk_access_token_settings"
+    }
+    without_blank["sign"] = _sign(without_blank)
+
+    with pytest.raises(AuthError):
+        verify_vk_launch_params(
+            urlencode({**params, "sign": without_blank["sign"]}),
+            APP_SECRET,
+            app_id=APP_ID,
+        )
+
+
+def test_comma_separated_vk_param_is_signed_urlencoded() -> None:
+    """Список прав подписывается в percent-encoded виде (`%2C`, не `,`)."""
+    params = {
+        "vk_app_id": str(APP_ID),
+        "vk_user_id": "555",
+        "vk_access_token_settings": "friends,notify",
+    }
+    params["sign"] = _sign(params)
+    raw = urlencode(params)
+    assert "vk_access_token_settings=friends%2Cnotify" in raw
+
+    result = verify_vk_launch_params(raw, APP_SECRET, app_id=APP_ID)
+    assert result["vk_user_id"] == 555
+
+    # Подпись по сырой (декодированной) строке с `friends,notify` неверна.
+    decoded_check = {
+        key: value
+        for key, value in params.items()
+        if key.startswith("vk_")
+    }
+    data_check_string = "&".join(
+        f"{key}={value}" for key, value in sorted(decoded_check.items())
+    )
+    decoded_digest = hmac.new(
+        APP_SECRET.encode(),
+        data_check_string.encode(),
+        hashlib.sha256,
+    ).digest()
+    params["sign"] = base64.urlsafe_b64encode(decoded_digest).decode().rstrip("=")
+
+    with pytest.raises(AuthError):
+        verify_vk_launch_params(urlencode(params), APP_SECRET, app_id=APP_ID)
 
 
 def test_padded_signature_is_accepted() -> None:

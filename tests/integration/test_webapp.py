@@ -629,3 +629,24 @@ def test_vk_auth_endpoint_handles_request(client, webapp_env) -> None:
         json={"launch_params": "vk_user_id=1&sign=bad"},
     )
     assert response.status_code in {401, 503}
+
+
+def test_views_use_authoritative_completed_flag(client, webapp_env) -> None:
+    """Отметка выполнения берётся из `HomeworkOut.completed`, а не только
+    из `completed_by`.
+
+    `completed_by` содержит только Telegram id, поэтому VK-пользователь по
+    нему не видел свою отметку ни на главной, ни в расписании, ни в карточке.
+    """
+    for path in ("/app/js/views/home.js", "/app/js/views/schedule.js"):
+        response = client.get(path)
+        assert response.status_code == 200
+        text = response.text
+        assert "typeof item.completed === 'boolean'" in text
+        # Оптимистичное обновление обязано синхронизировать и флаг.
+        assert "item.completed = result.completed;" in text
+
+    modal = client.get("/app/js/views/task_modal.js")
+    assert modal.status_code == 200
+    assert "typeof current.completed === 'boolean'" in modal.text
+    assert "completed: result.completed," in modal.text

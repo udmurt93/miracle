@@ -12,6 +12,7 @@ from bot import api_client
 from bot.api_client import ApiError
 from vk_bot import formatting
 from vk_bot.keyboards import (
+    empty_inline_keyboard,
     empty_keyboard,
     group_screen_keyboard,
     leave_confirmation_keyboard,
@@ -268,15 +269,19 @@ async def handle_leave_confirm(bot, callback) -> dict | None:
     except (ApiError, httpx.HTTPError) as error:
         return {"type": "show_snackbar", "text": _error_text(error)}
     if not left:
-        await bot.edit(callback, formatting.NOT_IN_GROUP_TEXT)
+        await bot.edit(
+            callback, formatting.NOT_IN_GROUP_TEXT, empty_inline_keyboard()
+        )
         return None
-    await bot.edit(callback, formatting.LEFT_GROUP_TEXT)
+    await bot.edit(callback, formatting.LEFT_GROUP_TEXT, empty_inline_keyboard())
     await bot.send(callback.peer_id, MENU_HIDDEN_TEXT, keyboard=empty_keyboard())
     return None
 
 
 async def handle_leave_cancel(bot, callback) -> dict | None:
-    await bot.edit(callback, formatting.LEAVE_CANCELLED_TEXT)
+    await bot.edit(
+        callback, formatting.LEAVE_CANCELLED_TEXT, empty_inline_keyboard()
+    )
     return None
 
 

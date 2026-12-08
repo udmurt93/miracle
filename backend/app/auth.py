@@ -234,9 +234,16 @@ def _vk_signature(params: dict[str, str], app_secret: str) -> str:
 
     VK подписывает только параметры с префиксом `vk_`, остальные (например,
     `sign` или добавленные клиентом) в расчёт не входят.
+
+    Подписываемая строка — URL-encoded, как её строят официальные примеры VK
+    (PHP `http_build_query`, Node `querystring.stringify`, Python
+    `urllib.parse.urlencode`): пустые значения остаются `key=`, а запятые и
+    не-ASCII символы percent-encoded.
     """
-    vk_params = {key: value for key, value in params.items() if key.startswith("vk_")}
-    data_check_string = urlencode(sorted(vk_params.items()))
+    vk_pairs = sorted(
+        (key, value) for key, value in params.items() if key.startswith("vk_")
+    )
+    data_check_string = urlencode(vk_pairs)
     digest = hmac.new(
         app_secret.encode(),
         data_check_string.encode(),

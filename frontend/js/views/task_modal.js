@@ -389,7 +389,10 @@ export function openTask(item, ctx) {
 
   function viewNodes() {
     const completed =
-      Array.isArray(current.completed_by) && current.completed_by.includes(ctx.state.myId);
+      typeof current.completed === 'boolean'
+        ? current.completed
+        : Array.isArray(current.completed_by) &&
+          current.completed_by.includes(ctx.state.myId);
     const deadline = deadlineInfo(current.deadline);
     const attachments = Array.isArray(current.attachments) ? current.attachments : [];
 
@@ -407,7 +410,11 @@ export function openTask(item, ctx) {
           } else {
             set.delete(ctx.state.myId);
           }
-          current = { ...current, completed_by: [...set] };
+          current = {
+            ...current,
+            completed_by: [...set],
+            completed: result.completed,
+          };
           ctx.haptic(result.completed ? 'success' : 'selection');
           rerender();
           await ctx.refreshCurrent();

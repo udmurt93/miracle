@@ -14,7 +14,7 @@ import pytest
 from bot import api_client
 from vk_bot.fsm import Fsm
 from vk_bot.handlers import dispatch_callback, dispatch_message
-from vk_bot.keyboards import BTN_GROUP, empty_keyboard
+from vk_bot.keyboards import BTN_GROUP, empty_inline_keyboard, empty_keyboard
 from vk_bot.longpoll import VkCallback, VkMessage
 
 STATUS = {
@@ -387,7 +387,20 @@ async def test_leave_confirmation_removes_menu(fake_bot, backend):
     await dispatch_callback(fake_bot, callback("leave:confirm"))
 
     assert calls["leave_group"] == [(100, "vk")]
+    # Старая клавиатура подтверждения не должна висеть под сообщением.
+    assert fake_bot.edits[-1]["keyboard"] == empty_inline_keyboard()
     assert fake_bot.sent[-1]["keyboard"] == empty_keyboard()
+
+
+@pytest.mark.anyio
+async def test_leave_cancel_clears_confirmation_keyboard(fake_bot, backend):
+    calls, _ = backend
+
+    await dispatch_callback(fake_bot, callback("group:leave"))
+    await dispatch_callback(fake_bot, callback("leave:cancel"))
+
+    assert calls["leave_group"] == []
+    assert fake_bot.edits[-1]["keyboard"] == empty_inline_keyboard()
 
 
 @pytest.mark.anyio

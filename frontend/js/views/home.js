@@ -22,6 +22,12 @@ const FILTER_ALL = 'all';
 const FILTER_PERSONAL = 'personal';
 
 function isCompleted(item, myId) {
+  // `completed` — авторитетный флаг запрашивающего: он одинаково работает
+  // для Telegram и VK. `completed_by` содержит только Telegram id, поэтому
+  // VK-пользователь по нему свою отметку не увидит.
+  if (typeof item.completed === 'boolean') {
+    return item.completed;
+  }
   return Array.isArray(item.completed_by) && item.completed_by.includes(myId);
 }
 
@@ -218,6 +224,7 @@ async function toggle(item, ctx, rerender) {
       completed.delete(myId);
     }
     item.completed_by = [...completed];
+    item.completed = result.completed;
     ctx.haptic(result.completed ? 'success' : 'selection');
     rerender();
   } catch (error) {
