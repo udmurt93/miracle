@@ -14,6 +14,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 # Исходники приложения.
 COPY backend ./backend
 COPY bot ./bot
+COPY vk_bot ./vk_bot
 COPY frontend ./frontend
 COPY alembic.ini ./alembic.ini
 COPY entrypoint.py ./entrypoint.py

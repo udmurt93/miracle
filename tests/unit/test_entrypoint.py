@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import itertools
 import tomllib
+from fnmatch import fnmatch
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -437,6 +438,27 @@ def test_dockerignore_excludes_sensitive_and_local_files():
     }
     for expected in (".env", ".venv", "labs", "референс.png", "tests", "storage"):
         assert expected in lines
+
+
+def test_dockerfile_copies_vk_bot_and_dockerignore_allows_it():
+    dockerfile = (PROJECT_ROOT / "Dockerfile").read_text(encoding="utf-8")
+    for package in ("backend", "bot", "vk_bot", "frontend"):
+        assert f"COPY {package} ./{package}" in dockerfile
+    assert "COPY entrypoint.py ./entrypoint.py" in dockerfile
+
+    patterns = [
+        line.strip()
+        for line in (PROJECT_ROOT / ".dockerignore")
+        .read_text(encoding="utf-8")
+        .splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+    excluded = [
+        pattern
+        for pattern in patterns
+        if not pattern.startswith("!") and fnmatch("vk_bot", pattern)
+    ]
+    assert excluded == []
 
 
 def test_railway_toml_is_valid_and_has_healthcheck():

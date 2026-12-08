@@ -36,7 +36,7 @@
   SIGTERM. Инфраструктура Шага 27.3 (свой клиент `vk_api`, Long Poll, FSM,
   JSON-клавиатуры, онбординг, `/join`, карточка группы, QR, права, выход,
   третий процесс в `entrypoint`) сохранена.
-- **Тесты:** `pytest tests -q` → **1192 passed**, строго офлайн (без Telegram,
+- **Тесты:** `pytest tests -q` → **1193 passed**, строго офлайн (без Telegram,
   VK и Gemini).
 - **Alembic head:** `e8b2c4d6a901` (Шаг 27.1).
 - **Стек:** Python 3.12, FastAPI, SQLAlchemy 2.0 (sync), Alembic, PostgreSQL 15 +
