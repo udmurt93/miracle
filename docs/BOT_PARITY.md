@@ -1,6 +1,6 @@
 # Контракт паритета Telegram-бота и VK-бота
 
-Статус: Шаг 28.1. Эталон — Telegram-бот (`bot/`). VK-бот (`vk_bot/`) обязан
+Статус: Шаг 28.2. Эталон — Telegram-бот (`bot/`). VK-бот (`vk_bot/`) обязан
 повторять его пользовательские сценарии; различия допустимы только там, где
 их диктует транспорт VK.
 
@@ -30,9 +30,11 @@
 
 `actions` — не callback-имена, а смысл кнопки: `homework.toggle`,
 `homework.files`, `homework.edit`, `homework.delete`, `homework.archive`,
-`homework.back`, `homework.add`, `menu:<подпись>` для кнопок нижнего меню и
-`app:open` для кнопки Mini App. Поэтому `toggle:<id>` в TG и
-`{"command":"hw:toggle"}` в VK — одно действие, а разные подписи
+`homework.back`, `homework.add`, `homework.draft.confirm`,
+`homework.draft.clarify`, `homework.draft.cancel`,
+`homework.draft.duplicate_skip`, `homework.draft.scope`, `menu:<подпись>`
+для кнопок нижнего меню и `app:open` для кнопки Mini App. Поэтому `toggle:<id>`
+в TG и `{"command":"hw:toggle"}` в VK — одно действие, а разные подписи
 (`📎 Файлы (1)` / `📎 Вложения (1/5)`) сводятся по префиксу иконки.
 
 Сравнение в тестах идёт по трём уровням:
@@ -60,8 +62,9 @@
 | 5 | Расписание на сегодня: пары дня | `schedule.py` `/schedule` | `schedule.py` `handle_schedule` | `test_schedule_today_*` |
 | 6 | Поиск по заданиям | `homework.py` `/search` | `homework.py` `handle_search` | `test_search_*` |
 | 7 | Ошибка API (5xx) на списке ДЗ | `homework.py` `_handle_api_error` | `homework.py` `_api_error_text` | `test_api_error_*` |
+| 8 | Приём ДЗ свободным текстом: предпросмотр, дубликат, уточнение, подтверждение, отмена и вложение | `homework.py` `handle_homework_text`, `_start_draft`, `_confirm_draft` | `homework.py` `handle_free_text`, `_start_draft`, `_handle_draft_callback` | `test_free_text_*` |
 
-Вне стенда Шага 28.1, но обязаны паритетно работать (следующие шаги):
+Вне стенда Шага 28.2, но обязаны паритетно работать (следующие шаги):
 
 - онбординг без группы: создать группу / войти по коду (`start.py`);
 - участники и права: `/members`, настройки публикации (`members.py`,
@@ -69,8 +72,6 @@
 - группа: `/group`, QR-код приглашения, выход (`groups.py` / `groups.py`);
 - уведомления: `/notifications`, дни, время, часовой пояс, дайджест
   (`notifications.py` / `notifications.py`);
-- добавление ДЗ свободным текстом/медиа с LLM-разбором и подтверждением
-  (`homework.py` / `homework.py`);
 - правка/удаление ДЗ (`homework.py` / `homework.py`);
 - расписание: сегодня/завтра/неделя, режим чётности, добавление и удаление
   пар, импорт файлом/текстом (`schedule.py` / `schedule.py`);

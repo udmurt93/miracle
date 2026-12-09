@@ -445,7 +445,33 @@ async def test_sections_route_to_real_handlers(fake_bot, backend, monkeypatch):
 
 
 @pytest.mark.anyio
-async def test_unknown_text_shows_help(fake_bot, backend):
+async def test_unknown_text_starts_homework_draft(fake_bot, backend, monkeypatch):
+    """Свободный текст вне FSM — черновик ДЗ, как в TG (Шаг 28.2)."""
+
+    async def draft_homework(
+        user_id,
+        raw_text,
+        clarifications=None,
+        scope="group",
+        *,
+        platform="telegram",
+    ):
+        assert platform == "vk"
+        assert raw_text == "привет"
+        return {
+            "subject": None,
+            "description": raw_text,
+            "deadline": None,
+            "needs_clarification": False,
+            "clarification_question": None,
+            "is_duplicate": False,
+            "duplicate_of_id": None,
+            "duplicate_description": None,
+        }
+
+    monkeypatch.setattr(api_client, "draft_homework", draft_homework)
+
     await dispatch_message(fake_bot, message("привет"))
 
-    assert "Miracle" in fake_bot.menus[-1]
+    assert fake_bot.sent[-1]["text"].startswith("Понял так:")
+    assert fake_bot.fsm.get_state(100) == "hw_draft_confirm"

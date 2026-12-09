@@ -115,6 +115,8 @@ async def dispatch_message(bot, message) -> None:
             return
         if await schedule.handle_state_media(bot, message):
             return
+        if await homework.handle_free_media(bot, message):
+            return
         await bot.send_main_menu(message.peer_id, _UNEXPECTED_MEDIA_TEXT)
         return
 
@@ -123,6 +125,10 @@ async def dispatch_message(bot, message) -> None:
     if await schedule.handle_state_text(bot, message):
         return
     if await notifications.handle_state_text(bot, message):
+        return
+
+    # Любой свободный текст вне FSM — новое задание, как в TG.
+    if await homework.handle_free_text(bot, message):
         return
 
     await bot.send_main_menu(message.peer_id, formatting.HELP_TEXT)

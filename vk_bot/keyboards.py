@@ -546,6 +546,54 @@ def homework_delete_keyboard(item_id: int) -> dict:
     )
 
 
+def homework_draft_keyboard(
+    is_duplicate: bool = False,
+    *,
+    scope: str = "group",
+    can_toggle_scope: bool = False,
+) -> dict:
+    """Подтверждение черновика свободного текста (Шаг 28.2).
+
+    Набор повторяет TG: для дубликата — «не создавать» и «всё равно», для
+    обычного черновика — «всё верно» и «отменить». Переключатель области
+    виден только участнику с правом публикации.
+    """
+    rows: list[list[dict]] = []
+    if can_toggle_scope:
+        label = (
+            "👥 Сделать групповым"
+            if scope == HOMEWORK_SCOPE_PERSONAL
+            else "👤 Сделать личным"
+        )
+        rows.append([callback_button(label, "hw:draft_scope")])
+
+    if is_duplicate:
+        rows.append(
+            [
+                callback_button(
+                    "🔁 Это то же самое (не создавать)",
+                    "hw:draft_dup_skip",
+                )
+            ]
+        )
+        rows.append([callback_button("➕ Добавить всё равно", "hw:draft_confirm")])
+        rows.append(
+            [
+                callback_button("🔄 Уточнить", "hw:draft_clarify"),
+                callback_button("❌ Отмена", "hw:draft_cancel"),
+            ]
+        )
+    else:
+        rows.append(
+            [
+                callback_button("✅ Всё верно", "hw:draft_confirm"),
+                callback_button("❌ Отменить", "hw:draft_cancel"),
+            ]
+        )
+        rows.append([callback_button("🔄 Уточнить", "hw:draft_clarify")])
+    return keyboard(rows, inline=True)
+
+
 def add_scope_keyboard(can_post: bool) -> dict:
     """Кому добавить задание: группе (если есть право) или только себе."""
     rows: list[list[dict]] = []

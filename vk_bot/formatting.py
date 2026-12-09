@@ -191,6 +191,19 @@ HOMEWORK_DELETE_CONFIRM_TEXT = (
 )
 HOMEWORK_ATTACHMENTS_EMPTY_TEXT = "Вложений нет."
 
+# Черновик ДЗ свободным текстом (Шаг 28.2): те же подписи, что в TG, но без
+# HTML — сравнение экранов идёт по тексту, поэтому формулировки совпадают.
+DRAFT_HEADER = "Понял так:"
+DRAFT_NO_SUBJECT = "предмет не определён"
+DRAFT_NO_DEADLINE = "не указан"
+DRAFT_DUPLICATE_PREFIX = "Похоже, это уже было:"
+DRAFT_DEADLINE_FROM_SCHEDULE_SUFFIX = " (по расписанию)"
+DRAFT_ATTACHMENTS_PREFIX = "Вложения:"
+DRAFT_DESCRIPTION_LIMIT = 100
+SCOPE_GROUP_LABEL = "👥 Для группы"
+SCOPE_PERSONAL_LABEL = "👤 Только для себя"
+SCOPE_PERSONAL_ONLY_HINT = "👤 Личное задание (видно только вам)"
+
 SCHEDULE_HEADER = "📅 Расписание"
 SCHEDULE_DAY_EMPTY_TEXT = "Пар нет."
 SCHEDULE_WEEK_EMPTY_TEXT = "На эту неделю пар нет."
@@ -454,6 +467,81 @@ def format_saved_homework(result: dict) -> str:
     deadline = format_deadline(result.get("deadline"), with_year=True)
     text += f". Срок: {deadline}" if deadline else ". Срок не указан"
     return text
+
+
+def _truncate_plain(text: object, limit: int) -> str:
+    """Обрезка как в TG (`_truncate`): без схлопывания переносов строк."""
+    value = str(text or "")
+    if len(value) <= limit:
+        return value
+    return value[:limit] + "…"
+
+
+def format_homework_draft(
+    draft: dict,
+    attachments_count: int = 0,
+    scope: str = "group",
+    can_toggle_scope: bool = False,
+) -> str:
+    """Предпросмотр черновика ДЗ свободным текстом (Шаг 28.2).
+
+    Тот же экран, что `bot.formatting.format_homework_draft`, но обычным
+    текстом: VK не принимает HTML. Поля приходят от LLM, поэтому
+    экранировать нечего — разметки здесь нет.
+    """
+    subject = draft.get("subject")
+    description = draft.get("description") or ""
+    deadline = format_deadline(draft.get("deadline"))
+    if deadline is not None and draft.get("deadline_from_schedule"):
+        deadline_text = deadline + DRAFT_DEADLINE_FROM_SCHEDULE_SUFFIX
+    elif deadline is not None:
+        deadline_text = deadline
+    else:
+        deadline_text = DRAFT_NO_DEADLINE
+
+    subject_text = subject or DRAFT_NO_SUBJECT
+    if scope == "personal":
+        scope_text = (
+            SCOPE_PERSONAL_LABEL if can_toggle_scope else SCOPE_PERSONAL_ONLY_HINT
+        )
+    else:
+        scope_text = SCOPE_GROUP_LABEL
+
+    lines = [
+        DRAFT_HEADER,
+        scope_text,
+        f"Предмет: {subject_text}",
+        f"Задание: {_truncate_plain(description, DRAFT_DESCRIPTION_LIMIT)}",
+        f"Срок: {deadline_text}",
+    ]
+
+    if attachments_count > 0:
+        lines.append(f"{DRAFT_ATTACHMENTS_PREFIX} {attachments_count} шт.")
+
+    if draft.get("needs_clarification"):
+        question = draft.get("clarification_question") or DRAFT_NO_SUBJECT
+        lines.append(f"❓ {question}")
+
+    if draft.get("is_duplicate"):
+        existing = draft.get("duplicate_description") or description
+        lines.append(
+            f"{DRAFT_DUPLICATE_PREFIX} "
+            f"{_truncate_plain(existing, DRAFT_DESCRIPTION_LIMIT)}"
+        )
+
+    return "\n".join(lines)
+
+
+def format_saved_draft(result: dict) -> str:
+    """Итог подтверждения черновика — слово в слово как в TG."""
+    subject = result.get("subject")
+    description = result.get("description") or ""
+    described = f"[{subject}] {description}".strip() if subject else description
+    deadline = format_deadline(result.get("deadline"))
+    suffix = "Срок не указан" if deadline is None else f"Срок: {deadline}"
+    if result.get("is_duplicate"):
+        return f"Это задание уже есть: {described}. {suffix}"
+    return f"Записал: {described}. {suffix}"
 
 
 def format_search_prompt() -> str:

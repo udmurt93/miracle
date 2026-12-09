@@ -23,6 +23,7 @@ from tests.parity.harness import (
     has_actions,
     screen_with,
 )
+from tests.unit.conftest import photo_sizes
 
 SECTIONS = {"📋 Задания", "📅 Расписание", "🔍 Поиск", "👥 Группа"}
 DONE_ITEM_ACTIONS = {
@@ -31,6 +32,33 @@ DONE_ITEM_ACTIONS = {
     "homework.edit",
     "homework.delete",
 }
+DRAFT_ACTIONS = {
+    "homework.draft.confirm",
+    "homework.draft.clarify",
+    "homework.draft.cancel",
+}
+DRAFT_DUPLICATE_ACTIONS = DRAFT_ACTIONS | {"homework.draft.duplicate_skip"}
+
+
+def _vk_photo(url: str = "https://example.test/homework.jpg") -> dict:
+    return {
+        "attachments": [
+            {
+                "type": "photo",
+                "photo": {
+                    "id": 7,
+                    "sizes": [
+                        {
+                            "url": url,
+                            "width": 1280,
+                            "height": 720,
+                            "file_size": 1024,
+                        }
+                    ],
+                },
+            }
+        ]
+    }
 
 
 def _last(screens: list[Screen]) -> Screen:
@@ -256,6 +284,183 @@ async def test_api_error_text_identical(tg, vk, backend):
 
     tg_screen = _last(await tg.message("/list"))
     vk_screen = _last(await vk.message("/list"))
+
+    assert tg_screen.plain.strip() == vk_screen.plain.strip()
+    assert "сервис временно недоступен" in tg_screen.plain.casefold()
+
+
+# --- 8. Приём ДЗ свободным текстом ------------------------------------------
+
+
+@pytest.mark.anyio
+async def test_free_text_homework_preview_identical(tg, vk, backend):
+    text = "Математика: параграф 12, задачи 3-5"
+
+    tg_screen = _last(await tg.message(text))
+    vk_screen = _last(await vk.message(text))
+
+    for screen in (tg_screen, vk_screen):
+        contains(
+            screen,
+            "понял так",
+            "для группы",
+            "математика",
+            "параграф 12, задачи 3-5",
+            "11.12",
+        )
+        assert DRAFT_ACTIONS <= screen.actions
+
+    # Тот же сценарий, тот же экран: VK повторяет эталон слово в слово.
+    assert tg_screen.lines == vk_screen.lines
+
+    # Свободный текст идёт через черновик, а не прямо в save_homework.
+    names = [name for name, _ in backend.calls]
+    assert "draft_homework" in names
+    assert "save_homework" not in names
+    assert any(
+        call.get("platform") == "vk"
+        for name, call in backend.calls
+        if name == "draft_homework"
+    )
+
+
+@pytest.mark.anyio
+async def test_free_text_homework_attachments_identical(tg, vk, backend):
+    text = "Математика: параграф 12"
+
+    tg_screen = _last(
+        await tg.message(None, photo=photo_sizes(), caption=text)
+    )
+    vk_screen = _last(await vk.message(text, raw=_vk_photo()))
+
+    for screen in (tg_screen, vk_screen):
+        contains(screen, "вложения: 1 шт.", "параграф 12")
+        assert DRAFT_ACTIONS <= screen.actions
+    assert tg_screen.lines == vk_screen.lines
+    assert "save_homework" not in [name for name, _ in backend.calls]
+
+
+@pytest.mark.anyio
+async def test_free_text_duplicate_offers_skip_identical(tg, vk, backend):
+    text = "Математика дубликат"
+
+    tg_screen = _last(await tg.message(text))
+    vk_screen = _last(await vk.message(text))
+
+    for screen in (tg_screen, vk_screen):
+        contains(screen, "похоже, это уже было", "параграф 12, задачи 3-5")
+        assert DRAFT_DUPLICATE_ACTIONS <= screen.actions
+    assert tg_screen.lines == vk_screen.lines
+
+
+@pytest.mark.anyio
+async def test_free_text_duplicate_skip_does_not_save(tg, vk, backend):
+    text = "Математика дубликат"
+    await tg.message(text)
+    await vk.message(text)
+
+    tg_screen = _last(await tg.callback("hw:dup_skip", message_id=1))
+    vk_screen = _last(await vk.callback("hw:draft_dup_skip"))
+
+    for screen in (tg_screen, vk_screen):
+        contains(screen, "дубликат не создан")
+    assert tg_screen.lines == vk_screen.lines
+    assert backend.saved == []
+
+
+@pytest.mark.anyio
+async def test_free_text_clarification_reparses_identical(tg, vk, backend):
+    text = "Математика параграф 12"
+    await tg.message(text)
+    await vk.message(text)
+
+    # Кнопка «Уточнить» привязана к предпросмотру (в TG — по id сообщения).
+    await tg.callback("hw:clarify", message_id=1)
+    await vk.callback("hw:draft_clarify")
+
+    tg_screen = _last(await tg.message("это физика"))
+    vk_screen = _last(await vk.message("это физика"))
+
+    for screen in (tg_screen, vk_screen):
+        contains(screen, "физика", "математика параграф 12")
+        assert DRAFT_ACTIONS <= screen.actions
+    assert tg_screen.lines == vk_screen.lines
+
+    draft_calls = [
+        call for name, call in backend.calls if name == "draft_homework"
+    ]
+    assert draft_calls[-1]["clarifications"] == ["это физика"]
+
+
+@pytest.mark.anyio
+async def test_free_text_confirm_saves_identical(tg, vk, backend):
+    text = "Математика: параграф 12"
+    await tg.message(text)
+    await vk.message(text)
+
+    tg_screen = _last(await tg.callback("hw:confirm", message_id=1))
+    vk_screen = _last(await vk.callback("hw:draft_confirm"))
+
+    for screen in (tg_screen, vk_screen):
+        contains(screen, "записал", "[математика]", "параграф 12", "срок: 11.12")
+    assert tg_screen.lines == vk_screen.lines
+
+    assert len(backend.saved) == 2
+    vk_saved = backend.saved[-1]
+    assert vk_saved["platform"] == "vk"
+    assert vk_saved["scope"] == "group"
+
+
+@pytest.mark.anyio
+async def test_free_text_cancel_does_not_save(tg, vk, backend):
+    text = "Математика: параграф 12"
+    await tg.message(text)
+    await vk.message(text)
+
+    tg_screen = _last(await tg.callback("hw:cancel", message_id=1))
+    vk_screen = _last(await vk.callback("hw:draft_cancel"))
+
+    for screen in (tg_screen, vk_screen):
+        contains(screen, "отменено, задание не записано")
+    assert tg_screen.lines == vk_screen.lines
+    assert backend.saved == []
+
+
+@pytest.mark.anyio
+async def test_free_text_scope_toggle_identical(tg, vk, backend):
+    text = "Математика: параграф 12"
+    await tg.message(text)
+    await vk.message(text)
+
+    tg_screen = _last(await tg.callback("hw_scope:toggle", message_id=1))
+    vk_screen = _last(await vk.callback("hw:draft_scope"))
+
+    for screen in (tg_screen, vk_screen):
+        contains(screen, "только для себя")
+    assert tg_screen.lines == vk_screen.lines
+
+
+@pytest.mark.anyio
+async def test_free_text_add_attachment_to_preview_identical(tg, vk, backend):
+    text = "Математика: параграф 12"
+    await tg.message(text)
+    await vk.message(text)
+
+    tg_screen = _last(await tg.message(None, photo=photo_sizes()))
+    vk_screen = _last(await vk.message("", raw=_vk_photo()))
+
+    for screen in (tg_screen, vk_screen):
+        contains(screen, "вложения: 1 шт.", "параграф 12")
+        assert DRAFT_ACTIONS <= screen.actions
+    assert tg_screen.lines == vk_screen.lines
+
+
+@pytest.mark.anyio
+async def test_free_text_api_error_identical(tg, vk, backend):
+    backend.fail("draft_homework", 503)
+
+    tg_screen = _last(await tg.message("Математика параграф 12"))
+    vk_screen = _last(await vk.message("Математика параграф 12"))
 
     assert tg_screen.plain.strip() == vk_screen.plain.strip()
     assert "сервис временно недоступен" in tg_screen.plain.casefold()

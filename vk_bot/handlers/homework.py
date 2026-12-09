@@ -11,6 +11,7 @@ VK ограничивает inline-клавиатуру 10 кнопками и 6
 from __future__ import annotations
 
 import logging
+import uuid
 from datetime import date, timedelta
 
 import httpx
@@ -31,6 +32,8 @@ STATE_EDIT_DESCRIPTION = "hw_edit_description"
 STATE_EDIT_DEADLINE = "hw_edit_deadline"
 STATE_EDIT_ATTACHMENT = "hw_edit_attachment"
 STATE_SEARCH = "hw_search"
+STATE_DRAFT_CONFIRM = "hw_draft_confirm"
+STATE_DRAFT_CLARIFY = "hw_draft_clarify"
 
 HOMEWORK_STATES = frozenset(
     {
@@ -43,6 +46,8 @@ HOMEWORK_STATES = frozenset(
         STATE_EDIT_DEADLINE,
         STATE_EDIT_ATTACHMENT,
         STATE_SEARCH,
+        STATE_DRAFT_CONFIRM,
+        STATE_DRAFT_CLARIFY,
     }
 )
 
@@ -74,6 +79,23 @@ EDIT_DEADLINE_PROMPT = (
     "повторим без потери шага."
 )
 EDIT_ATTACHMENT_PROMPT = "📎 Пришлите фото или файл (не больше 10 МБ)."
+
+# --- свободный текст — черновик ДЗ (Шаг 28.2) ---
+MAX_CLARIFICATION_ROUNDS = 5
+STALE_DRAFT_TEXT = "Это подтверждение устарело, отправьте задание заново"
+CLARIFICATION_PROMPT_TEXT = "Напишите уточнение: предмет, дату или что уточнить."
+DRAFT_CANCELLED_TEXT = "Отменено, задание не записано"
+DUPLICATE_SKIPPED_TEXT = (
+    "Ок, дубликат не создан — оставлено существующее задание."
+)
+CLARIFICATION_LIMIT_TEXT = (
+    "Слишком много уточнений. Подтвердите черновик или отправьте задание заново."
+)
+ATTACHMENT_CAPTION_PROMPT_TEXT = (
+    "Добавьте к файлу подпись с предметом и заданием "
+    "(или сначала отправьте текст задания, а затем прикрепите файл к черновику)."
+)
+
 
 
 def _is_callback(event) -> bool:
@@ -148,6 +170,306 @@ async def _ensure_group(user_id: int) -> dict | None:
     except (ApiError, httpx.HTTPError) as error:
         _log_error(error, "get_my_group")
         return None
+
+
+# --- свободный текст: черновик ДЗ (Шаг 28.2) ---
+
+
+def _draft_error_text(error: ApiError) -> tuple[str, dict | None]:
+    """Ошибка черновика — те же тексты, что в TG, но для VK."""
+    if error.status_code == 404:
+        return "Сначала нажмите /start", None
+    if error.status_code == 400:
+        return "Вы ещё не в группе.", keyboards_onboarding()
+    if error.status_code == 403:
+        return (
+            "У вас нет права добавлять задания. "
+            "Попросите владельца группы выдать его.",
+            None,
+        )
+    if error.status_code >= 500:
+        return SERVICE_UNAVAILABLE_TEXT, None
+    return GENERIC_ERROR_TEXT, None
+
+
+def _draft_keyboard(data: dict) -> dict:
+    from vk_bot.keyboards import homework_draft_keyboard
+
+    draft = data.get("draft") or {}
+    return homework_draft_keyboard(
+        bool(draft.get("is_duplicate")),
+        scope=data.get("draft_scope") or "group",
+        can_toggle_scope=bool(data.get("draft_can_post")),
+    )
+
+
+def _draft_text(data: dict) -> str:
+    return formatting.format_homework_draft(
+        data.get("draft") or {},
+        attachments_count=len(data.get("draft_attachments") or []),
+        scope=data.get("draft_scope") or "group",
+        can_toggle_scope=bool(data.get("draft_can_post")),
+    )
+
+
+def _is_stale_draft(data: dict, payload: dict) -> bool:
+    """Кнопка нажата на старом предпросмотре.
+
+    В VK предпросмотры не редактируются, поэтому у каждого черновика свой
+    токен: старые кнопки не должны подтвердить/испортить новый черновик.
+    Payload без токена считается актуальным — так проще тестам и старым
+    клавиатурам, где токена ещё не было.
+    """
+    token = payload.get("draft")
+    expected = data.get("draft_token")
+    return bool(token and expected and token != expected)
+
+
+async def _start_draft(
+    bot,
+    event,
+    raw_text: str,
+    clarifications: list[str],
+    attachments: list[dict] | None = None,
+    scope: str | None = None,
+) -> None:
+    """Разобрать свободный текст и показать предпросмотр (Шаг 28.2).
+
+    Состояние выставляется только при успешном разборе: иначе после ошибки
+    пользователь залип бы в подтверждении без черновика. Как и в TG,
+    область по умолчанию — групповая для участника с правом публикации,
+    иначе личная.
+    """
+    user_id = _user_id(event)
+    attachments = list(attachments or [])
+    try:
+        group = await api_client.get_my_group(user_id, platform="vk")
+    except ApiError as error:
+        _log_error(error, "get_my_group")
+        text, keyboard = _draft_error_text(error)
+        await _show(bot, event, text, keyboard)
+        return
+    except httpx.HTTPError as error:
+        _log_error(error, "get_my_group")
+        await _show(bot, event, SERVICE_UNAVAILABLE_TEXT)
+        return
+
+    can_post = bool(group and group.get("can_post"))
+    if scope is None:
+        scope = "group" if can_post else "personal"
+    elif not can_post:
+        scope = "personal"
+
+    try:
+        draft = await api_client.draft_homework(
+            user_id,
+            raw_text,
+            clarifications,
+            scope=scope,
+            platform="vk",
+        )
+    except ApiError as error:
+        _log_error(error, "draft_homework")
+        text, keyboard = _draft_error_text(error)
+        await _show(bot, event, text, keyboard)
+        return
+    except httpx.HTTPError as error:
+        _log_error(error, "draft_homework")
+        await _show(bot, event, SERVICE_UNAVAILABLE_TEXT)
+        return
+
+    data = {
+        "draft": draft,
+        "draft_raw_text": raw_text,
+        "draft_clarifications": list(clarifications),
+        "draft_attachments": attachments,
+        "draft_scope": scope,
+        "draft_can_post": can_post,
+        "draft_token": uuid.uuid4().hex[:8],
+    }
+    # Отправляем до записи состояния: падение отправки не должно оставить
+    # пользователя в подтверждении без предпросмотра.
+    await _show(bot, event, _draft_text(data), _draft_keyboard(data))
+    bot.fsm.set_state(user_id, STATE_DRAFT_CONFIRM)
+    bot.fsm.update_data(user_id, **data)
+
+
+async def handle_free_text(bot, message) -> bool:
+    """Любой текст вне FSM — новое задание свободным текстом."""
+    if bot.fsm.get_state(message.user_id) is not None:
+        return False
+    text = (message.text or "").strip()
+    from vk_bot.keyboards import MAIN_MENU_BUTTONS
+
+    if not text or text.startswith("/") or text in MAIN_MENU_BUTTONS:
+        return False
+    await _start_draft(bot, message, text, [])
+    return True
+
+
+async def handle_free_media(bot, message) -> bool:
+    """Фото/файл с подписью вне FSM — новое задание с вложением.
+
+    В VK подпись приходит тем же полем `text`, что и обычный текст. Без
+    подписи разбирать нечего — просим её, как в TG.
+    """
+    if bot.fsm.get_state(message.user_id) is not None:
+        return False
+    incoming_list = media.extract_attachments(message.raw)
+    if not incoming_list:
+        return False
+    text = (message.text or "").strip()
+    if not text or text.startswith("/"):
+        await bot.send(_peer_id(message), ATTACHMENT_CAPTION_PROMPT_TEXT)
+        return True
+
+    attachments: list[dict] = []
+    for incoming in incoming_list:
+        if len(attachments) >= MAX_ATTACHMENTS:
+            break
+        try:
+            attachments.append(await media.download_attachment(bot.api, incoming))
+        except media.AttachmentTooLarge:
+            await bot.send(
+                _peer_id(message), "Файл слишком большой (максимум 10 МБ)."
+            )
+        except httpx.HTTPError as error:
+            _log_error(error, "download_attachment")
+            await bot.send(_peer_id(message), SERVICE_UNAVAILABLE_TEXT)
+    if not attachments:
+        return True
+    await _start_draft(bot, message, text, [], attachments=attachments)
+    return True
+
+
+async def _add_draft_attachment(bot, message) -> None:
+    """Добавить фото/файл к уже показанному черновику."""
+    user_id = _user_id(message)
+    data = bot.fsm.get_data(user_id)
+    if data.get("draft") is None:
+        await bot.send(_peer_id(message), STALE_DRAFT_TEXT)
+        return
+    attachments = list(data.get("draft_attachments") or [])
+    added = 0
+    for incoming in media.extract_attachments(message.raw):
+        if len(attachments) >= MAX_ATTACHMENTS:
+            await bot.send(
+                _peer_id(message),
+                "К одному заданию можно прикрепить не больше 5 файлов.",
+            )
+            break
+        try:
+            payload = await media.download_attachment(bot.api, incoming)
+        except media.AttachmentTooLarge:
+            await bot.send(
+                _peer_id(message), "Файл слишком большой (максимум 10 МБ)."
+            )
+            continue
+        except httpx.HTTPError as error:
+            _log_error(error, "download_attachment")
+            await bot.send(_peer_id(message), SERVICE_UNAVAILABLE_TEXT)
+            continue
+        attachments.append(payload)
+        added += 1
+    if added == 0:
+        return
+    # Новый предпросмотр получает новый токен: кнопки старого станут stale.
+    updated = bot.fsm.update_data(
+        user_id,
+        draft_attachments=attachments,
+        draft_token=uuid.uuid4().hex[:8],
+    )
+    await bot.send(
+        _peer_id(message), _draft_text(updated), keyboard=_draft_keyboard(updated)
+    )
+
+
+async def _handle_draft_callback(bot, callback, command: str, payload: dict):
+    """Подтверждение, уточнение, отмена и дубликат черновика."""
+    user_id = _user_id(callback)
+    data = bot.fsm.get_data(user_id)
+    draft = data.get("draft")
+    raw_text = data.get("draft_raw_text")
+    if (
+        draft is None
+        or raw_text is None
+        or _is_stale_draft(data, payload)
+    ):
+        return {"type": "show_snackbar", "text": STALE_DRAFT_TEXT}
+
+    from vk_bot.keyboards import empty_inline_keyboard
+
+    if command == "hw:draft_confirm":
+        scope = data.get("draft_scope") or "group"
+        try:
+            result = await api_client.save_homework(
+                user_id,
+                raw_text,
+                draft.get("subject"),
+                draft.get("description"),
+                draft.get("deadline"),
+                None if draft.get("is_duplicate") else draft.get("duplicate_of_id"),
+                attachments=list(data.get("draft_attachments") or []),
+                deadline_from_schedule=bool(draft.get("deadline_from_schedule")),
+                scope=scope,
+                platform="vk",
+            )
+        except ApiError as error:
+            _log_error(error, "save_homework")
+            text, keyboard = _draft_error_text(error)
+            if keyboard is not None:
+                await _show(bot, callback, text, keyboard)
+            # Состояние не сбрасываем: предпросмотр остаётся, можно повторить.
+            return {"type": "show_snackbar", "text": text}
+        except httpx.HTTPError as error:
+            _log_error(error, "save_homework")
+            return {"type": "show_snackbar", "text": SERVICE_UNAVAILABLE_TEXT}
+        bot.fsm.clear(user_id)
+        await _show(
+            bot,
+            callback,
+            formatting.format_saved_draft(result),
+            empty_inline_keyboard(),
+        )
+        return None
+
+    if command == "hw:draft_clarify":
+        clarifications = list(data.get("draft_clarifications") or [])
+        if len(clarifications) >= MAX_CLARIFICATION_ROUNDS:
+            return {"type": "show_snackbar", "text": CLARIFICATION_LIMIT_TEXT}
+        bot.fsm.set_state(user_id, STATE_DRAFT_CLARIFY)
+        from vk_bot.keyboards import cancel_keyboard
+
+        await bot.send(
+            _peer_id(callback),
+            CLARIFICATION_PROMPT_TEXT,
+            keyboard=cancel_keyboard(),
+        )
+        return None
+
+    if command == "hw:draft_dup_skip":
+        bot.fsm.clear(user_id)
+        await _show(bot, callback, DUPLICATE_SKIPPED_TEXT, empty_inline_keyboard())
+        return None
+
+    if command == "hw:draft_cancel":
+        bot.fsm.clear(user_id)
+        await _show(bot, callback, DRAFT_CANCELLED_TEXT, empty_inline_keyboard())
+        return None
+
+    if command == "hw:draft_scope":
+        if not data.get("draft_can_post"):
+            return {
+                "type": "show_snackbar",
+                "text": "Нет права публикации — доступно личное задание",
+            }
+        current = data.get("draft_scope") or "group"
+        scope = "personal" if current == "group" else "group"
+        updated = bot.fsm.update_data(user_id, draft_scope=scope)
+        await _show(bot, callback, _draft_text(updated), _draft_keyboard(updated))
+        return None
+
+    return None
 
 
 # --- список ---
@@ -748,6 +1070,9 @@ async def handle_callback(bot, callback) -> dict | None:
     payload = callback.payload
     user_id = _user_id(callback)
 
+    if command.startswith("hw:draft_"):
+        return await _handle_draft_callback(bot, callback, command, payload)
+
     if command == "hw:list":
         await _show_list(
             bot,
@@ -1031,6 +1356,41 @@ async def handle_state_text(bot, message) -> bool:
         bot.fsm.clear(user_id)
         await _send_search_results(bot, message, text)
         return True
+    if state == STATE_DRAFT_CLARIFY:
+        if not text:
+            from vk_bot.keyboards import cancel_keyboard
+
+            await _show(
+                bot, message, CLARIFICATION_PROMPT_TEXT, cancel_keyboard()
+            )
+            return True
+        data = bot.fsm.get_data(user_id)
+        raw_text = data.get("draft_raw_text")
+        if raw_text is None:
+            # Черновика в памяти нет — считаем текст новым заданием.
+            bot.fsm.clear(user_id)
+            await _start_draft(
+                bot,
+                message,
+                text,
+                [],
+                attachments=data.get("draft_attachments") or [],
+            )
+            return True
+        clarifications = [*(data.get("draft_clarifications") or []), text]
+        await _start_draft(
+            bot,
+            message,
+            raw_text,
+            clarifications,
+            attachments=data.get("draft_attachments") or [],
+            scope=data.get("draft_scope"),
+        )
+        return True
+    if state == STATE_DRAFT_CONFIRM:
+        # В TG текст в этом состоянии игнорируется (кроме медиа): черновик
+        # подтверждают кнопкой. Повторный разбор молча не заменяем.
+        return True
     if state == STATE_ADD_SUBJECT:
         subject = None if text in {"-", "—", "–"} else (text or None)
         await _apply_subject(bot, message, subject)
@@ -1102,6 +1462,9 @@ async def handle_state_media(bot, message) -> bool:
     """Фото/документ в активном состоянии; True — событие использовано."""
     user_id = _user_id(message)
     state = bot.fsm.get_state(user_id)
+    if state == STATE_DRAFT_CONFIRM:
+        await _add_draft_attachment(bot, message)
+        return True
     if state == STATE_ADD_ATTACHMENTS:
         data = bot.fsm.get_data(user_id)
         attachments = list(data.get("add_attachments") or [])
@@ -1155,6 +1518,8 @@ __all__ = [
     "HOMEWORK_STATES",
     "handle_add_homework",
     "handle_callback",
+    "handle_free_media",
+    "handle_free_text",
     "handle_homework",
     "handle_search",
     "handle_state_media",

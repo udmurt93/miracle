@@ -164,6 +164,11 @@ _TG_CALLBACK_ACTIONS = (
     ("hw_ed_cancel", "homework.edit.cancel"),
     ("hw_edit_back", "homework.back"),
     ("hw_edit:", "homework.edit"),
+    ("hw_scope:toggle", "homework.draft.scope"),
+    ("hw:dup_skip", "homework.draft.duplicate_skip"),
+    ("hw:confirm", "homework.draft.confirm"),
+    ("hw:clarify", "homework.draft.clarify"),
+    ("hw:cancel", "homework.draft.cancel"),
     ("hw_scope:", "homework.scope"),
     ("hw:", "homework.draft"),
     ("toggle:", "homework.toggle"),
@@ -185,6 +190,11 @@ _VK_COMMAND_ACTIONS = {
     "hw:delete_no": "homework.delete.cancel",
     "hw:list": "homework.list",
     "hw:search_cancel": "search.cancel",
+    "hw:draft_confirm": "homework.draft.confirm",
+    "hw:draft_clarify": "homework.draft.clarify",
+    "hw:draft_cancel": "homework.draft.cancel",
+    "hw:draft_dup_skip": "homework.draft.duplicate_skip",
+    "hw:draft_scope": "homework.draft.scope",
     "add:start": "homework.add",
     "sched:view": "schedule.view",
     "sched:scope": "schedule.scope",
@@ -304,6 +314,7 @@ class FakeBackend:
         self.members = [dict(member) for member in MEMBERS]
         self.items = [_copy_item(item) for item in HOMEWORK_ITEMS]
         self.entries = [dict(entry) for entry in SCHEDULE_ENTRIES]
+        self.saved: list[dict] = []
         self.failures: dict[str, ApiError] = {}
         self.calls: list[tuple[str, dict]] = []
 
@@ -360,6 +371,96 @@ class FakeBackend:
                 return _copy_item(item)
         return None
 
+    async def draft_homework(
+        self,
+        user_id,
+        raw_text,
+        clarifications=None,
+        scope="group",
+        *,
+        platform="telegram",
+        **kwargs,
+    ):
+        """LLM-разбор подменён детерминированными правилами.
+
+        Уточнение меняет предмет на «Физика», слово «дубликат» включает
+        сценарий дубликата — этого достаточно, чтобы проверить экраны обоих
+        ботов без сети и LLM.
+        """
+        clarifications = list(clarifications or [])
+        self._enter(
+            "draft_homework",
+            platform=platform,
+            raw_text=raw_text,
+            clarifications=clarifications,
+            scope=scope,
+        )
+        lowered = (raw_text or "").casefold()
+        is_duplicate = "дубликат" in lowered
+        subject = "Физика" if clarifications else "Математика"
+        return {
+            "subject": subject,
+            "description": raw_text,
+            "deadline": DEADLINE.isoformat(),
+            "deadline_from_schedule": False,
+            "needs_clarification": False,
+            "clarification_question": None,
+            "is_duplicate": is_duplicate,
+            "duplicate_of_id": 5 if is_duplicate else None,
+            "duplicate_description": (
+                "Параграф 12, задачи 3-5" if is_duplicate else None
+            ),
+        }
+
+    async def save_homework(
+        self,
+        user_id,
+        raw_text,
+        subject,
+        description,
+        deadline,
+        duplicate_of_id=None,
+        attachments=None,
+        deadline_from_schedule=False,
+        scope="group",
+        *,
+        platform="telegram",
+        **kwargs,
+    ):
+        attachments = [dict(entry) for entry in (attachments or [])]
+        self._enter(
+            "save_homework",
+            platform=platform,
+            raw_text=raw_text,
+            subject=subject,
+            description=description,
+            deadline=deadline,
+            duplicate_of_id=duplicate_of_id,
+            attachments=attachments,
+            deadline_from_schedule=deadline_from_schedule,
+            scope=scope,
+        )
+        self.saved.append(
+            {
+                "subject": subject,
+                "description": description,
+                "deadline": deadline,
+                "attachments": attachments,
+                "scope": scope,
+                "platform": platform,
+            }
+        )
+        return {
+            "id": 100 + len(self.saved),
+            "subject": subject,
+            "description": description,
+            "deadline": deadline,
+            "is_duplicate": False,
+            "is_personal": scope == "personal",
+            "attachments": [],
+            "completed_by": [],
+        }
+
     async def search_homework(self, user_id, query, *, platform="telegram", **kwargs):
         self._enter("search_homework", platform=platform, query=query)
         needle = (query or "").casefold()
@@ -388,6 +489,8 @@ class FakeBackend:
             "list_members",
             "list_homework",
             "get_homework",
+            "draft_homework",
+            "save_homework",
             "search_homework",
             "toggle_completion",
             "list_schedule",
@@ -415,14 +518,14 @@ class TgTransport:
         )
         return screens
 
-    async def message(self, text: str) -> list[Screen]:
+    async def message(self, text: str, **extra) -> list[Screen]:
         sent_from, edits_from = len(self.session.sent), len(self.session.edits)
-        await feed_message(self.dp, self.bot, text, USER_ID)
+        await feed_message(self.dp, self.bot, text, USER_ID, **extra)
         return self._drain(sent_from, edits_from)
 
-    async def callback(self, data: str) -> list[Screen]:
+    async def callback(self, data: str, message_id: int = 1) -> list[Screen]:
         sent_from, edits_from = len(self.session.sent), len(self.session.edits)
-        await feed_callback(self.dp, self.bot, data, USER_ID)
+        await feed_callback(self.dp, self.bot, data, USER_ID, message_id=message_id)
         return self._drain(sent_from, edits_from)
 
 
@@ -439,12 +542,20 @@ class FakeProfiles:
         return USER_NAME
 
 
+class FakeVkApi:
+    """Заглушка VK API: вложения не скачиваются по-настоящему."""
+
+    async def download_bytes(self, url: str) -> bytes:
+        return b"file-bytes"
+
+
 class FakeVkBot:
     """Заглушка `VkBot`: записывает исходящие сообщения как `Screen`."""
 
     def __init__(self) -> None:
         self.fsm = Fsm()
         self.profiles = FakeProfiles()
+        self.api = FakeVkApi()
         self.vk_app_id = None
         self.screens: list[Screen] = []
 
@@ -467,7 +578,7 @@ class VkTransport:
     def __init__(self) -> None:
         self.bot = FakeVkBot()
 
-    async def message(self, text: str) -> list[Screen]:
+    async def message(self, text: str, raw: dict | None = None) -> list[Screen]:
         start = len(self.bot.screens)
         await dispatch_message(
             self.bot,
@@ -476,6 +587,7 @@ class VkTransport:
                 peer_id=USER_ID,
                 text=text,
                 message_id=1,
+                raw=raw or {},
             ),
         )
         return self.bot.screens[start:]
