@@ -188,7 +188,20 @@ _TG_CALLBACK_ACTIONS = (
     ("list:archive:", "homework.archive"),
     ("list:sort:", "homework.sort"),
     ("sched_view:", "schedule.view"),
+    ("sched_cfg:", "schedule.settings.scope"),
     ("sched_cfg", "schedule.settings"),
+    ("sched_copy", "schedule.copy"),
+    ("sched_clear", "schedule.clear"),
+    ("sched_edit:", "schedule.edit"),
+    ("sched_eday:", "schedule.edit.day"),
+    ("sched_del:", "schedule.delete"),
+    ("sched_add:cancel", "schedule.add.cancel"),
+    ("sched_add:", "schedule.add"),
+    ("sched_mode:", "schedule.mode"),
+    ("sched_parity:", "schedule.parity"),
+    ("sched_imp:start:", "schedule.import"),
+    ("sched_imp:save:", "schedule.import.save"),
+    ("sched_imp:cancel", "schedule.import.cancel"),
     ("search:cancel", "search.cancel"),
     ("grp:qr", "group.qr"),
     ("grp:settings", "group.settings"),
@@ -225,6 +238,24 @@ _VK_COMMAND_ACTIONS = {
     "sched:view": "schedule.view",
     "sched:scope": "schedule.scope",
     "sched:page": "schedule.page",
+    "sched:cfg": "schedule.settings",
+    "sched:cfg_scope": "schedule.settings.scope",
+    "sched:copy": "schedule.copy",
+    "sched:clear": "schedule.clear",
+    "sched:edit": "schedule.edit",
+    "sched:eday": "schedule.edit.day",
+    "sched:del": "schedule.delete",
+    "sched:add": "schedule.add",
+    "sched:add_cancel": "schedule.add.cancel",
+    "sched:mode": "schedule.mode",
+    "sched:mode_weekly": "schedule.mode",
+    "sched:parity": "schedule.parity",
+    "sched:imp_start": "schedule.import",
+    "sched:import": "schedule.import",
+    "sched:import_scope": "schedule.import.scope",
+    "sched:recognize": "schedule.import.recognize",
+    "sched:confirm": "schedule.import.save",
+    "sched:cancel": "schedule.import.cancel",
     "group:qr": "group.qr",
     "group:settings": "group.settings",
     "group:leave": "group.leave",
@@ -549,6 +580,159 @@ class FakeBackend:
         self._enter("list_schedule", platform=platform, scope=scope)
         return [dict(entry) for entry in self.entries]
 
+    async def add_schedule_entry(
+        self,
+        user_id,
+        weekday,
+        subject,
+        week_type="every",
+        scope="group",
+        *,
+        platform="telegram",
+        **kwargs,
+    ):
+        self._enter(
+            "add_schedule_entry",
+            platform=platform,
+            weekday=weekday,
+            subject=subject,
+            week_type=week_type,
+            scope=scope,
+        )
+        entry = {
+            "id": max((item["id"] for item in self.entries), default=0) + 1,
+            "weekday": weekday,
+            "subject": subject,
+            "week_type": week_type,
+            "lesson_number": None,
+            "lesson_time": None,
+            "room": None,
+            "teacher": None,
+        }
+        self.entries.append(entry)
+        return dict(entry)
+
+    async def delete_schedule_entry(
+        self, user_id, entry_id, scope="group", *, platform="telegram", **kwargs
+    ):
+        self._enter(
+            "delete_schedule_entry",
+            platform=platform,
+            entry_id=entry_id,
+            scope=scope,
+        )
+        self.entries = [entry for entry in self.entries if entry.get("id") != entry_id]
+        return {"ok": True}
+
+    async def set_schedule_mode(
+        self,
+        user_id,
+        schedule_mode,
+        current_week_parity=None,
+        *,
+        platform="telegram",
+        **kwargs,
+    ):
+        self._enter(
+            "set_schedule_mode",
+            platform=platform,
+            schedule_mode=schedule_mode,
+            current_week_parity=current_week_parity,
+        )
+        parity = current_week_parity if schedule_mode == "biweekly" else None
+        self.group["schedule_mode"] = schedule_mode
+        self.group["current_week_parity"] = parity
+        return {"schedule_mode": schedule_mode, "current_week_parity": parity}
+
+    async def copy_personal_schedule(self, user_id, *, platform="telegram", **kwargs):
+        self._enter("copy_personal_schedule", platform=platform)
+        self.group["has_personal_schedule"] = True
+        return [dict(entry) for entry in self.entries]
+
+    async def clear_personal_schedule(self, user_id, *, platform="telegram", **kwargs):
+        self._enter("clear_personal_schedule", platform=platform)
+        self.group["has_personal_schedule"] = False
+        return {"ok": True}
+
+    async def draft_schedule(
+        self,
+        user_id,
+        scope="group",
+        *,
+        raw_text=None,
+        file_base64=None,
+        filename=None,
+        mime_type=None,
+        fixed_weekday=None,
+        files=None,
+        platform="telegram",
+        **kwargs,
+    ):
+        self._enter(
+            "draft_schedule",
+            platform=platform,
+            scope=scope,
+            raw_text=raw_text,
+            fixed_weekday=fixed_weekday,
+        )
+        weekday = fixed_weekday if isinstance(fixed_weekday, int) else 0
+        subjects: list[str] = []
+        for chunk in (raw_text or "").replace("\n", ",").split(","):
+            value = chunk.strip()
+            if value:
+                subjects.append(value)
+        slots = [
+            {
+                "weekday": weekday,
+                "subject": subject,
+                "week_type": "every",
+                "is_new_subject": False,
+            }
+            for subject in subjects
+        ]
+        return {
+            "slots": slots,
+            "new_subjects": [],
+            "schedule_mode": self.group.get("schedule_mode") or "weekly",
+        }
+
+    async def bulk_save_schedule(
+        self,
+        user_id,
+        slots,
+        *,
+        scope="group",
+        replace=False,
+        platform="telegram",
+        **kwargs,
+    ):
+        slots = [dict(slot) for slot in slots]
+        self._enter(
+            "bulk_save_schedule",
+            platform=platform,
+            scope=scope,
+            replace=replace,
+            slots=slots,
+        )
+        if replace:
+            self.entries = []
+        next_id = max((entry["id"] for entry in self.entries), default=0)
+        for slot in slots:
+            next_id += 1
+            self.entries.append(
+                {
+                    "id": next_id,
+                    "weekday": slot.get("weekday"),
+                    "subject": slot.get("subject"),
+                    "week_type": slot.get("week_type") or "every",
+                    "lesson_number": slot.get("lesson_number"),
+                    "lesson_time": slot.get("lesson_time"),
+                    "room": slot.get("room"),
+                    "teacher": slot.get("teacher"),
+                }
+            )
+        return [dict(entry) for entry in self.entries]
+
     def install(self, monkeypatch) -> None:
         for name in (
             "register_user",
@@ -564,6 +748,13 @@ class FakeBackend:
             "set_member_permission",
             "set_policy",
             "list_schedule",
+            "add_schedule_entry",
+            "delete_schedule_entry",
+            "set_schedule_mode",
+            "copy_personal_schedule",
+            "clear_personal_schedule",
+            "draft_schedule",
+            "bulk_save_schedule",
         ):
             monkeypatch.setattr(api_client, name, getattr(self, name))
 
@@ -647,6 +838,7 @@ class VkTransport:
 
     def __init__(self) -> None:
         self.bot = FakeVkBot()
+        self.result: dict | None = None
 
     async def message(self, text: str, raw: dict | None = None) -> list[Screen]:
         start = len(self.bot.screens)
@@ -664,7 +856,7 @@ class VkTransport:
 
     async def callback(self, command: str, **payload) -> list[Screen]:
         start = len(self.bot.screens)
-        await dispatch_callback(
+        self.result = await dispatch_callback(
             self.bot,
             VkCallback(
                 user_id=USER_ID,

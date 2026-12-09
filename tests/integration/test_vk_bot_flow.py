@@ -635,9 +635,11 @@ async def test_vk_schedule_view_and_multi_file_import(session_factory, monkeypat
         await bot.handle_message(user_message("/schedule"))
         text = vk.sent[-1]["text"]
         assert "Физика" in text
-        assert "10:00" in text
-        assert "каб. 204" in text
-        assert "Иванов" in text
+        assert "расписание группы" in text
+        # Паритет с TG: время, кабинет и преподаватель в текст дня не выводятся.
+        assert "10:00" not in text
+        assert "каб. 204" not in text
+        assert "Иванов" not in text
 
         await bot.handle_callback(user_callback("sched:import"))
         await bot.handle_callback(
@@ -678,7 +680,7 @@ async def test_vk_schedule_view_and_multi_file_import(session_factory, monkeypat
             VK_USER, scope="group", platform="vk"
         )
         assert any(entry["subject"] == "Химия" for entry in entries)
-        assert "Химия" in vk.edits[-1]["text"]
+        assert "Расписание сохранено" in vk.edits[-1]["text"]
 
 
 @pytest.mark.anyio

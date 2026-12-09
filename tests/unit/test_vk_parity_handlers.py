@@ -20,7 +20,16 @@ from vk_bot.handlers import schedule as schedule_module
 from vk_bot.longpoll import VkCallback, VkMessage
 
 USER = 100
-STATUS = {"id": 1, "name": "11А", "is_owner": True, "can_post": True}
+STATUS = {
+    "id": 1,
+    "name": "11А",
+    "is_owner": True,
+    "can_post": True,
+    "schedule_mode": "weekly",
+    "current_week_parity": None,
+    "has_group_schedule": True,
+    "has_personal_schedule": False,
+}
 
 
 class FakeApi:
@@ -134,6 +143,11 @@ def schedule_backend(monkeypatch):
         calls["get_my_group"].append((user_id, platform))
         return state["status"]
 
+    async def list_homework(
+        user_id, include_archived=False, sort_by=None, scope=None, *, platform="telegram"
+    ):
+        return []
+
     async def draft_schedule(user_id, scope="group", **kwargs):
         calls["draft_schedule"].append((user_id, scope, kwargs))
         return state["draft"]
@@ -145,6 +159,7 @@ def schedule_backend(monkeypatch):
     for name, func in {
         "list_schedule": list_schedule,
         "get_my_group": get_my_group,
+        "list_homework": list_homework,
         "draft_schedule": draft_schedule,
         "bulk_save_schedule": bulk_save_schedule,
     }.items():
@@ -154,7 +169,7 @@ def schedule_backend(monkeypatch):
 
 
 @pytest.mark.anyio
-async def test_schedule_screen_shows_day_and_details(fake_bot, schedule_backend):
+async def test_schedule_screen_shows_day_subjects(fake_bot, schedule_backend):
     calls, state = schedule_backend
 
     await dispatch_message(fake_bot, message("/schedule"))
@@ -162,22 +177,26 @@ async def test_schedule_screen_shows_day_and_details(fake_bot, schedule_backend)
     assert calls["list_schedule"][-1] == (USER, "effective", "vk")
     text = fake_bot.sent[-1]["text"]
     assert "Физика" in text
-    assert "10:00" in text
-    assert "каб. 204" in text
-    assert "Иванов" in text
+    assert "расписание группы" in text
+    # Текст дня как в TG: только предметы, без времени/кабинета/преподавателя.
+    assert "10:00" not in text
+    assert "каб. 204" not in text
+    assert "Иванов" not in text
     assert "sched:view" in _commands(fake_bot.sent[-1]["keyboard"])
 
 
 @pytest.mark.anyio
-async def test_schedule_scope_switch_uses_selected_scope(fake_bot, schedule_backend):
+async def test_schedule_legacy_scope_button_keeps_effective_view(
+    fake_bot, schedule_backend
+):
     calls, _ = schedule_backend
 
     await dispatch_callback(
         fake_bot, callback("sched:scope", {"view": "week", "scope": "personal"})
     )
 
-    assert calls["list_schedule"][-1] == (USER, "personal", "vk")
-    assert "Показываю: личное" in fake_bot.edits[-1]["text"]
+    assert calls["list_schedule"][-1] == (USER, "effective", "vk")
+    assert "Показываю: личное" not in fake_bot.edits[-1]["text"]
 
 
 @pytest.mark.anyio
@@ -221,7 +240,9 @@ async def test_schedule_import_collects_file_text_and_saves(
     assert fake_bot.api.downloaded == ["https://vk/doc"]
 
     await dispatch_message(fake_bot, message("Понедельник: физика"))
-    assert "Файлов: 1" in fake_bot.sent[-1]["text"]
+    assert "Химия" in fake_bot.sent[-1]["text"]
+    assert calls["draft_schedule"]
+    assert calls["draft_schedule"][-1][2]["files"]
 
     result = await dispatch_callback(fake_bot, callback("sched:recognize"))
     assert result is None

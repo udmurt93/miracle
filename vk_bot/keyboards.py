@@ -736,70 +736,270 @@ def add_save_keyboard() -> dict:
     )
 
 
-def schedule_view_keyboard(
-    *,
-    active: str = "today",
-    scope: str = SCHEDULE_SCOPE_EFFECTIVE,
-    page: int = 0,
-    total_pages: int = 1,
-) -> dict:
-    """Экран расписания: день/неделя, область, импорт и страницы."""
-    if scope not in SCHEDULE_SCOPE_LABELS:
-        scope = SCHEDULE_SCOPE_EFFECTIVE
+SCHEDULE_NAV_TODAY = "today"
+SCHEDULE_NAV_TOMORROW = "tomorrow"
+SCHEDULE_NAV_THIS_WEEK = "this_week"
+SCHEDULE_NAV_NEXT_WEEK = "next_week"
+SCHEDULE_NAV_LABELS = {
+    SCHEDULE_NAV_TODAY: "Сегодня",
+    SCHEDULE_NAV_TOMORROW: "Завтра",
+    SCHEDULE_NAV_THIS_WEEK: "Эта неделя",
+    SCHEDULE_NAV_NEXT_WEEK: "Следующая неделя",
+}
+SCHEDULE_NAV_ROWS = (
+    (SCHEDULE_NAV_TODAY, SCHEDULE_NAV_TOMORROW),
+    (SCHEDULE_NAV_THIS_WEEK, SCHEDULE_NAV_NEXT_WEEK),
+)
 
-    def view_label(value: str, label: str) -> str:
-        return f"▶ {label}" if active == value else label
 
+def schedule_view_keyboard(*, active: str = SCHEDULE_NAV_TODAY) -> dict:
+    """Просмотр расписания: четыре вкладки периода и вход в настройку.
+
+    Как в Telegram: две вкладки в ряду, активная выделена «• ... •».
+    Фильтра области здесь нет — просмотр всегда действующий (`effective`).
+    """
+    if active not in SCHEDULE_NAV_LABELS:
+        active = SCHEDULE_NAV_TODAY
     rows: list[list[dict]] = [
         [
             callback_button(
-                view_label("today", "Сегодня"),
+                (
+                    f"• {SCHEDULE_NAV_LABELS[tab]} •"
+                    if tab == active
+                    else SCHEDULE_NAV_LABELS[tab]
+                ),
                 "sched:view",
-                view="today",
-                scope=scope,
-                page=0,
-            ),
-            callback_button(
-                view_label("tomorrow", "Завтра"),
-                "sched:view",
-                view="tomorrow",
-                scope=scope,
-                page=0,
-            ),
-            callback_button(
-                view_label("week", "Неделя"),
-                "sched:view",
-                view="week",
-                scope=scope,
-                page=0,
-            ),
-        ],
-        [
-            callback_button(
-                SCHEDULE_SCOPE_LABELS[scope],
-                "sched:scope",
-                view=active,
-                scope=SCHEDULE_SCOPE_NEXT[scope],
-                page=0,
+                view=tab,
             )
-        ],
-        [
-            callback_button(
-                "🤖 Импорт из файлов", "sched:import"
-            )
-        ],
+            for tab in tab_row
+        ]
+        for tab_row in SCHEDULE_NAV_ROWS
     ]
-    if total_pages > 1:
+    rows.append([callback_button("⚙️ Настроить", "sched:cfg")])
+    return keyboard(rows, inline=True)
+
+
+def schedule_settings_keyboard(
+    *, has_group: bool, has_personal: bool, is_owner: bool
+) -> dict:
+    """Выбор области настройки: общее расписание группы или своё личное."""
+    rows: list[list[dict]] = []
+    if is_owner:
         rows.append(
-            _nav_row(
-                "sched:page",
-                page,
-                total_pages,
-                view=active,
-                scope=scope,
+            [
+                callback_button(
+                    (
+                        "👥 Изменить для группы"
+                        if has_group
+                        else "👥 Создать для группы"
+                    ),
+                    "sched:cfg_scope",
+                    scope="group",
+                )
+            ]
+        )
+        personal_text = (
+            "👤 Изменить для себя" if has_personal else "👤 Создать для себя"
+        )
+    else:
+        personal_text = "👤 Создать своё расписание"
+    rows.append(
+        [
+            callback_button(
+                personal_text, "sched:cfg_scope", scope="personal"
             )
+        ]
+    )
+    if is_owner:
+        rows.append(
+            [callback_button("◀️ Назад", "sched:view", view=SCHEDULE_NAV_TODAY)]
         )
     return keyboard(rows, inline=True)
+
+
+def schedule_manage_keyboard(
+    scope: str,
+    *,
+    has_group: bool,
+    has_personal: bool,
+    schedule_mode: str,
+) -> dict:
+    """Меню настройки области: пары, импорт, режим недели, копия/сброс."""
+    rows: list[list[dict]] = []
+    if scope == SCHEDULE_SCOPE_PERSONAL:
+        if not has_personal and has_group:
+            rows.append(
+                [callback_button("📋 Скопировать из группы", "sched:copy")]
+            )
+        rows.append(
+            [
+                callback_button(
+                    "✏️ Добавить / править пары",
+                    "sched:edit",
+                    scope="personal",
+                )
+            ]
+        )
+        rows.append(
+            [
+                callback_button(
+                    "📷 Загрузить фото / файл / текст",
+                    "sched:imp_start",
+                    scope="personal",
+                )
+            ]
+        )
+        if has_personal:
+            rows.append(
+                [
+                    callback_button(
+                        (
+                            "↩️ Вернуться к расписанию группы"
+                            if has_group
+                            else "🗑 Удалить своё расписание"
+                        ),
+                        "sched:clear",
+                    )
+                ]
+            )
+    else:
+        rows.append(
+            [
+                callback_button(
+                    "✏️ Добавить / править пары", "sched:edit", scope="group"
+                )
+            ]
+        )
+        rows.append(
+            [
+                callback_button(
+                    "📷 Загрузить фото / файл / текст",
+                    "sched:imp_start",
+                    scope="group",
+                )
+            ]
+        )
+        if schedule_mode == "biweekly":
+            rows.append(
+                [
+                    callback_button(
+                        "🔄 Сменить чётность недели", "sched:mode", mode="biweekly"
+                    )
+                ]
+            )
+            rows.append(
+                [
+                    callback_button(
+                        "🔁 Режим: 1 неделя", "sched:mode_weekly"
+                    )
+                ]
+            )
+        else:
+            rows.append(
+                [
+                    callback_button(
+                        "🔁 Режим: 2 недели (чёт/нечёт)",
+                        "sched:mode",
+                        mode="biweekly",
+                    )
+                ]
+            )
+    rows.append(
+        [callback_button("◀️ Назад", "sched:view", view=SCHEDULE_NAV_TODAY)]
+    )
+    return keyboard(rows, inline=True)
+
+
+def schedule_weekdays_keyboard(scope: str) -> dict:
+    """Выбор дня недели для правки пар выбранной области."""
+    rows: list[list[dict]] = []
+    for index, short_name in enumerate(("Пн", "Вт", "Ср", "Чт", "Пт", "Сб", "Вс")):
+        if index % 4 == 0:
+            rows.append([])
+        rows[-1].append(
+            callback_button(
+                short_name, "sched:eday", scope=scope, weekday=index
+            )
+        )
+    rows.append(
+        [callback_button("◀️ Назад", "sched:cfg_scope", scope=scope)]
+    )
+    return keyboard(rows, inline=True)
+
+
+def schedule_day_edit_keyboard(
+    entries: list[dict], *, scope: str, weekday: int
+) -> dict:
+    """Экран правки дня: удаление пар этого дня, добавление и возврат.
+
+    VK разрешает 10 кнопок, поэтому в ряды удаления попадает не больше восьми
+    пар; добавление и возврат всегда остаются.
+    """
+    rows: list[list[dict]] = []
+    delete_buttons = []
+    for entry in entries[:8]:
+        subject = _short(entry.get("subject") or "", 20)
+        suffix = {"odd": " (нечёт)", "even": " (чёт)"}.get(
+            str(entry.get("week_type") or ""), ""
+        )
+        delete_buttons.append(
+            callback_button(
+                f"🗑 {subject}{suffix}",
+                "sched:del",
+                scope=scope,
+                weekday=weekday,
+                id=entry.get("id"),
+            )
+        )
+    # По две кнопки в ряд: 8 пар + «Добавить» + «Назад» = 6 рядов и 10 кнопок.
+    for index in range(0, len(delete_buttons), 2):
+        rows.append(delete_buttons[index : index + 2])
+    rows.append(
+        [
+            callback_button(
+                "➕ Добавить пары", "sched:add", scope=scope, weekday=weekday
+            )
+        ]
+    )
+    rows.append(
+        [callback_button("◀️ К выбору дня", "sched:edit", scope=scope)]
+    )
+    return keyboard(rows, inline=True)
+
+
+def schedule_add_cancel_keyboard() -> dict:
+    """Отмена ввода пар дня."""
+    return keyboard(
+        [[callback_button("❌ Отмена", "sched:add_cancel")]], inline=True
+    )
+
+
+def schedule_parity_keyboard() -> dict:
+    """Чётность идущей недели при включении режима «две недели»."""
+    return keyboard(
+        [
+            [callback_button("1️⃣ Нечётная", "sched:parity", parity="odd")],
+            [callback_button("2️⃣ Чётная", "sched:parity", parity="even")],
+            [callback_button("❌ Отмена", "sched:add_cancel")],
+        ],
+        inline=True,
+    )
+
+
+def schedule_open_keyboard() -> dict:
+    """«Открыть расписание» после успешного импорта."""
+    return keyboard(
+        [
+            [
+                callback_button(
+                    "📅 Открыть расписание",
+                    "sched:view",
+                    view=SCHEDULE_NAV_TODAY,
+                )
+            ]
+        ],
+        inline=True,
+    )
 
 
 def schedule_import_scope_keyboard(can_edit_group: bool) -> dict:
@@ -827,20 +1027,22 @@ def schedule_import_files_keyboard() -> dict:
     )
 
 
-def schedule_draft_keyboard() -> dict:
-    """Предпросмотр импорта: дополнить, заменить или отменить."""
+def schedule_draft_keyboard(has_existing: bool = True) -> dict:
+    """Предпросмотр импорта: дополнить, заменить или отменить.
+
+    В пустой области заменять нечего: там одна кнопка сохранения, как в TG.
+    """
+    if has_existing:
+        save_row = [
+            callback_button("➕ Дополнить", "sched:confirm", mode="append"),
+            callback_button("♻️ Заменить целиком", "sched:confirm", mode="replace"),
+        ]
+    else:
+        save_row = [
+            callback_button("✅ Сохранить расписание", "sched:confirm", mode="append")
+        ]
     return keyboard(
-        [
-            [
-                callback_button(
-                    "✅ Дополнить", "sched:confirm", mode="append"
-                ),
-                callback_button(
-                    "♻️ Заменить", "sched:confirm", mode="replace"
-                ),
-            ],
-            [callback_button("❌ Отмена", "sched:cancel")],
-        ],
+        [save_row, [callback_button("❌ Отмена", "sched:cancel")]],
         inline=True,
     )
 

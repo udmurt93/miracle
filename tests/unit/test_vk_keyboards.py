@@ -196,14 +196,44 @@ def test_add_flow_keyboards_fit_limits_with_many_subjects():
 
 
 def test_schedule_keyboards_fit_limits():
+    _assert_inline_limits(keyboards.schedule_view_keyboard(active="today"))
     _assert_inline_limits(
-        keyboards.schedule_view_keyboard(
-            active="today", scope="effective", page=0, total_pages=5
+        keyboards.schedule_settings_keyboard(
+            has_group=True, has_personal=False, is_owner=True
         )
     )
+    _assert_inline_limits(
+        keyboards.schedule_manage_keyboard(
+            "group", has_group=True, has_personal=False, schedule_mode="biweekly"
+        )
+    )
+    _assert_inline_limits(
+        keyboards.schedule_manage_keyboard(
+            "personal", has_group=True, has_personal=False, schedule_mode="weekly"
+        )
+    )
+    _assert_inline_limits(keyboards.schedule_weekdays_keyboard("personal"))
+    many_entries = [
+        {"id": number, "subject": f"Предмет {number}", "week_type": "every"}
+        for number in range(1, 11)
+    ]
+    markup = keyboards.schedule_day_edit_keyboard(
+        many_entries, scope="group", weekday=0
+    )
+    _assert_inline_limits(markup)
+    delete_buttons = [
+        json.loads(button["action"]["payload"])
+        for button in _buttons(markup)
+        if json.loads(button["action"]["payload"])["command"] == "sched:del"
+    ]
+    assert len(delete_buttons) == 8
+    _assert_inline_limits(keyboards.schedule_add_cancel_keyboard())
+    _assert_inline_limits(keyboards.schedule_parity_keyboard())
+    _assert_inline_limits(keyboards.schedule_open_keyboard())
     _assert_inline_limits(keyboards.schedule_import_scope_keyboard(True))
     _assert_inline_limits(keyboards.schedule_import_files_keyboard())
-    _assert_inline_limits(keyboards.schedule_draft_keyboard())
+    _assert_inline_limits(keyboards.schedule_draft_keyboard(has_existing=True))
+    _assert_inline_limits(keyboards.schedule_draft_keyboard(has_existing=False))
 
 
 def test_notification_keyboards_fit_limits():

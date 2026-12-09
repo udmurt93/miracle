@@ -2,11 +2,11 @@
 
 Один сценарий прогоняется через оба бота на общей заглушке бэкенда:
 
-- зелёные тесты проверяют контракт, который уже выполняется: одинаковые факты
-  и одинаковые логические действия;
-- `xfail(strict=True)` фиксируют известные расхождения VK с эталоном TG.
-  Когда VK исправят, тест станет `XPASS(strict)` — маркер пора снять
-  (реестр расхождений: `docs/BOT_PARITY.md`).
+- зелёные тесты проверяют контракт: одинаковые факты, одинаковые логические
+  действия и одинаковый текст экранов;
+- `xfail(strict=True)` фиксировал известные расхождения VK с эталоном TG;
+  на Шаге 28.5 реестр расхождений пуст, маркеров в тестах нет
+  (реестр: `docs/BOT_PARITY.md`).
 
 Стенд не требует `.env`, БД, сети, реального Telegram/VK и LLM.
 """
@@ -371,7 +371,10 @@ async def test_homework_delete_confirm_identical(tg, vk, backend):
     assert tg_confirm.actions == vk_confirm.actions
 
 
-# --- 7. Расписание ----------------------------------------------------------
+# --- 7. Расписание: просмотр ------------------------------------------------
+
+
+SCHEDULE_TABS = ("today", "tomorrow", "this_week", "next_week")
 
 
 @pytest.mark.anyio
@@ -387,19 +390,294 @@ async def test_schedule_today_shows_same_lessons(tg, vk, backend):
     has_actions([vk_screen], {"schedule.view"})
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "VK печатает «Расписание на 09.12 (среда)», строку области и "
-        "время/кабинет/преподавателя; TG — дату, источник и только предметы"
-    ),
-)
 @pytest.mark.anyio
 async def test_schedule_day_text_identical(tg, vk, backend):
     tg_screen = _last(await tg.message("/schedule"))
     vk_screen = _last(await vk.message("/schedule"))
 
     assert tg_screen.lines == vk_screen.lines
+    contains(tg_screen, "расписание группы", "математика")
+
+
+@pytest.mark.anyio
+async def test_schedule_view_offers_four_tabs_and_settings(tg, vk, backend):
+    for tab in SCHEDULE_TABS:
+        tg_screen = _last(await tg.callback(f"sched_view:{tab}"))
+        vk_screen = _last(await vk.callback("sched:view", view=tab))
+
+        assert tg_screen.lines == vk_screen.lines
+        assert "schedule.view" in tg_screen.actions
+        assert "schedule.view" in vk_screen.actions
+        assert "schedule.settings" in vk_screen.actions
+
+
+@pytest.mark.anyio
+async def test_schedule_empty_state_identical(tg, vk, backend):
+    backend.group["has_group_schedule"] = False
+    backend.group["has_personal_schedule"] = False
+    backend.entries = []
+
+    tg_screen = _last(await tg.message("/schedule"))
+    vk_screen = _last(await vk.message("/schedule"))
+
+    assert tg_screen.lines == vk_screen.lines
+    assert "schedule.settings.scope" in tg_screen.actions
+    assert "schedule.settings.scope" in vk_screen.actions
+
+
+# --- 7.1. Расписание: настройка ---------------------------------------------
+
+
+@pytest.mark.anyio
+async def test_schedule_settings_screen_identical(tg, vk, backend):
+    tg_screen = _last(await tg.callback("sched_cfg"))
+    vk_screen = _last(await vk.callback("sched:cfg"))
+
+    assert tg_screen.lines == vk_screen.lines
+    assert tg_screen.actions == vk_screen.actions
+    assert "schedule.settings.scope" in vk_screen.actions
+
+
+@pytest.mark.anyio
+async def test_schedule_settings_for_member_identical(tg, vk, backend):
+    backend.group["is_owner"] = False
+    backend.group["can_post"] = False
+
+    tg_screen = _last(await tg.callback("sched_cfg"))
+    vk_screen = _last(await vk.callback("sched:cfg"))
+
+    assert tg_screen.lines == vk_screen.lines
+    assert tg_screen.actions == vk_screen.actions
+    assert "schedule.settings.scope" not in vk_screen.actions
+
+
+@pytest.mark.anyio
+async def test_schedule_manage_group_identical(tg, vk, backend):
+    tg_screen = _last(await tg.callback("sched_cfg:group"))
+    vk_screen = _last(await vk.callback("sched:cfg_scope", scope="group"))
+
+    assert tg_screen.lines == vk_screen.lines
+    assert tg_screen.actions == vk_screen.actions
+    assert {
+        "schedule.edit",
+        "schedule.import",
+        "schedule.mode",
+    } <= vk_screen.actions
+
+
+@pytest.mark.anyio
+async def test_schedule_manage_personal_identical(tg, vk, backend):
+    tg_screen = _last(await tg.callback("sched_cfg:personal"))
+    vk_screen = _last(await vk.callback("sched:cfg_scope", scope="personal"))
+
+    assert tg_screen.lines == vk_screen.lines
+    assert tg_screen.actions == vk_screen.actions
+    assert "schedule.copy" in vk_screen.actions
+
+
+@pytest.mark.anyio
+async def test_schedule_manage_personal_existing_identical(tg, vk, backend):
+    backend.group["has_personal_schedule"] = True
+
+    tg_screen = _last(await tg.callback("sched_cfg:personal"))
+    vk_screen = _last(await vk.callback("sched:cfg_scope", scope="personal"))
+
+    assert tg_screen.lines == vk_screen.lines
+    assert tg_screen.actions == vk_screen.actions
+    assert "schedule.clear" in vk_screen.actions
+    assert "schedule.copy" not in vk_screen.actions
+
+
+@pytest.mark.anyio
+async def test_schedule_copy_and_clear_identical(tg, vk, backend):
+    tg_copy = _last(await tg.callback("sched_copy"))
+    vk_copy = _last(await vk.callback("sched:copy"))
+    assert tg_copy.lines == vk_copy.lines
+    assert vk.result == {"type": "show_snackbar", "text": "Личное расписание создано"}
+
+    tg_clear = _last(await tg.callback("sched_clear"))
+    vk_clear = _last(await vk.callback("sched:clear"))
+    assert tg_clear.lines == vk_clear.lines
+    assert vk.result == {"type": "show_snackbar", "text": "Личное расписание сброшено"}
+
+
+# --- 7.2. Расписание: пары по дням ------------------------------------------
+
+
+WEEKDAY = TODAY.weekday()
+
+
+@pytest.mark.anyio
+async def test_schedule_day_edit_identical(tg, vk, backend):
+    tg_screen = _last(await tg.callback(f"sched_eday:group:{WEEKDAY}"))
+    vk_screen = _last(
+        await vk.callback("sched:eday", scope="group", weekday=WEEKDAY)
+    )
+
+    assert tg_screen.lines == vk_screen.lines
+    assert tg_screen.actions == vk_screen.actions
+    assert {"schedule.delete", "schedule.add"} <= vk_screen.actions
+
+
+@pytest.mark.anyio
+async def test_schedule_delete_entry_identical(tg, vk, backend):
+    backend.entries.append(
+        {
+            "id": 2,
+            "weekday": WEEKDAY,
+            "subject": "Физика",
+            "lesson_number": 3,
+            "lesson_time": None,
+            "room": None,
+            "teacher": None,
+            "week_type": "every",
+        }
+    )
+    before = [dict(entry) for entry in backend.entries]
+
+    tg_screen = _last(await tg.callback(f"sched_del:group:1:{WEEKDAY}"))
+    backend.entries = [dict(entry) for entry in before]
+    vk_screen = _last(
+        await vk.callback("sched:del", scope="group", weekday=WEEKDAY, id=1)
+    )
+
+    assert tg_screen.lines == vk_screen.lines
+    assert [entry["id"] for entry in backend.entries] == [2]
+    assert vk.result == {"type": "show_snackbar", "text": "Удалено"}
+
+
+@pytest.mark.anyio
+async def test_schedule_add_prompt_identical(tg, vk, backend):
+    tg_screen = _last(await tg.callback(f"sched_add:group:{WEEKDAY}"))
+    vk_screen = _last(
+        await vk.callback("sched:add", scope="group", weekday=WEEKDAY)
+    )
+
+    assert tg_screen.lines == vk_screen.lines
+    assert {"schedule.add.cancel"} <= vk_screen.actions
+
+
+@pytest.mark.anyio
+async def test_schedule_fill_day_identical(tg, vk, backend):
+    await tg.callback(f"sched_add:group:{WEEKDAY}")
+    await vk.callback("sched:add", scope="group", weekday=WEEKDAY)
+    before = [dict(entry) for entry in backend.entries]
+
+    tg_screen = _last(await tg.message("Химия, Биология"))
+    backend.entries = [dict(entry) for entry in before]
+    vk_screen = _last(await vk.message("Химия, Биология"))
+
+    assert tg_screen.lines == vk_screen.lines
+    contains(vk_screen, "добавлено пар: 2", "химия", "биология")
+
+    vk_drafts = [
+        call for name, call in backend.calls if name == "draft_schedule"
+    ]
+    assert vk_drafts[-2:] and vk_drafts[-1]["platform"] == "vk"
+
+
+@pytest.mark.anyio
+async def test_schedule_add_cancel_identical(tg, vk, backend):
+    await tg.callback(f"sched_add:group:{WEEKDAY}")
+    await vk.callback("sched:add", scope="group", weekday=WEEKDAY)
+
+    tg_screen = _last(await tg.callback("sched_add:cancel"))
+    vk_screen = _last(await vk.callback("sched:add_cancel"))
+
+    assert tg_screen.lines == vk_screen.lines
+    assert vk_screen.buttons == ()
+
+
+# --- 7.3. Расписание: режим недели ------------------------------------------
+
+
+@pytest.mark.anyio
+async def test_schedule_biweekly_prompt_identical(tg, vk, backend):
+    tg_screen = _last(await tg.callback("sched_mode:biweekly"))
+    vk_screen = _last(await vk.callback("sched:mode", mode="biweekly"))
+
+    assert tg_screen.lines == vk_screen.lines
+    assert tg_screen.actions == vk_screen.actions
+    assert {"schedule.parity", "schedule.add.cancel"} <= vk_screen.actions
+
+
+@pytest.mark.anyio
+async def test_schedule_parity_set_identical(tg, vk, backend):
+    await tg.callback("sched_mode:biweekly")
+    await vk.callback("sched:mode", mode="biweekly")
+
+    tg_screen = _last(await tg.callback("sched_parity:odd"))
+    vk_screen = _last(await vk.callback("sched:parity", parity="odd"))
+
+    assert tg_screen.lines == vk_screen.lines
+    assert tg_screen.actions == vk_screen.actions
+    assert backend.group["schedule_mode"] == "biweekly"
+    assert backend.group["current_week_parity"] == "odd"
+    mode_calls = [
+        call for name, call in backend.calls if name == "set_schedule_mode"
+    ]
+    assert mode_calls[-1]["platform"] == "vk"
+    assert mode_calls[-1]["current_week_parity"] == "odd"
+
+
+@pytest.mark.anyio
+async def test_schedule_weekly_mode_identical(tg, vk, backend):
+    backend.group["schedule_mode"] = "biweekly"
+    backend.group["current_week_parity"] = "odd"
+
+    tg_screen = _last(await tg.callback("sched_mode:weekly"))
+    vk_screen = _last(await vk.callback("sched:mode_weekly"))
+
+    assert tg_screen.lines == vk_screen.lines
+    assert tg_screen.actions == vk_screen.actions
+    assert backend.group["schedule_mode"] == "weekly"
+    assert backend.group["current_week_parity"] is None
+
+
+# --- 7.4. Расписание: импорт ------------------------------------------------
+
+
+@pytest.mark.anyio
+async def test_schedule_import_prompt_identical(tg, vk, backend):
+    tg_screen = _last(await tg.callback("sched_imp:start:group"))
+    vk_screen = _last(await vk.callback("sched:imp_start", scope="group"))
+
+    assert tg_screen.lines == vk_screen.lines
+    contains(vk_screen, "отправьте расписание одним сообщением", "фото")
+
+
+@pytest.mark.anyio
+async def test_schedule_import_preview_identical(tg, vk, backend):
+    await tg.callback("sched_imp:start:group")
+    await vk.callback("sched:imp_start", scope="group")
+
+    tg_screen = _last(await tg.message("Пн: математика, физика"))
+    vk_screen = _last(await vk.message("Пн: математика, физика"))
+
+    assert tg_screen.lines == vk_screen.lines
+    assert tg_screen.actions == vk_screen.actions
+    assert "schedule.import.save" in vk_screen.actions
+
+
+@pytest.mark.anyio
+async def test_schedule_import_save_identical(tg, vk, backend):
+    await tg.callback("sched_imp:start:group")
+    await vk.callback("sched:imp_start", scope="group")
+    await tg.message("Пн: математика, физика")
+    await vk.message("Пн: математика, физика")
+    before = [dict(entry) for entry in backend.entries]
+
+    tg_screen = _last(
+        await tg.callback(
+            "sched_imp:save:append", message_id=tg.session.sent[-1]["message_id"]
+        )
+    )
+    backend.entries = [dict(entry) for entry in before]
+    vk_screen = _last(await vk.callback("sched:confirm", mode="append"))
+
+    assert tg_screen.lines == vk_screen.lines
+    assert vk.result == {"type": "show_snackbar", "text": "Сохранено"}
+    assert "📅 Открыть расписание" in vk_screen.buttons
 
 
 # --- 8. Поиск ---------------------------------------------------------------
