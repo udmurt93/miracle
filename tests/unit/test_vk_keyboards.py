@@ -205,6 +205,20 @@ def test_homework_list_has_no_manual_add_button():
 
 def test_schedule_keyboards_fit_limits():
     _assert_inline_limits(keyboards.schedule_view_keyboard(active="today"))
+    # Вкладки и область остаются доступны вместе со страницами пагинации.
+    _assert_inline_limits(
+        keyboards.schedule_view_keyboard(
+            active="this_week", scope="personal", page=1, pages=3
+        )
+    )
+    _assert_inline_limits(
+        keyboards.schedule_empty_keyboard(
+            active="today",
+            scope="personal",
+            has_group=True,
+            has_personal=False,
+        )
+    )
     _assert_inline_limits(
         keyboards.schedule_settings_keyboard(
             has_group=True, has_personal=False, is_owner=True

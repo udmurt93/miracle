@@ -153,12 +153,19 @@ async def test_schedule_empty_offers_to_create_group_or_personal(
     await feed_message(dp, bot, "/schedule", 1001)
 
     last = session_fake.sent[-1]
-    assert "Расписание пока не заполнено." in last["text"]
-    assert "/list" in last["text"]
+    assert "📅 <b>Расписание</b>" in last["text"]
+    # Общего нет — открываем личную область и честно говорим, что она пуста.
+    assert "Показываю: 👤 Личное" in last["text"]
+    assert "Расписание не настроено." in last["text"]
     assert _buttons(last["reply_markup"]) == [
-        "sched_cfg:group",
-        "sched_cfg:personal",
         "sched_view:today",
+        "sched_view:tomorrow",
+        "sched_view:this_week",
+        "sched_view:next_week",
+        "sched_scope:group:today",
+        "sched_scope:personal:today",
+        "sched_cfg:personal",
+        "sched_cfg",
     ]
     assert calls == []
 
@@ -193,13 +200,16 @@ async def test_schedule_today_shows_pairs_with_homework(
     assert last["parse_mode"] == "HTML"
     assert f"📅 <b>{WEEKDAY_NAMES[TODAY.weekday()]}" in last["text"]
     assert "└ №5" in last["text"]
-    # Просмотр всегда берёт действующее расписание (личное → общее).
-    assert scopes == ["effective"]
+    assert "Показываю: 👥 Общее" in last["text"]
+    # Явная область: просмотр запрашивает group или personal, не effective.
+    assert scopes == ["group"]
     assert _buttons(last["reply_markup"]) == [
         "sched_view:today",
         "sched_view:tomorrow",
         "sched_view:this_week",
         "sched_view:next_week",
+        "sched_scope:group:today",
+        "sched_scope:personal:today",
         "sched_cfg",
     ]
 
@@ -282,7 +292,7 @@ async def test_owner_settings_offer_group_and_personal(
     assert _buttons(session_fake.edits[-1]["reply_markup"]) == [
         "sched_cfg:group",
         "sched_cfg:personal",
-        "sched_view:today",
+        "sched_back",
     ]
 
 
@@ -304,7 +314,7 @@ async def test_participant_settings_open_personal_menu_directly(
         "sched_edit:personal",
         "sched_imp:start:personal",
         "sched_clear",
-        "sched_view:today",
+        "sched_back",
     ]
 
 
@@ -323,7 +333,7 @@ async def test_group_settings_show_mode_switch(
         "sched_edit:group",
         "sched_imp:start:group",
         "sched_mode:biweekly",
-        "sched_view:today",
+        "sched_back",
     ]
 
 
@@ -389,7 +399,7 @@ async def test_copy_personal_schedule_redraws_menu(
         "sched_edit:personal",
         "sched_imp:start:personal",
         "sched_clear",
-        "sched_view:today",
+        "sched_back",
     ]
     assert session_fake.edits[-1]["reply_markup"].inline_keyboard[2][0].text == (
         "↩️ Вернуться к расписанию группы"
@@ -440,7 +450,7 @@ async def test_clear_personal_schedule_redraws_menu(
         "sched_copy",
         "sched_edit:personal",
         "sched_imp:start:personal",
-        "sched_view:today",
+        "sched_back",
     ]
 
 
@@ -916,7 +926,7 @@ async def test_owner_switches_to_biweekly_with_parity(
         "sched_imp:start:group",
         "sched_mode:biweekly",
         "sched_mode:weekly",
-        "sched_view:today",
+        "sched_back",
     ]
 
 

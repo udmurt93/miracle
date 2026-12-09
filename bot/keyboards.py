@@ -29,7 +29,7 @@ from bot.formatting import (
     SCHEDULE_OPEN_CALLBACK,
     SCHEDULE_SETUP_BUTTON_TEXT,
     SCHEDULE_SETUP_CALLBACK,
-    SCHEDULE_BACK_TO_VIEW_CALLBACK,
+    SCHEDULE_BACK_CALLBACK,
     WEEKDAY_SHORT_NAMES,
     WEEK_TYPE_EVEN,
     WEEK_TYPE_EVERY,
@@ -43,6 +43,8 @@ from bot.formatting import (
 from bot_shared.labels import (
     BTN_BACK,
     BTN_CANCEL,
+    BTN_COPY_FROM_GROUP,
+    BTN_CREATE_OWN,
     BTN_GROUP,
     BTN_HOMEWORK,
     BTN_LEAVE_GROUP,
@@ -51,6 +53,8 @@ from bot_shared.labels import (
     BTN_OPEN_HOMEWORK,
     BTN_QR,
     BTN_SCHEDULE,
+    BTN_SCOPE_GROUP,
+    BTN_SCOPE_PERSONAL,
     BTN_SEARCH,
     BTN_SETTINGS,
     BTN_YES_LEAVE,
@@ -307,15 +311,8 @@ def empty_keyboard() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(inline_keyboard=[])
 
 
-def schedule_nav_keyboard(active: str = SCHEDULE_NAV_TODAY) -> InlineKeyboardMarkup:
-    """Нижняя навигация просмотра: 4 вкладки периода и вход в настройку.
-
-    Четыре компактные кнопки в два ряда по две («Сегодня | Завтра»,
-    «Эта неделя | Следующая неделя»), как в Mini App. Активная вкладка
-    выделена «• ... •», чтобы пользователь понимал, что именно он видит.
-    Старый callback `week` трактуется как «Эта неделя».
-    """
-    active = normalize_schedule_view(active)
+def _schedule_tab_rows(active: str) -> list[list[InlineKeyboardButton]]:
+    """Два ряда вкладок; активная выделена «• ... •» (раздел 6.1)."""
     rows: list[list[InlineKeyboardButton]] = []
     for tab_row in SCHEDULE_NAV_ROWS:
         rows.append(
@@ -331,6 +328,78 @@ def schedule_nav_keyboard(active: str = SCHEDULE_NAV_TODAY) -> InlineKeyboardMar
                 for tab in tab_row
             ]
         )
+    return rows
+
+
+def _schedule_scope_row(active: str, scope: str) -> list[InlineKeyboardButton]:
+    """Явный переключатель области просмотра (раздел 6.2)."""
+    return [
+        InlineKeyboardButton(
+            text=BTN_SCOPE_GROUP,
+            callback_data=f"sched_scope:group:{active}",
+        ),
+        InlineKeyboardButton(
+            text=BTN_SCOPE_PERSONAL,
+            callback_data=f"sched_scope:personal:{active}",
+        ),
+    ]
+
+
+def schedule_nav_keyboard(
+    active: str = SCHEDULE_NAV_TODAY, scope: str = "group"
+) -> InlineKeyboardMarkup:
+    """Нижняя навигация просмотра: вкладки, область и вход в настройку.
+
+    Четыре компактные вкладки в два ряда по две, затем явный переключатель
+    области `👥 Общее` / `👤 Личное` и «⚙️ Настроить». Активная вкладка
+    выделена «• ... •»; активную область называет текст экрана.
+    """
+    active = normalize_schedule_view(active)
+    rows = _schedule_tab_rows(active)
+    rows.append(_schedule_scope_row(active, scope))
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text=SCHEDULE_SETUP_BUTTON_TEXT,
+                callback_data=SCHEDULE_SETUP_CALLBACK,
+            )
+        ]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def schedule_empty_keyboard(
+    active: str,
+    scope: str,
+    *,
+    has_group: bool,
+    has_personal: bool,
+) -> InlineKeyboardMarkup:
+    """Пустая область просмотра: вкладки, область и действия (раздел 6.4).
+
+    Для личной области без единой пары показываем «Скопировать из группы»
+    (если общее расписание есть) и «Создать своё» — оба ведут в настройку
+    выбранной области. Общее не подменяет пустое личное.
+    """
+    active = normalize_schedule_view(active)
+    rows = _schedule_tab_rows(active)
+    rows.append(_schedule_scope_row(active, scope))
+    if scope == "personal" and not has_personal:
+        personal_row: list[InlineKeyboardButton] = []
+        if has_group:
+            personal_row.append(
+                InlineKeyboardButton(
+                    text=BTN_COPY_FROM_GROUP,
+                    callback_data="sched_copy",
+                )
+            )
+        personal_row.append(
+            InlineKeyboardButton(
+                text=BTN_CREATE_OWN,
+                callback_data="sched_cfg:personal",
+            )
+        )
+        rows.append(personal_row)
     rows.append(
         [
             InlineKeyboardButton(
@@ -385,7 +454,7 @@ def schedule_scope_choice_keyboard(
             [
                 InlineKeyboardButton(
                     text="◀️ Назад",
-                    callback_data=SCHEDULE_BACK_TO_VIEW_CALLBACK,
+                    callback_data=SCHEDULE_BACK_CALLBACK,
                 )
             ]
         )
@@ -494,7 +563,7 @@ def schedule_manage_keyboard(
         [
             InlineKeyboardButton(
                 text="◀️ Назад",
-                callback_data=SCHEDULE_BACK_TO_VIEW_CALLBACK,
+                callback_data=SCHEDULE_BACK_CALLBACK,
             )
         ]
     )

@@ -47,6 +47,7 @@ from bot.api_client import ApiError
 from bot.formatting import (
     PARITY_EVEN,
     PARITY_ODD,
+    SCHEDULE_BACK_CALLBACK,
     SCHEDULE_DAY_FILL_ADDED_TEMPLATE,
     SCHEDULE_DAY_FILL_EMPTY_TEXT,
     SCHEDULE_DAY_FILL_PROMPT_BIWEEKLY,
@@ -302,16 +303,62 @@ async def _edit_message(
             raise
 
 
+VIEW_CONTEXT_KEY = "schedule_view_context"
+
+
+def _default_scope(group: dict) -> str:
+    """Область просмотра по умолчанию: общая, если она настроена."""
+    return "group" if _has_group_schedule(group) else "personal"
+
+
+def _scope_has_schedule(group: dict, scope: str) -> bool:
+    if scope == "personal":
+        return _has_personal_schedule(group)
+    return _has_group_schedule(group)
+
+
+async def _remember_view_context(
+    state: FSMContext, view_mode: str, scope: str
+) -> None:
+    """Сохранить вкладку и область, чтобы «Назад» вернул тот же экран."""
+    await state.update_data(
+        **{VIEW_CONTEXT_KEY: {"view": view_mode, "scope": scope}}
+    )
+
+
+async def _clear_keep_view_context(state: FSMContext) -> None:
+    """Сбросить ввод/черновик, не теряя вкладку и область расписания."""
+    data = await state.get_data()
+    context = data.get(VIEW_CONTEXT_KEY)
+    await state.set_state(None)
+    await state.set_data({})
+    if isinstance(context, dict) and context.get("view"):
+        await state.set_data({VIEW_CONTEXT_KEY: context})
+
+
+async def _recall_view_context(state: FSMContext) -> tuple[str, str | None]:
+    data = await state.get_data()
+    context = data.get(VIEW_CONTEXT_KEY)
+    if not isinstance(context, dict):
+        return SCHEDULE_NAV_TODAY, None
+    view_mode = normalize_schedule_view(context.get("view"))
+    if view_mode not in VIEW_OFFSETS and view_mode not in WEEK_VIEWS:
+        view_mode = SCHEDULE_NAV_TODAY
+    scope = context.get("scope")
+    return view_mode, scope if scope in SCOPES else None
+
+
 async def _render_day_view(
     telegram_user_id: int,
     group: dict,
     view_mode: str,
+    scope: str,
 ) -> tuple[str, InlineKeyboardMarkup] | None:
-    """Собрать экран «Сегодня»/«Завтра»: эффективное расписание + актуальные ДЗ.
+    """Собрать экран «Сегодня»/«Завтра»: пары выбранной области + ДЗ.
 
     None, если пользователь успел выйти из группы.
     """
-    entries = await api_client.list_schedule(telegram_user_id, scope="effective")
+    entries = await api_client.list_schedule(telegram_user_id, scope=scope)
     items = await api_client.list_homework(telegram_user_id, include_archived=False)
     if entries is None or items is None:
         return None
@@ -323,14 +370,14 @@ async def _render_day_view(
         telegram_user_id,
         target_date=target_date,
         view_mode=view_mode,
-        is_personal=_has_personal_schedule(group),
+        is_personal=scope == "personal",
         schedule_mode=_group_schedule_mode(group),
         current_week_parity=_group_week_parity(group),
     )
 
 
 async def _render_week_view(
-    telegram_user_id: int, group: dict, view_mode: str
+    telegram_user_id: int, group: dict, view_mode: str, scope: str
 ) -> tuple[str, InlineKeyboardMarkup] | None:
     """Собрать недельный просмотр выбранной недели: слоты + задания.
 
@@ -339,13 +386,13 @@ async def _render_week_view(
     срока внутри выбранной недели и крепятся под последней парой своего
     предмета в день срока; остальные уходят в блок «Вне пар».
     """
-    entries = await api_client.list_schedule(telegram_user_id, scope="effective")
+    entries = await api_client.list_schedule(telegram_user_id, scope=scope)
     items = await api_client.list_homework(telegram_user_id, include_archived=False)
     if entries is None or items is None:
         return None
     return format_schedule(
         entries,
-        is_personal=_has_personal_schedule(group),
+        is_personal=scope == "personal",
         schedule_mode=_group_schedule_mode(group),
         current_week_parity=_group_week_parity(group),
         active=view_mode,
@@ -355,11 +402,11 @@ async def _render_week_view(
 
 
 async def _render_view(
-    telegram_user_id: int, group: dict, view_mode: str
+    telegram_user_id: int, group: dict, view_mode: str, scope: str
 ) -> tuple[str, InlineKeyboardMarkup] | None:
     if view_mode in WEEK_VIEWS:
-        return await _render_week_view(telegram_user_id, group, view_mode)
-    return await _render_day_view(telegram_user_id, group, view_mode)
+        return await _render_week_view(telegram_user_id, group, view_mode, scope)
+    return await _render_day_view(telegram_user_id, group, view_mode, scope)
 
 
 async def _load_group(telegram_user_id: int) -> dict | None:
@@ -373,13 +420,21 @@ async def _start_view(
     target: Message | CallbackQuery,
     state: FSMContext,
     view_mode: str,
+    scope: str | None = None,
 ) -> None:
-    """Общий вход в просмотр: и для команды, и для колбэка вкладки.
+    """Общий вход в просмотр: и для команды, и для колбэка вкладки/области.
 
     `send=True` — отправить новое сообщение (команда `/schedule`), иначе
-    отредактировать текущее (нажатие вкладки).
+    отредактировать текущее. `scope=None` сохраняет область из контекста,
+    а без контекста берёт общую, если она настроена.
     """
-    await state.clear()
+    context_view, context_scope = await _recall_view_context(state)
+    await _clear_keep_view_context(state)
+    if scope not in SCOPES:
+        scope = context_scope
+    view_mode = normalize_schedule_view(view_mode)
+    if view_mode not in VIEW_OFFSETS and view_mode not in WEEK_VIEWS:
+        view_mode = context_view
     user_id = target.from_user.id
 
     def _answer(text: str, keyboard: InlineKeyboardMarkup | None) -> None:
@@ -411,13 +466,23 @@ async def _start_view(
             await target.answer(NOT_IN_GROUP_TEXT, show_alert=True)
         return
 
-    if not _has_group_schedule(group) and not _has_personal_schedule(group):
-        text, keyboard = format_schedule_empty(bool(group.get("is_owner")))
+    if scope not in SCOPES:
+        scope = _default_scope(group)
+    await _remember_view_context(state, view_mode, scope)
+
+    if not _scope_has_schedule(group, scope):
+        text, keyboard = format_schedule_empty(
+            bool(group.get("is_owner")),
+            view=view_mode,
+            scope=scope,
+            has_group=_has_group_schedule(group),
+            has_personal=_has_personal_schedule(group),
+        )
         await _answer(text, keyboard)
         return
 
     try:
-        rendered = await _render_view(user_id, group, view_mode)
+        rendered = await _render_view(user_id, group, view_mode, scope)
     except ApiError as error:
         _log_api_error(error, "list_schedule")
         if send:
@@ -477,13 +542,50 @@ async def handle_view(callback: CallbackQuery, state: FSMContext) -> None:
     await callback.answer()
 
 
+@router.callback_query(F.data.startswith("sched_scope:"))
+async def handle_view_scope(callback: CallbackQuery, state: FSMContext) -> None:
+    """Переключить область просмотра: `👥 Общее` / `👤 Личное`."""
+    parts = (callback.data or "").split(":")
+    scope = parts[1] if len(parts) > 1 else ""
+    if scope not in SCOPES:
+        await callback.answer(GENERIC_ERROR_TEXT, show_alert=True)
+        return
+    context_view, _ = await _recall_view_context(state)
+    view_mode = normalize_schedule_view(parts[2] if len(parts) > 2 else "")
+    if view_mode not in VIEW_OFFSETS and view_mode not in WEEK_VIEWS:
+        view_mode = context_view
+
+    await _start_view(
+        send=False,
+        target=callback,
+        state=state,
+        view_mode=view_mode,
+        scope=scope,
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data == SCHEDULE_BACK_CALLBACK)
+async def handle_back(callback: CallbackQuery, state: FSMContext) -> None:
+    """«Назад» из `schedule.manage` — на ту же вкладку и область просмотра."""
+    view_mode, scope = await _recall_view_context(state)
+    await _start_view(
+        send=False,
+        target=callback,
+        state=state,
+        view_mode=view_mode,
+        scope=scope,
+    )
+    await callback.answer()
+
+
 # --- меню настройки ---
 
 
 @router.callback_query(F.data == "sched_cfg")
 async def handle_settings(callback: CallbackQuery, state: FSMContext) -> None:
     """Открыть настройку: владельцу — выбор области, участнику — личное меню."""
-    await state.clear()
+    await _clear_keep_view_context(state)
     try:
         group = await _load_group(callback.from_user.id)
     except ApiError as error:
@@ -525,7 +627,7 @@ async def handle_settings_scope(callback: CallbackQuery, state: FSMContext) -> N
         await callback.answer(GENERIC_ERROR_TEXT, show_alert=True)
         return
 
-    await state.clear()
+    await _clear_keep_view_context(state)
     try:
         group = await _load_group(callback.from_user.id)
     except ApiError as error:
@@ -573,7 +675,7 @@ async def _refresh_manage(
 @router.callback_query(F.data == "sched_copy")
 async def handle_copy_personal(callback: CallbackQuery, state: FSMContext) -> None:
     """Скопировать общее расписание группы в личное."""
-    await state.clear()
+    await _clear_keep_view_context(state)
     try:
         await api_client.copy_personal_schedule(callback.from_user.id)
     except ApiError as error:
@@ -596,7 +698,7 @@ async def handle_copy_personal(callback: CallbackQuery, state: FSMContext) -> No
 @router.callback_query(F.data == "sched_clear")
 async def handle_clear_personal(callback: CallbackQuery, state: FSMContext) -> None:
     """Сбросить личное расписание: снова действует общее."""
-    await state.clear()
+    await _clear_keep_view_context(state)
     try:
         await api_client.clear_personal_schedule(callback.from_user.id)
     except ApiError as error:
@@ -625,7 +727,7 @@ async def handle_edit_scope(callback: CallbackQuery, state: FSMContext) -> None:
         await callback.answer(GENERIC_ERROR_TEXT, show_alert=True)
         return
 
-    await state.clear()
+    await _clear_keep_view_context(state)
     try:
         group = await _load_group(callback.from_user.id)
     except ApiError as error:
@@ -667,7 +769,7 @@ async def handle_edit_day(callback: CallbackQuery, state: FSMContext) -> None:
         await callback.answer(GENERIC_ERROR_TEXT, show_alert=True)
         return
 
-    await state.clear()
+    await _clear_keep_view_context(state)
     try:
         group = await _load_group(callback.from_user.id)
     except ApiError as error:
@@ -729,7 +831,7 @@ async def handle_delete_entry(callback: CallbackQuery, state: FSMContext) -> Non
         await callback.answer(GENERIC_ERROR_TEXT, show_alert=True)
         return
 
-    await state.clear()
+    await _clear_keep_view_context(state)
     try:
         await api_client.delete_schedule_entry(
             callback.from_user.id, entry_id, scope=scope
@@ -777,7 +879,7 @@ async def handle_delete_entry(callback: CallbackQuery, state: FSMContext) -> Non
 @router.callback_query(F.data == "sched_add:cancel")
 async def handle_add_cancel(callback: CallbackQuery, state: FSMContext) -> None:
     """Отменить добавление предмета (или выбор режима) и убрать клавиатуру."""
-    await state.clear()
+    await _clear_keep_view_context(state)
     await callback.message.edit_text(
         ADD_CANCELLED_TEXT, reply_markup=empty_keyboard()
     )
@@ -891,7 +993,7 @@ async def handle_week_type_step_text(message: Message, state: FSMContext) -> Non
     scope = data.get("scope")
     weekday = data.get("weekday")
     if scope not in SCOPES or not isinstance(weekday, int):
-        await state.clear()
+        await _clear_keep_view_context(state)
         await message.answer(MISSING_WEEKDAY_TEXT)
         return
 
@@ -1013,7 +1115,7 @@ async def _fallback_single_subject(
         if error.status_code == 400:
             await message.answer(SUBJECT_EMPTY_TEXT)
             return
-        await state.clear()
+        await _clear_keep_view_context(state)
         if error.status_code == 403:
             await message.answer(OWNER_ONLY_TEXT)
         else:
@@ -1021,11 +1123,11 @@ async def _fallback_single_subject(
         return
     except (httpx.ConnectError, httpx.TimeoutException) as error:
         logger.warning("Backend unavailable on add_schedule_entry: %s", error)
-        await state.clear()
+        await _clear_keep_view_context(state)
         await message.answer(SERVICE_UNAVAILABLE_TEXT)
         return
 
-    await state.clear()
+    await _clear_keep_view_context(state)
     await _finish_day_fill(message, scope, weekday, count=1)
 
 
@@ -1053,13 +1155,13 @@ async def handle_subject_text(message: Message, state: FSMContext) -> None:
     scope = data.get("scope")
     weekday = data.get("weekday")
     if scope not in SCOPES:
-        await state.clear()
+        await _clear_keep_view_context(state)
         await message.answer(MISSING_SCOPE_TEXT)
         return
     if not isinstance(weekday, int):
         # Состояние выставлено без дня недели (например, FSM пересоздан) —
         # добавить слот некуда, просим начать заново.
-        await state.clear()
+        await _clear_keep_view_context(state)
         await message.answer(MISSING_WEEKDAY_TEXT)
         return
 
@@ -1083,7 +1185,7 @@ async def handle_subject_text(message: Message, state: FSMContext) -> None:
             await message.answer(SCHEDULE_DAY_FILL_EMPTY_TEXT)
             return
         _log_api_error(error, "draft_schedule")
-        await state.clear()
+        await _clear_keep_view_context(state)
         if error.status_code == 403:
             await message.answer(OWNER_ONLY_TEXT)
         elif error.status_code == 404:
@@ -1112,11 +1214,11 @@ async def handle_subject_text(message: Message, state: FSMContext) -> None:
     except ApiError as error:
         _log_api_error(error, "bulk_save_schedule")
         if error.status_code == 403:
-            await state.clear()
+            await _clear_keep_view_context(state)
             await message.answer(OWNER_ONLY_TEXT)
             return
         if error.status_code == 404:
-            await state.clear()
+            await _clear_keep_view_context(state)
             await message.answer(NOT_IN_GROUP_TEXT, reply_markup=onboarding_keyboard())
             return
         # Состояние и выбранный день сохраняем: сохранение можно повторить.
@@ -1127,7 +1229,7 @@ async def handle_subject_text(message: Message, state: FSMContext) -> None:
         await message.answer(SERVICE_UNAVAILABLE_TEXT)
         return
 
-    await state.clear()
+    await _clear_keep_view_context(state)
     await _finish_day_fill(message, scope, weekday, count=len(slots))
 
 
@@ -1234,7 +1336,7 @@ async def handle_parity_chosen(callback: CallbackQuery, state: FSMContext) -> No
         )
     except ApiError as error:
         _log_api_error(error, "set_schedule_mode")
-        await state.clear()
+        await _clear_keep_view_context(state)
         if error.status_code == 403:
             await callback.answer(OWNER_ONLY_TEXT, show_alert=True)
         else:
@@ -1242,11 +1344,11 @@ async def handle_parity_chosen(callback: CallbackQuery, state: FSMContext) -> No
         return
     except (httpx.ConnectError, httpx.TimeoutException) as error:
         logger.warning("Backend unavailable on set_schedule_mode: %s", error)
-        await state.clear()
+        await _clear_keep_view_context(state)
         await callback.answer(SERVICE_UNAVAILABLE_TEXT, show_alert=True)
         return
 
-    await state.clear()
+    await _clear_keep_view_context(state)
     await _render_group_manage(callback, MODE_UPDATED_TEXT)
 
 
@@ -1274,7 +1376,7 @@ async def handle_mode_weekly(callback: CallbackQuery, state: FSMContext) -> None
         return
 
     # Незавершённый выбор чётности больше не актуален: режим уже переключён.
-    await state.clear()
+    await _clear_keep_view_context(state)
     await _render_group_manage(callback, WEEKLY_MODE_TEXT)
 
 
@@ -1336,7 +1438,7 @@ async def _current_import_scope(message: Message, state: FSMContext) -> str | No
     data = await state.get_data()
     scope = data.get("import_scope")
     if scope not in SCOPES:
-        await state.clear()
+        await _clear_keep_view_context(state)
         await message.answer(MISSING_SCOPE_TEXT)
         return None
     return scope
@@ -1388,20 +1490,20 @@ async def _parse_import_source(
             )
             return
         if error.status_code == 403:
-            await state.clear()
+            await _clear_keep_view_context(state)
             await message.answer(SCHEDULE_IMPORT_OWNER_ONLY_TEXT)
             return
         if error.status_code == 404:
-            await state.clear()
+            await _clear_keep_view_context(state)
             await message.answer(NOT_IN_GROUP_TEXT, reply_markup=onboarding_keyboard())
             return
         _log_api_error(error, "draft_schedule")
-        await state.clear()
+        await _clear_keep_view_context(state)
         await message.answer(SCHEDULE_IMPORT_UNAVAILABLE_TEXT)
         return
     except (httpx.ConnectError, httpx.TimeoutException) as error:
         logger.warning("Backend unavailable on draft_schedule: %s", error)
-        await state.clear()
+        await _clear_keep_view_context(state)
         await message.answer(SCHEDULE_IMPORT_UNAVAILABLE_TEXT)
         return
 
@@ -1428,7 +1530,7 @@ async def _parse_import_source(
         return
 
     if group is None:
-        await state.clear()
+        await _clear_keep_view_context(state)
         await message.answer(NOT_IN_GROUP_TEXT, reply_markup=onboarding_keyboard())
         return
 
@@ -1461,7 +1563,7 @@ async def handle_import_start(callback: CallbackQuery, state: FSMContext) -> Non
     # Незавершённый альбом из предыдущей попытки больше не нужен: иначе его
     # таймер прислал бы предпросмотр поверх нового импорта.
     _reset_album_buffers()
-    await state.clear()
+    await _clear_keep_view_context(state)
     try:
         group = await _load_group(callback.from_user.id)
     except ApiError as error:
@@ -1783,7 +1885,7 @@ async def handle_import_save(callback: CallbackQuery, state: FSMContext) -> None
 
     scope = data.get("import_scope")
     if scope not in SCOPES:
-        await state.clear()
+        await _clear_keep_view_context(state)
         await callback.answer(MISSING_SCOPE_TEXT, show_alert=True)
         return
 
@@ -1796,7 +1898,7 @@ async def handle_import_save(callback: CallbackQuery, state: FSMContext) -> None
         )
     except ApiError as error:
         if error.status_code == 403:
-            await state.clear()
+            await _clear_keep_view_context(state)
             await callback.answer(OWNER_ONLY_TEXT, show_alert=True)
             return
         _log_api_error(error, "bulk_save_schedule")
@@ -1808,7 +1910,7 @@ async def handle_import_save(callback: CallbackQuery, state: FSMContext) -> None
         await callback.answer(SERVICE_UNAVAILABLE_TEXT, show_alert=True)
         return
 
-    await state.clear()
+    await _clear_keep_view_context(state)
     await callback.answer(SCHEDULE_SAVED_TOAST)
     await _edit_message(
         callback,
@@ -1821,7 +1923,7 @@ async def handle_import_save(callback: CallbackQuery, state: FSMContext) -> None
 async def handle_import_cancel(callback: CallbackQuery, state: FSMContext) -> None:
     """Отменить импорт и убрать клавиатуру."""
     _reset_album_buffers()
-    await state.clear()
+    await _clear_keep_view_context(state)
     await callback.message.edit_text(
         SCHEDULE_IMPORT_CANCELLED_TEXT, reply_markup=empty_keyboard()
     )

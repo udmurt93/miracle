@@ -12,6 +12,8 @@ import json
 from bot_shared.labels import (
     BTN_BACK,
     BTN_CANCEL,
+    BTN_COPY_FROM_GROUP,
+    BTN_CREATE_OWN,
     BTN_GROUP,
     BTN_HOMEWORK,
     BTN_LEAVE_GROUP,
@@ -20,6 +22,8 @@ from bot_shared.labels import (
     BTN_OPEN_HOMEWORK,
     BTN_QR,
     BTN_SCHEDULE,
+    BTN_SCOPE_GROUP,
+    BTN_SCOPE_PERSONAL,
     BTN_SEARCH,
     BTN_SETTINGS,
     BTN_YES_LEAVE,
@@ -268,8 +272,8 @@ SCHEDULE_SCOPE_GROUP = "group"
 SCHEDULE_SCOPE_PERSONAL = "personal"
 SCHEDULE_SCOPE_LABELS = {
     SCHEDULE_SCOPE_EFFECTIVE: "🔄 Действующее",
-    SCHEDULE_SCOPE_GROUP: "👥 Общее",
-    SCHEDULE_SCOPE_PERSONAL: "👤 Личное",
+    SCHEDULE_SCOPE_GROUP: BTN_SCOPE_GROUP,
+    SCHEDULE_SCOPE_PERSONAL: BTN_SCOPE_PERSONAL,
 }
 SCHEDULE_SCOPE_NEXT = {
     SCHEDULE_SCOPE_EFFECTIVE: SCHEDULE_SCOPE_GROUP,
@@ -662,15 +666,9 @@ SCHEDULE_NAV_ROWS = (
 )
 
 
-def schedule_view_keyboard(*, active: str = SCHEDULE_NAV_TODAY) -> dict:
-    """Просмотр расписания: четыре вкладки периода и вход в настройку.
-
-    Как в Telegram: две вкладки в ряду, активная выделена «• ... •».
-    Фильтра области здесь нет — просмотр всегда действующий (`effective`).
-    """
-    if active not in SCHEDULE_NAV_LABELS:
-        active = SCHEDULE_NAV_TODAY
-    rows: list[list[dict]] = [
+def _schedule_tab_rows(active: str, scope: str = SCHEDULE_SCOPE_GROUP) -> list[list[dict]]:
+    """Два ряда вкладок; активная выделена «• ... •»."""
+    return [
         [
             callback_button(
                 (
@@ -680,11 +678,92 @@ def schedule_view_keyboard(*, active: str = SCHEDULE_NAV_TODAY) -> dict:
                 ),
                 "sched:view",
                 view=tab,
+                scope=scope,
             )
             for tab in tab_row
         ]
         for tab_row in SCHEDULE_NAV_ROWS
     ]
+
+
+def _schedule_scope_row(active: str, scope: str) -> list[dict]:
+    """Явный переключатель области просмотра (раздел 6.2)."""
+    return [
+        callback_button(BTN_SCOPE_GROUP, "sched:scope", scope="group", view=active),
+        callback_button(
+            BTN_SCOPE_PERSONAL, "sched:scope", scope="personal", view=active
+        ),
+    ]
+
+
+def schedule_view_keyboard(
+    *,
+    active: str = SCHEDULE_NAV_TODAY,
+    scope: str = SCHEDULE_SCOPE_GROUP,
+    page: int = 1,
+    pages: int = 1,
+) -> dict:
+    """Просмотр расписания: вкладки, область и вход в настройку.
+
+    Как в Telegram: две вкладки в ряду, активная выделена «• ... •», затем
+    переключатель `👥 Общее` / `👤 Личное` и «⚙️ Настроить».
+    """
+    if active not in SCHEDULE_NAV_LABELS:
+        active = SCHEDULE_NAV_TODAY
+    rows = _schedule_tab_rows(active, scope)
+    rows.append(_schedule_scope_row(active, scope))
+    if pages > 1:
+        page_row: list[dict] = []
+        if page > 1:
+            page_row.append(
+                callback_button(
+                    "◀️ Стр.",
+                    "sched:page",
+                    view=active,
+                    scope=scope,
+                    page=page - 1,
+                )
+            )
+        if page < pages:
+            page_row.append(
+                callback_button(
+                    "Стр. ▶️",
+                    "sched:page",
+                    view=active,
+                    scope=scope,
+                    page=page + 1,
+                )
+            )
+        if page_row:
+            rows.append(page_row)
+    rows.append([callback_button("⚙️ Настроить", "sched:cfg")])
+    return keyboard(rows, inline=True)
+
+
+def schedule_empty_keyboard(
+    *,
+    active: str,
+    scope: str,
+    has_group: bool,
+    has_personal: bool,
+) -> dict:
+    """Пустая область просмотра: вкладки, область и действия (раздел 6.4)."""
+    if active not in SCHEDULE_NAV_LABELS:
+        active = SCHEDULE_NAV_TODAY
+    rows = _schedule_tab_rows(active, scope)
+    rows.append(_schedule_scope_row(active, scope))
+    if scope == SCHEDULE_SCOPE_PERSONAL and not has_personal:
+        personal_row: list[dict] = []
+        if has_group:
+            personal_row.append(
+                callback_button(BTN_COPY_FROM_GROUP, "sched:copy")
+            )
+        personal_row.append(
+            callback_button(
+                BTN_CREATE_OWN, "sched:cfg_scope", scope="personal"
+            )
+        )
+        rows.append(personal_row)
     rows.append([callback_button("⚙️ Настроить", "sched:cfg")])
     return keyboard(rows, inline=True)
 
@@ -721,9 +800,7 @@ def schedule_settings_keyboard(
         ]
     )
     if is_owner:
-        rows.append(
-            [callback_button("◀️ Назад", "sched:view", view=SCHEDULE_NAV_TODAY)]
-        )
+        rows.append([callback_button("◀️ Назад", "sched:back")])
     return keyboard(rows, inline=True)
 
 
@@ -814,9 +891,7 @@ def schedule_manage_keyboard(
                     )
                 ]
             )
-    rows.append(
-        [callback_button("◀️ Назад", "sched:view", view=SCHEDULE_NAV_TODAY)]
-    )
+    rows.append([callback_button("◀️ Назад", "sched:back")])
     return keyboard(rows, inline=True)
 
 

@@ -174,10 +174,11 @@ async def test_schedule_screen_shows_day_subjects(fake_bot, schedule_backend):
 
     await dispatch_message(fake_bot, message("/schedule"))
 
-    assert calls["list_schedule"][-1] == (USER, "effective", "vk")
+    # Явная область по умолчанию — общая, если она настроена.
+    assert calls["list_schedule"][-1] == (USER, "group", "vk")
     text = fake_bot.sent[-1]["text"]
     assert "Физика" in text
-    assert "расписание группы" in text
+    assert "Показываю: 👥 Общее" in text
     # Текст дня как в TG: только предметы, без времени/кабинета/преподавателя.
     assert "10:00" not in text
     assert "каб. 204" not in text
@@ -186,17 +187,22 @@ async def test_schedule_screen_shows_day_subjects(fake_bot, schedule_backend):
 
 
 @pytest.mark.anyio
-async def test_schedule_legacy_scope_button_keeps_effective_view(
+async def test_schedule_legacy_scope_button_honors_personal_and_week_alias(
     fake_bot, schedule_backend
 ):
-    calls, _ = schedule_backend
+    calls, state = schedule_backend
+    # Личное расписание настроено — вкладка показывает именно его.
+    state["status"] = {**STATUS, "has_personal_schedule": True}
 
     await dispatch_callback(
         fake_bot, callback("sched:scope", {"view": "week", "scope": "personal"})
     )
 
-    assert calls["list_schedule"][-1] == (USER, "effective", "vk")
-    assert "Показываю: личное" not in fake_bot.edits[-1]["text"]
+    assert calls["list_schedule"][-1] == (USER, "personal", "vk")
+    text = fake_bot.edits[-1]["text"]
+    assert "Показываю: 👤 Личное" in text
+    # Старый payload `week` остаётся алиасом «Эта неделя».
+    assert "Эта неделя" in text
 
 
 @pytest.mark.anyio

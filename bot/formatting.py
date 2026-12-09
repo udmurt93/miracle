@@ -19,6 +19,17 @@ from datetime import date, datetime, timedelta
 
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
+from bot_shared.labels import (
+    BTN_COPY_FROM_GROUP,
+    BTN_CREATE_OWN,
+    BTN_SCOPE_GROUP,
+    BTN_SCOPE_PERSONAL,
+)
+from bot_shared.texts import (
+    SCHEDULE_NO_LESSONS_TEXT,
+    SCHEDULE_NOT_CONFIGURED_TEXT,
+)
+
 # Подпись для заданий без определённого предмета (LLM не смогла его найти).
 NO_SUBJECT_LABEL = "Без предмета"
 EMPTY_LIST_TEXT = "Заданий пока нет."
@@ -232,9 +243,9 @@ SCHEDULE_DAY_FILL_EMPTY_TEXT = (
 SCHEDULE_DAY_FILL_ADDED_TEMPLATE = "✅ Добавлено пар: {count}"
 
 # Просмотр по дням (Шаг 14.3а): подписи источника, пустой день и блок «Вне пар».
-SCHEDULE_SOURCE_PERSONAL = "своё расписание"
-SCHEDULE_SOURCE_GROUP = "расписание группы"
-SCHEDULE_DAY_EMPTY_TEXT = "На этот день пар и заданий нет."
+SCHEDULE_SOURCE_PERSONAL = BTN_SCOPE_PERSONAL
+SCHEDULE_SOURCE_GROUP = BTN_SCOPE_GROUP
+SCHEDULE_DAY_EMPTY_TEXT = SCHEDULE_NO_LESSONS_TEXT
 SCHEDULE_OUTSIDE_HEADER = "📌 <b>Вне пар:</b>"
 SCHEDULE_NO_DESCRIPTION = "без описания"
 SCHEDULE_NAV_TODAY = "today"
@@ -260,13 +271,18 @@ SCHEDULE_WEEK_HEADERS = {
     SCHEDULE_NAV_THIS_WEEK: "Эта неделя",
     SCHEDULE_NAV_NEXT_WEEK: "Следующая неделя",
 }
-# Заголовок недели в тексте: «📅 Эта неделя (нечётная)».
+# Заголовок недели в тексте: «📅 Эта неделя»; чётность — отдельной строкой.
 SCHEDULE_WEEK_HEADER_TEMPLATE = "📅 <b>{label}</b>"
-SCHEDULE_WEEK_EMPTY_TEXT = "На этой неделе пар нет."
+SCHEDULE_WEEK_EMPTY_TEXT = SCHEDULE_NO_LESSONS_TEXT
+# Пустая область просмотра: ни общего, ни личного расписания.
+SCHEDULE_VIEW_TITLE = "📅 <b>Расписание</b>"
 # Подпись пары в тексте: номер пары, если он известен, иначе маркер «•».
 SCHEDULE_SLOT_BULLET = "•"
 SCHEDULE_SETUP_BUTTON_TEXT = "⚙️ Настроить"
 SCHEDULE_SETUP_CALLBACK = "sched_cfg"
+# «Назад» из schedule.manage читает вкладку и область из контекста навигации
+# (FSM), поэтому возвращает ровно тот экран, из которого открыли настройку.
+SCHEDULE_BACK_CALLBACK = "sched_back"
 SCHEDULE_BACK_TO_VIEW_CALLBACK = "sched_view:today"
 SCHEDULE_EDIT_BACK_TEXT = "◀️ К выбору дня"
 
@@ -1342,9 +1358,32 @@ def _short_date(value: date) -> str:
     return f"{value.day:02d}.{value.month:02d}"
 
 
+SCHEDULE_PARITY_WEEK_LABELS = {
+    PARITY_ODD: "нечётная",
+    PARITY_EVEN: "чётная",
+}
+
+
 def normalize_schedule_view(view: str | None) -> str:
     """Привести вкладку просмотра к одной из четырёх (алиас `week` → this_week)."""
     return SCHEDULE_NAV_ALIASES.get(view or "", view or "")
+
+
+def _scope_line(scope: str) -> str:
+    """Подпись выбранной области просмотра (раздел 6.2 UX-контракта)."""
+    return f"Показываю: {BTN_SCOPE_PERSONAL if scope == 'personal' else BTN_SCOPE_GROUP}"
+
+
+def _current_week_bounds(today: date) -> tuple[date, date]:
+    """Пн–Вс идущей недели: период для подписи чётности."""
+    monday = today - timedelta(days=today.weekday())
+    return monday, monday + timedelta(days=6)
+
+
+def _parity_period_line(prefix: str, parity: str, start: date, end: date) -> str:
+    """«Текущая неделя: чётная (09.12–15.12)» — чётность всегда с периодом."""
+    word = SCHEDULE_PARITY_WEEK_LABELS.get(parity, parity)
+    return f"{prefix}: {word} ({_short_date(start)}–{_short_date(end)})"
 
 
 def _subject_key(value: object) -> str:
@@ -1464,17 +1503,75 @@ def _homework_day_line(
     return line
 
 
-def format_schedule_empty(is_owner: bool) -> tuple[str, InlineKeyboardMarkup]:
-    """Экран «расписания нет ни общего, ни личного».
+def format_schedule_empty(
+    is_owner: bool,
+    *,
+    view: str = SCHEDULE_NAV_TODAY,
+    scope: str = "group",
+    has_group: bool = False,
+    has_personal: bool = False,
+) -> tuple[str, InlineKeyboardMarkup]:
+    """Пустая область просмотра: «Расписание не настроено.» (раздел 6.4).
 
-    Владельцу предлагаем завести общее расписание или своё личное, участнику —
-    только личное. Кнопки ведут в меню настройки (`sched_cfg:*`).
+    Экран остаётся root-экраном расписания: вкладки и переключатель области
+    доступны, «Настроить» ведёт в `schedule.manage`. Для личной области, пока
+    она пуста, предлагаем скопировать общее расписание или создать своё.
+    `is_owner` оставлен для совместимости: общее расписание видят все.
     """
-    from bot.keyboards import schedule_scope_choice_keyboard
+    from bot.keyboards import schedule_empty_keyboard
 
-    return SCHEDULE_EMPTY_HINT_TEXT, schedule_scope_choice_keyboard(
-        has_group=False, has_personal=False, is_owner=is_owner
+    lines = [SCHEDULE_VIEW_TITLE, _scope_line(scope), "", SCHEDULE_NOT_CONFIGURED_TEXT]
+    if scope == "personal":
+        lines.append(
+            "Скопируйте общее расписание или создайте своё."
+            if has_group
+            else "Создайте своё расписание."
+        )
+    return "\n".join(lines), schedule_empty_keyboard(
+        view,
+        scope,
+        has_group=has_group,
+        has_personal=has_personal,
     )
+
+
+def day_entries_for_date(
+    entries: list[dict],
+    *,
+    target_date: date,
+    schedule_mode: str = SCHEDULE_MODE_WEEKLY,
+    current_week_parity: str | None = None,
+    today: date | None = None,
+) -> list[dict]:
+    """Пары, действующие в конкретный день (с учётом чётности недели)."""
+    reference_today = today or date.today()
+    day_parity = _parity_for_date(
+        target_date, reference_today, current_week_parity
+    )
+    return [
+        entry
+        for entry in entries
+        if _entry_applies_to_day(entry, target_date, day_parity, schedule_mode)
+    ]
+
+
+def page_count(total: int, page_size: int | None) -> int:
+    """Сколько страниц нужно для `total` строк при размере `page_size`."""
+    if not page_size or page_size <= 0:
+        return 1
+    return max(1, (total + page_size - 1) // page_size)
+
+
+def _page_bounds(
+    total: int, page: int, page_size: int | None
+) -> tuple[int, int, int, int]:
+    """`(start, end, page, total_pages)` с зажимом страницы в допустимые."""
+    pages = page_count(total, page_size)
+    page = max(1, min(page, pages))
+    if not page_size or page_size <= 0:
+        return 0, total, page, pages
+    start = (page - 1) * page_size
+    return start, min(total, start + page_size), page, pages
 
 
 def format_schedule_day(
@@ -1488,6 +1585,8 @@ def format_schedule_day(
     schedule_mode: str = SCHEDULE_MODE_WEEKLY,
     current_week_parity: str | None = None,
     today: date | None = None,
+    page: int = 1,
+    page_size: int | None = None,
 ) -> tuple[str, InlineKeyboardMarkup]:
     """Один день расписания с привязанными к парами заданиями.
 
@@ -1507,28 +1606,49 @@ def format_schedule_day(
     from bot.keyboards import schedule_nav_keyboard
 
     reference_today = today or date.today()
-    day_parity = _parity_for_date(target_date, reference_today, current_week_parity)
-    day_entries = [
-        entry
-        for entry in entries
-        if _entry_applies_to_day(entry, target_date, day_parity, schedule_mode)
-    ]
+    day_entries = day_entries_for_date(
+        entries,
+        target_date=target_date,
+        schedule_mode=schedule_mode,
+        current_week_parity=current_week_parity,
+        today=reference_today,
+    )
+    day_parity = _parity_for_date(
+        target_date, reference_today, current_week_parity
+    )
     day_homework = [
         item
         for item in homework_items
         if _deadline_as_date(item.get("deadline")) == target_date
     ]
+    start, end, page, pages = _page_bounds(
+        len(day_entries), page, page_size
+    )
+    page_entries = day_entries[start:end]
 
+    scope = "personal" if is_personal else "group"
     lines = [
         f"📅 <b>{_weekday_name(target_date.weekday())}, "
-        f"{_short_date(target_date)}</b>"
+        f"{_short_date(target_date)}</b>",
+        _scope_line(scope),
     ]
-    source = (
-        SCHEDULE_SOURCE_PERSONAL if is_personal else SCHEDULE_SOURCE_GROUP
-    )
     if schedule_mode == SCHEDULE_MODE_BIWEEKLY and day_parity is not None:
-        source += f" · {PARITY_WEEK_LABELS[day_parity]}"
-    lines.append(source)
+        target_monday = target_date - timedelta(days=target_date.weekday())
+        current_monday, _ = _current_week_bounds(reference_today)
+        if target_monday == current_monday:
+            prefix = "Текущая неделя"
+        elif target_monday == current_monday + timedelta(days=7):
+            prefix = "Следующая неделя"
+        else:
+            prefix = "Неделя"
+        lines.append(
+            _parity_period_line(
+                prefix,
+                day_parity,
+                target_monday,
+                target_monday + timedelta(days=6),
+            )
+        )
 
     # Индекс последней пары каждого предмета в дне: только к ней крепим ДЗ.
     last_subject_index: dict[str, int] = {}
@@ -1537,34 +1657,32 @@ def format_schedule_day(
         if subject_key:
             last_subject_index[subject_key] = index
 
-    used_homework: set[int] = set()
-    if day_entries:
+    # Задание, у которого в дне есть пара, крепится к последней паре предмета;
+    # остальные уходят в «Вне пар» и показываются один раз — на последней
+    # странице, чтобы пагинация не дублировала их.
+    subject_homework: dict[int, list[dict]] = {}
+    outside: list[dict] = []
+    for item in day_homework:
+        subject_key = _subject_key(item.get("subject"))
+        index = last_subject_index.get(subject_key) if subject_key else None
+        if index is None:
+            outside.append(item)
+        else:
+            subject_homework.setdefault(index, []).append(item)
+
+    if page_entries:
         lines.append("")
-        for index, entry in enumerate(day_entries):
+        for local_index, entry in enumerate(page_entries):
+            global_index = start + local_index
             lines.append(f"<b>{_slot_label(entry)}</b>")
-            subject_key = _subject_key(entry.get("subject"))
-            if not subject_key or last_subject_index.get(subject_key) != index:
-                # Не последняя пара предмета в дне или предмет не указан:
-                # задания показываем только под последней парой.
-                continue
-            for item_index, item in enumerate(day_homework):
-                if item_index in used_homework:
-                    continue
-                if _subject_key(item.get("subject")) != subject_key:
-                    continue
-                used_homework.add(item_index)
+            for item in subject_homework.get(global_index, []):
                 lines.append(
                     _homework_day_line(
                         item, telegram_user_id, "└ ", with_subject=False
                     )
                 )
 
-    outside = [
-        item
-        for index, item in enumerate(day_homework)
-        if index not in used_homework
-    ]
-    if outside:
+    if outside and page == pages:
         lines.append("")
         lines.append(SCHEDULE_OUTSIDE_HEADER)
         for item in outside:
@@ -1572,11 +1690,14 @@ def format_schedule_day(
                 _homework_day_line(item, telegram_user_id, "• ", with_subject=True)
             )
 
-    if not day_entries and not day_homework:
+    if not day_entries:
         lines.append("")
         lines.append(SCHEDULE_DAY_EMPTY_TEXT)
+    elif pages > 1:
+        lines.append("")
+        lines.append(f"Страница {page} из {pages}")
 
-    return "\n".join(lines), schedule_nav_keyboard(view_mode)
+    return "\n".join(lines), schedule_nav_keyboard(view_mode, scope)
 
 
 def format_schedule_day_edit(
@@ -1812,6 +1933,31 @@ def _filter_week_entries(
     return filtered
 
 
+def week_entries_for_view(
+    entries: list[dict],
+    *,
+    active: str,
+    schedule_mode: str = SCHEDULE_MODE_WEEKLY,
+    current_week_parity: str | None = None,
+    today: date | None = None,
+) -> tuple[date, date, str | None, list[dict]]:
+    """Границы недели, её чётность и пары, действующие на этой неделе."""
+    reference_today = today or date.today()
+    active = normalize_schedule_view(active)
+    week_start, week_end = _week_bounds(active, reference_today)
+    week_parity = (
+        _parity_for_date(week_start, reference_today, current_week_parity)
+        if schedule_mode == SCHEDULE_MODE_BIWEEKLY
+        else None
+    )
+    return (
+        week_start,
+        week_end,
+        week_parity,
+        _filter_week_entries(entries, week_parity, schedule_mode),
+    )
+
+
 def _attach_week_homework(
     entries: list[dict],
     homework_items: list[dict] | None,
@@ -1861,15 +2007,14 @@ def _attach_week_homework(
 def _week_header(
     active: str, schedule_mode: str, week_parity: str | None
 ) -> str:
-    """Заголовок недели: «📅 Эта неделя (нечётная)» в режиме двух недель."""
+    """Заголовок недели: «📅 Эта неделя».
+
+    Чётность живёт отдельной строкой с периодом (`_parity_period_line`),
+    чтобы её нельзя было прочитать без дат.
+    """
     label = SCHEDULE_WEEK_HEADERS.get(
         active, SCHEDULE_WEEK_HEADERS[SCHEDULE_NAV_THIS_WEEK]
     )
-    if (
-        schedule_mode == SCHEDULE_MODE_BIWEEKLY
-        and week_parity in SCHEDULE_PARITY_HEADER_LABELS
-    ):
-        label = f"{label} ({SCHEDULE_PARITY_HEADER_LABELS[week_parity]})"
     return SCHEDULE_WEEK_HEADER_TEMPLATE.format(label=label)
 
 
@@ -1886,6 +2031,11 @@ def _render_schedule_text(
     outside: list[dict],
     parity_hint: bool,
     telegram_user_id: int = 0,
+    *,
+    total_entries: int | None = None,
+    page: int = 1,
+    pages: int = 1,
+    empty_text: str | None = None,
 ) -> str:
     """Текст недельного просмотра для первых `shown` слотов.
 
@@ -1893,14 +2043,25 @@ def _render_schedule_text(
     номером и предметом: время/аудитория/преподаватель живут в Mini App.
     """
     lines: list[str] = [_week_header(active, schedule_mode, week_parity)]
-    lines.append(
-        SCHEDULE_SOURCE_PERSONAL if is_personal else SCHEDULE_SOURCE_GROUP
-    )
+    lines.append(_scope_line("personal" if is_personal else "group"))
     lines.append(f"{_short_date(week_start)} – {_short_date(week_end)}")
+    if (
+        schedule_mode == SCHEDULE_MODE_BIWEEKLY
+        and week_parity in SCHEDULE_PARITY_WEEK_LABELS
+    ):
+        prefix = (
+            "Следующая неделя"
+            if active == SCHEDULE_NAV_NEXT_WEEK
+            else "Текущая неделя"
+        )
+        lines.append(
+            _parity_period_line(prefix, week_parity, week_start, week_end)
+        )
 
-    if not entries:
+    total = total_entries if total_entries is not None else len(entries)
+    if empty_text is not None:
         lines.append("")
-        lines.append(SCHEDULE_WEEK_EMPTY_TEXT)
+        lines.append(empty_text)
     else:
         for weekday, day_entries in _group_by_weekday_indexed(entries[:shown]):
             lines.append("")
@@ -1919,9 +2080,12 @@ def _render_schedule_text(
                         )
                     )
 
-        if shown < len(entries):
+        if pages > 1:
             lines.append("")
-            lines.append(f"Показаны первые {shown} из {len(entries)}")
+            lines.append(f"Страница {page} из {pages}")
+        elif shown < total:
+            lines.append("")
+            lines.append(f"Показаны первые {shown} из {total}")
 
     if outside:
         lines.append("")
@@ -1949,12 +2113,14 @@ def format_schedule_week(
     homework_items: list[dict] | None = None,
     telegram_user_id: int = 0,
     today: date | None = None,
+    page: int = 1,
+    page_size: int | None = None,
 ) -> tuple[str, InlineKeyboardMarkup]:
     """Недельный просмотр: «Эта неделя» или «Следующая неделя».
 
     `active` выбирает неделю: текущую (Пн–Вс идущей недели) или следующую.
-    В режиме `biweekly` показываются только пары чётности этой недели, и
-    чётность явно написана в заголовке — без меток (чёт)/(нечёт) у каждой
+    В режиме `biweekly` показываются только пары чётности этой недели;
+    чётность подписана словом и датами отдельной строкой, без меток у каждой
     пары. Задания берутся только с датами этой недели и крепятся под
     последней парой своего предмета в день срока; остальные — «Вне пар».
 
@@ -1994,11 +2160,33 @@ def format_schedule_week(
     )
 
     total = len(week_entries)
-    shown = max(0, min(total, limit))
+    if page_size:
+        start, end, page, pages = _page_bounds(total, page, page_size)
+        page_entries = week_entries[start:end]
+        attached_page = {
+            index - start: value
+            for index, value in attached.items()
+            if start <= index < end
+        }
+    else:
+        start = 0
+        page_entries = week_entries
+        attached_page = attached
+        pages = 1
+    shown = max(0, min(len(page_entries), limit))
+    # «Вне пар» показываем один раз — на последней странице.
+    outside_page = outside if page == pages else []
+    empty_text = (
+        SCHEDULE_NOT_CONFIGURED_TEXT
+        if not entries
+        else SCHEDULE_WEEK_EMPTY_TEXT
+        if not week_entries
+        else None
+    )
 
     while True:
         text = _render_schedule_text(
-            week_entries,
+            page_entries,
             shown,
             active,
             week_start,
@@ -2006,16 +2194,20 @@ def format_schedule_week(
             schedule_mode,
             week_parity,
             is_personal,
-            attached,
-            outside,
+            attached_page,
+            outside_page,
             parity_hint,
             telegram_user_id=telegram_user_id,
+            total_entries=total,
+            page=page,
+            pages=pages,
+            empty_text=empty_text,
         )
         if len(text) <= TEXT_LIMIT or shown <= 0:
             break
         shown -= 1
 
-    return text, schedule_nav_keyboard(active)
+    return text, schedule_nav_keyboard(active, "personal" if is_personal else "group")
 
 
 def format_schedule(
@@ -2030,6 +2222,8 @@ def format_schedule(
     homework_items: list[dict] | None = None,
     telegram_user_id: int = 0,
     today: date | None = None,
+    page: int = 1,
+    page_size: int | None = None,
 ) -> tuple[str, InlineKeyboardMarkup]:
     """Совместимая обёртка над `format_schedule_week`.
 
@@ -2048,6 +2242,8 @@ def format_schedule(
         homework_items=homework_items,
         telegram_user_id=telegram_user_id,
         today=today,
+        page=page,
+        page_size=page_size,
     )
 
 

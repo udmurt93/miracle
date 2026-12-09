@@ -13,6 +13,8 @@
 
 from __future__ import annotations
 
+from datetime import timedelta
+
 import pytest
 
 from bot_shared.actions import ActionID
@@ -472,7 +474,7 @@ async def test_schedule_day_text_identical(tg, vk, backend):
     vk_screen = _last(await vk.message("/schedule"))
 
     assert tg_screen.lines == vk_screen.lines
-    contains(tg_screen, "расписание группы", "математика")
+    contains(tg_screen, "показываю: 👥 общее", "математика")
 
 
 @pytest.mark.anyio
@@ -505,6 +507,131 @@ async def test_schedule_empty_state_identical(tg, vk, backend):
         ActionID.SCHEDULE_SCOPE_GROUP,
         ActionID.SCHEDULE_SCOPE_PERSONAL,
     } <= vk_screen.actions
+
+
+@pytest.mark.anyio
+async def test_schedule_scope_switch_identical(tg, vk, backend):
+    backend.group["has_personal_schedule"] = True
+
+    for view in SCHEDULE_TABS:
+        tg_screen = _last(await tg.callback(f"sched_scope:personal:{view}"))
+        vk_screen = _last(
+            await vk.callback("sched:scope", scope="personal", view=view)
+        )
+
+        assert tg_screen.lines == vk_screen.lines
+        assert tg_screen.actions == vk_screen.actions
+        contains(tg_screen, "показываю: 👤 личное")
+
+
+@pytest.mark.anyio
+async def test_schedule_empty_personal_does_not_show_group(tg, vk, backend):
+    backend.group["has_group_schedule"] = True
+    backend.group["has_personal_schedule"] = False
+
+    tg_screen = _last(await tg.callback("sched_scope:personal:today"))
+    vk_screen = _last(
+        await vk.callback("sched:scope", scope="personal", view="today")
+    )
+
+    assert tg_screen.lines == vk_screen.lines
+    assert tg_screen.actions == vk_screen.actions
+    contains(tg_screen, "расписание не настроено")
+    assert "математика" not in tg_screen.plain.casefold()
+    assert ActionID.SCHEDULE_COPY in tg_screen.actions
+    assert {
+        ActionID.SCHEDULE_SCOPE_GROUP,
+        ActionID.SCHEDULE_SCOPE_PERSONAL,
+    } <= tg_screen.actions
+
+
+@pytest.mark.anyio
+async def test_schedule_day_without_lessons_identical(tg, vk, backend):
+    backend.group["has_group_schedule"] = True
+    backend.entries = []
+
+    tg_screen = _last(await tg.callback("sched_view:today"))
+    vk_screen = _last(await vk.callback("sched:view", view="today"))
+
+    assert tg_screen.lines == vk_screen.lines
+    assert tg_screen.actions == vk_screen.actions
+    contains(tg_screen, "занятия не проводятся")
+
+
+@pytest.mark.anyio
+async def test_schedule_biweekly_labels_with_dates_identical(tg, vk, backend):
+    backend.group["schedule_mode"] = "biweekly"
+    backend.group["current_week_parity"] = "even"
+
+    tg_screen = _last(await tg.callback("sched_view:this_week"))
+    vk_screen = _last(await vk.callback("sched:view", view="this_week"))
+
+    assert tg_screen.lines == vk_screen.lines
+    monday = TODAY - timedelta(days=TODAY.weekday())
+    sunday = monday + timedelta(days=6)
+    contains(
+        tg_screen,
+        f"текущая неделя: чётная ({monday:%d.%m}–{sunday:%d.%m})",
+    )
+
+
+@pytest.mark.anyio
+async def test_schedule_back_from_manage_returns_same_view(tg, vk, backend):
+    backend.group["has_personal_schedule"] = True
+
+    await tg.callback("sched_view:next_week")
+    await vk.callback("sched:view", view="next_week")
+    tg_view = _last(await tg.callback("sched_scope:personal:next_week"))
+    vk_view = _last(
+        await vk.callback("sched:scope", scope="personal", view="next_week")
+    )
+    assert tg_view.lines == vk_view.lines
+
+    await tg.callback("sched_cfg:personal")
+    await vk.callback("sched:cfg_scope", scope="personal")
+    tg_back = _last(await tg.callback("sched_back"))
+    vk_back = _last(await vk.callback("sched:back"))
+
+    assert tg_back.lines == tg_view.lines
+    assert vk_back.lines == vk_view.lines
+    assert tg_back.lines == vk_back.lines
+    assert "• Следующая неделя •" in tg_back.buttons
+    assert "• Следующая неделя •" in vk_back.buttons
+
+
+@pytest.mark.anyio
+async def test_vk_schedule_pagination_keeps_tabs_and_scope(vk, backend):
+    backend.entries = [
+        {
+            "id": 100 + index,
+            "weekday": WEEKDAY,
+            "subject": f"Предмет {index}",
+            "lesson_number": index + 1,
+            "lesson_time": None,
+            "room": None,
+            "teacher": None,
+            "week_type": "every",
+        }
+        for index in range(10)
+    ]
+
+    first = _last(await vk.callback("sched:view", view="this_week"))
+    assert len(first.buttons) <= 10
+    assert "• Эта неделя •" in first.buttons
+    assert "👥 Общее" in first.buttons and "👤 Личное" in first.buttons
+    assert "Стр. ▶️" in first.buttons
+    contains(first, "страница 1 из 2", "предмет 0")
+
+    second = _last(
+        await vk.callback(
+            "sched:page", view="this_week", scope="group", page=2
+        )
+    )
+    assert len(second.buttons) <= 10
+    assert "• Эта неделя •" in second.buttons
+    assert "👥 Общее" in second.buttons and "👤 Личное" in second.buttons
+    contains(second, "страница 2 из 2", "предмет 8")
+    assert "предмет 0" not in second.plain.casefold()
 
 
 # --- 7.1. Расписание: настройка ---------------------------------------------

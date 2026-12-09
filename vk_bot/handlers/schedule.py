@@ -27,11 +27,13 @@ from bot import formatting as bots_fmt
 from bot.api_client import ApiError
 from vk_bot import media
 from vk_bot.keyboards import (
+    SCHEDULE_PAGE_SIZE,
     empty_inline_keyboard,
     onboarding_keyboard,
     schedule_add_cancel_keyboard,
     schedule_day_edit_keyboard,
     schedule_draft_keyboard,
+    schedule_empty_keyboard,
     schedule_import_files_keyboard,
     schedule_import_scope_keyboard,
     schedule_manage_keyboard,
@@ -196,6 +198,50 @@ async def _load_entries(user_id: int, scope: str) -> list[dict] | None:
     return await api_client.list_schedule(user_id, scope=scope, platform="vk")
 
 
+VIEW_CONTEXT_KEY = "schedule_view_context"
+
+
+def _default_scope(status: dict) -> str:
+    """Область просмотра по умолчанию: общая, если она настроена."""
+    return "group" if _has_group(status) else "personal"
+
+
+def _scope_has_schedule(status: dict, scope: str) -> bool:
+    return _has_personal(status) if scope == "personal" else _has_group(status)
+
+
+def _remember_view_context(
+    bot, user_id: int, view: str, scope: str, page: int = 1
+) -> None:
+    bot.fsm.update_data(
+        user_id,
+        **{VIEW_CONTEXT_KEY: {"view": view, "scope": scope, "page": page}},
+    )
+
+
+def _clear_keep_view_context(bot, user_id: int) -> None:
+    """Сбросить ввод/черновик, не теряя вкладку, область и страницу."""
+    context = bot.fsm.get_data(user_id).get(VIEW_CONTEXT_KEY)
+    bot.fsm.set_state(user_id, None)
+    bot.fsm.set_data(user_id, {})
+    if isinstance(context, dict) and context.get("view"):
+        bot.fsm.set_data(user_id, {VIEW_CONTEXT_KEY: context})
+
+
+def _recall_view_context(bot, user_id: int) -> tuple[str, str | None, int]:
+    context = bot.fsm.get_data(user_id).get(VIEW_CONTEXT_KEY)
+    if not isinstance(context, dict):
+        return bots_fmt.SCHEDULE_NAV_TODAY, None, 1
+    view = _normalize_view(context.get("view"))
+    scope = context.get("scope")
+    page = context.get("page")
+    return (
+        view,
+        scope if scope in SCOPES else None,
+        page if isinstance(page, int) and page > 0 else 1,
+    )
+
+
 # --- просмотр ---
 
 
@@ -208,10 +254,10 @@ def _normalize_view(view: str | None) -> str:
 
 
 async def _render_view(
-    user_id: int, status: dict, view: str
-) -> str | None:
-    """Текст вкладки. Сборка — форматтерами TG, чтобы экраны совпадали."""
-    entries = await _load_entries(user_id, "effective")
+    user_id: int, status: dict, view: str, scope: str, page: int = 1
+) -> tuple[str, int] | None:
+    """Текст вкладки и число страниц. Сборка — форматтерами TG."""
+    entries = await _load_entries(user_id, scope)
     items = await api_client.list_homework(
         user_id, include_archived=False, platform="vk"
     )
@@ -220,8 +266,15 @@ async def _render_view(
 
     mode = _mode(status)
     parity = _parity(status)
-    is_personal = _has_personal(status)
+    is_personal = scope == "personal"
     if view in WEEK_VIEWS:
+        _, _, _, week_entries = bots_fmt.week_entries_for_view(
+            entries,
+            active=view,
+            schedule_mode=mode,
+            current_week_parity=parity,
+        )
+        pages = bots_fmt.page_count(len(week_entries), SCHEDULE_PAGE_SIZE)
         text, _ = bots_fmt.format_schedule(
             entries,
             is_personal=is_personal,
@@ -230,10 +283,19 @@ async def _render_view(
             active=view,
             homework_items=items,
             telegram_user_id=user_id,
+            page=page,
+            page_size=SCHEDULE_PAGE_SIZE,
         )
-        return text
+        return text, pages
 
     target = date.today() + timedelta(days=VIEW_OFFSETS[view])
+    day_entries = bots_fmt.day_entries_for_date(
+        entries,
+        target_date=target,
+        schedule_mode=mode,
+        current_week_parity=parity,
+    )
+    pages = bots_fmt.page_count(len(day_entries), SCHEDULE_PAGE_SIZE)
     text, _ = bots_fmt.format_schedule_day(
         entries,
         items,
@@ -243,15 +305,25 @@ async def _render_view(
         is_personal=is_personal,
         schedule_mode=mode,
         current_week_parity=parity,
+        page=page,
+        page_size=SCHEDULE_PAGE_SIZE,
     )
-    return text
+    return text, pages
 
 
 async def _show_schedule(
-    bot, event, *, view: str = bots_fmt.SCHEDULE_NAV_TODAY
+    bot,
+    event,
+    *,
+    view: str = bots_fmt.SCHEDULE_NAV_TODAY,
+    scope: str | None = None,
+    page: int = 1,
 ) -> None:
     user_id = _user_id(event)
     view = _normalize_view(view)
+    _, context_scope, _ = _recall_view_context(bot, user_id)
+    if scope not in SCOPES:
+        scope = context_scope
     try:
         status = await _load_status(user_id)
     except (ApiError, httpx.HTTPError) as error:
@@ -262,30 +334,50 @@ async def _show_schedule(
         await _show(bot, event, NOT_IN_GROUP_TEXT, onboarding_keyboard())
         return
 
-    if not _has_group(status) and not _has_personal(status):
+    if scope not in SCOPES:
+        scope = _default_scope(status)
+    _remember_view_context(bot, user_id, view, scope, page)
+
+    if not _scope_has_schedule(status, scope):
+        text, _ = bots_fmt.format_schedule_empty(
+            bool(status.get("is_owner")),
+            view=view,
+            scope=scope,
+            has_group=_has_group(status),
+            has_personal=_has_personal(status),
+        )
         await _show(
             bot,
             event,
-            bots_fmt.SCHEDULE_EMPTY_HINT_TEXT,
-            schedule_settings_keyboard(
-                has_group=False,
-                has_personal=False,
-                is_owner=bool(status.get("is_owner")),
+            _plain(text),
+            schedule_empty_keyboard(
+                active=view,
+                scope=scope,
+                has_group=_has_group(status),
+                has_personal=_has_personal(status),
             ),
         )
         return
 
     try:
-        text = await _render_view(user_id, status, view)
+        rendered = await _render_view(user_id, status, view, scope, page)
     except (ApiError, httpx.HTTPError) as error:
         _log_error(error, "list_schedule")
         await _show(bot, event, _api_error_text(error) if isinstance(error, ApiError) else SERVICE_UNAVAILABLE_TEXT)
         return
-    if text is None:
+    if rendered is None:
         await _show(bot, event, NOT_IN_GROUP_TEXT, onboarding_keyboard())
         return
+    text, pages = rendered
+    page = max(1, min(page, pages))
+    _remember_view_context(bot, user_id, view, scope, page)
 
-    await _show(bot, event, text, schedule_view_keyboard(active=view))
+    await _show(
+        bot,
+        event,
+        text,
+        schedule_view_keyboard(active=view, scope=scope, page=page, pages=pages),
+    )
 
 
 async def handle_schedule(bot, message) -> None:
@@ -553,7 +645,7 @@ async def _handle_add(bot, event, scope: str, raw_weekday) -> dict | None:
     if scope == "group" and not status.get("is_owner"):
         return _snackbar(OWNER_ONLY_TEXT)
 
-    bot.fsm.clear(user_id)
+    _clear_keep_view_context(bot, user_id)
     bot.fsm.set_state(user_id, STATE_ADD_SUBJECT)
     bot.fsm.update_data(
         user_id,
@@ -641,16 +733,16 @@ async def _fallback_single_subject(bot, message, scope: str, weekday: int, text:
         if error.status_code == 400:
             await _show(bot, message, SUBJECT_EMPTY_TEXT)
             return
-        bot.fsm.clear(user_id)
+        _clear_keep_view_context(bot, user_id)
         await _show(bot, message, OWNER_ONLY_TEXT if error.status_code == 403 else _api_error_text(error))
         return
     except httpx.HTTPError as error:
         _log_error(error, "add_schedule_entry")
-        bot.fsm.clear(user_id)
+        _clear_keep_view_context(bot, user_id)
         await _show(bot, message, SERVICE_UNAVAILABLE_TEXT)
         return
 
-    bot.fsm.clear(user_id)
+    _clear_keep_view_context(bot, user_id)
     await _finish_day_fill(bot, message, scope, weekday, count=1)
 
 
@@ -665,11 +757,11 @@ async def _handle_subject_text(bot, message) -> None:
         await _show(bot, message, SUBJECT_EMPTY_TEXT, schedule_add_cancel_keyboard())
         return
     if scope not in SCOPES:
-        bot.fsm.clear(user_id)
+        _clear_keep_view_context(bot, user_id)
         await _show(bot, message, MISSING_SCOPE_TEXT)
         return
     if not isinstance(weekday, int):
-        bot.fsm.clear(user_id)
+        _clear_keep_view_context(bot, user_id)
         await _show(bot, message, MISSING_WEEKDAY_TEXT)
         return
 
@@ -690,7 +782,7 @@ async def _handle_subject_text(bot, message) -> None:
             await _show(bot, message, bots_fmt.SCHEDULE_DAY_FILL_EMPTY_TEXT, schedule_add_cancel_keyboard())
             return
         _log_error(error, "draft_schedule")
-        bot.fsm.clear(user_id)
+        _clear_keep_view_context(bot, user_id)
         if error.status_code == 403:
             await _show(bot, message, OWNER_ONLY_TEXT)
         elif error.status_code == 404:
@@ -715,11 +807,11 @@ async def _handle_subject_text(bot, message) -> None:
     except ApiError as error:
         _log_error(error, "bulk_save_schedule")
         if error.status_code == 403:
-            bot.fsm.clear(user_id)
+            _clear_keep_view_context(bot, user_id)
             await _show(bot, message, OWNER_ONLY_TEXT)
             return
         if error.status_code == 404:
-            bot.fsm.clear(user_id)
+            _clear_keep_view_context(bot, user_id)
             await _show(bot, message, NOT_IN_GROUP_TEXT, onboarding_keyboard())
             return
         await _show(bot, message, _api_error_text(error))
@@ -729,7 +821,7 @@ async def _handle_subject_text(bot, message) -> None:
         await _show(bot, message, SERVICE_UNAVAILABLE_TEXT)
         return
 
-    bot.fsm.clear(user_id)
+    _clear_keep_view_context(bot, user_id)
     await _finish_day_fill(bot, message, scope, weekday, count=len(slots))
 
 
@@ -753,7 +845,7 @@ async def _handle_mode(bot, event, mode: str) -> dict | None:
     if not status.get("is_owner"):
         return _snackbar(OWNER_ONLY_TEXT)
 
-    bot.fsm.clear(user_id)
+    _clear_keep_view_context(bot, user_id)
     bot.fsm.set_state(user_id, STATE_PARITY)
     await _show(bot, event, PARITY_PROMPT_TEXT, schedule_parity_keyboard())
     return None
@@ -767,13 +859,13 @@ async def _handle_mode_weekly(bot, event) -> dict | None:
         )
     except ApiError as error:
         _log_error(error, "set_schedule_mode")
-        bot.fsm.clear(user_id)
+        _clear_keep_view_context(bot, user_id)
         return _snackbar(OWNER_ONLY_TEXT if error.status_code == 403 else _api_error_text(error))
     except httpx.HTTPError as error:
         _log_error(error, "set_schedule_mode")
-        bot.fsm.clear(user_id)
+        _clear_keep_view_context(bot, user_id)
         return _snackbar(SERVICE_UNAVAILABLE_TEXT)
-    bot.fsm.clear(user_id)
+    _clear_keep_view_context(bot, user_id)
     await _show_manage(bot, event, "group")
     return _snackbar(WEEKLY_MODE_TEXT)
 
@@ -791,13 +883,13 @@ async def _handle_parity(bot, event, parity: str) -> dict | None:
         )
     except ApiError as error:
         _log_error(error, "set_schedule_mode")
-        bot.fsm.clear(user_id)
+        _clear_keep_view_context(bot, user_id)
         return _snackbar(OWNER_ONLY_TEXT if error.status_code == 403 else _api_error_text(error))
     except httpx.HTTPError as error:
         _log_error(error, "set_schedule_mode")
-        bot.fsm.clear(user_id)
+        _clear_keep_view_context(bot, user_id)
         return _snackbar(SERVICE_UNAVAILABLE_TEXT)
-    bot.fsm.clear(user_id)
+    _clear_keep_view_context(bot, user_id)
     await _show_manage(bot, event, "group")
     return _snackbar(MODE_UPDATED_TEXT)
 
@@ -843,7 +935,7 @@ async def _import_scope(bot, event, scope: str) -> None:
                 "Доступен личный импорт.",
             )
             return
-    bot.fsm.clear(user_id)
+    _clear_keep_view_context(bot, user_id)
     bot.fsm.set_state(user_id, STATE_IMPORT_FILES)
     bot.fsm.update_data(
         user_id,
@@ -891,7 +983,7 @@ async def _recognize(bot, event) -> dict | None:
     except ApiError as error:
         _log_error(error, "draft_schedule")
         if error.status_code in (400, 413, 502, 503):
-            bot.fsm.clear(user_id)
+            _clear_keep_view_context(bot, user_id)
         return _snackbar(_api_error_text(error))
     except httpx.HTTPError as error:
         _log_error(error, "draft_schedule")
@@ -900,7 +992,7 @@ async def _recognize(bot, event) -> dict | None:
     bot.fsm.update_data(user_id, import_draft=draft)
     has_existing = await _import_has_existing(user_id, scope)
     if has_existing is None:
-        bot.fsm.clear(user_id)
+        _clear_keep_view_context(bot, user_id)
         return _snackbar(NOT_IN_GROUP_TEXT)
 
     text, _ = bots_fmt.format_schedule_draft(
@@ -939,7 +1031,7 @@ async def _confirm(bot, event, mode: str) -> dict | None:
     except httpx.HTTPError as error:
         _log_error(error, "bulk_save_schedule")
         return _snackbar(SERVICE_UNAVAILABLE_TEXT)
-    bot.fsm.clear(user_id)
+    _clear_keep_view_context(bot, user_id)
     await _show(
         bot,
         event,
@@ -1004,20 +1096,36 @@ async def handle_callback(bot, callback) -> dict | None:
 
     if command == "sched:view":
         await _show_schedule(
-            bot, callback, view=str(payload.get("view") or "today")
+            bot,
+            callback,
+            view=str(payload.get("view") or "today"),
+            scope=payload.get("scope"),
         )
         return None
 
     if command == "sched:scope":
-        # Старые кнопки фильтра области: просмотр всегда действующий.
         await _show_schedule(
-            bot, callback, view=str(payload.get("view") or "today")
+            bot,
+            callback,
+            view=str(payload.get("view") or "today"),
+            scope=payload.get("scope"),
         )
         return None
 
     if command == "sched:page":
         await _show_schedule(
-            bot, callback, view=str(payload.get("view") or "today")
+            bot,
+            callback,
+            view=str(payload.get("view") or "today"),
+            scope=payload.get("scope"),
+            page=int(payload.get("page") or 1),
+        )
+        return None
+
+    if command == "sched:back":
+        view, scope, page = _recall_view_context(bot, user_id)
+        await _show_schedule(
+            bot, callback, view=view, scope=scope, page=page
         )
         return None
 
@@ -1061,7 +1169,7 @@ async def handle_callback(bot, callback) -> dict | None:
         )
 
     if command == "sched:add_cancel":
-        bot.fsm.clear(user_id)
+        _clear_keep_view_context(bot, user_id)
         await _show(bot, callback, ADD_CANCELLED_TEXT, empty_inline_keyboard())
         return None
 
@@ -1098,7 +1206,7 @@ async def handle_callback(bot, callback) -> dict | None:
         return await _confirm(bot, callback, str(payload.get("mode") or "append"))
 
     if command == "sched:cancel":
-        bot.fsm.clear(user_id)
+        _clear_keep_view_context(bot, user_id)
         await _show(bot, callback, IMPORT_CANCELLED_TEXT, empty_inline_keyboard())
         return None
 

@@ -658,7 +658,7 @@ async def test_vk_schedule_view_and_multi_file_import(session_factory, monkeypat
         await bot.handle_message(user_message("/schedule"))
         text = vk.sent[-1]["text"]
         assert "Физика" in text
-        assert "расписание группы" in text
+        assert "Показываю: 👥 Общее" in text
         # Паритет с TG: время, кабинет и преподаватель в текст дня не выводятся.
         assert "10:00" not in text
         assert "каб. 204" not in text
