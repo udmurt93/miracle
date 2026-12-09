@@ -68,10 +68,14 @@ def test_group_screen_keyboard_owner_has_settings():
         for button in _buttons(keyboards.group_screen_keyboard(False))
     ]
 
+    assert "group:members" in owner_commands
+    assert "group:members" in member_commands
     assert "group:settings" in owner_commands
     assert "group:settings" not in member_commands
+    # Выход владельца — только из настроек, у участника — прямо в карточке.
+    assert "group:leave" not in owner_commands
+    assert "group:leave" in member_commands
     assert "group:qr" in owner_commands
-    assert "group:leave" in owner_commands
     assert "group:regen" not in owner_commands
 
 
@@ -109,7 +113,15 @@ def test_settings_keyboard_fits_vk_inline_limits():
 
     assert len(_buttons(markup)) <= keyboards.MAX_INLINE_BUTTONS
     assert len(markup["buttons"]) <= keyboards.MAX_INLINE_ROWS
-    assert len(_buttons(markup)) == keyboards.MAX_MEMBER_BUTTONS + 2
+    # 4 права на страницу + политика + выход + пагинация + «Назад» = 9.
+    assert len(_buttons(markup)) == 9
+    assert len(markup["buttons"]) == 6
+    page_buttons = [
+        json.loads(button["action"]["payload"])
+        for button in _buttons(markup)
+        if json.loads(button["action"]["payload"])["command"] == "group:settings"
+    ]
+    assert {p["page"] for p in page_buttons} == {0, 1}
 
 
 def test_vk_invite_link_requires_app_id_and_code():

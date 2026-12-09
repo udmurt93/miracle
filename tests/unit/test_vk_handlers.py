@@ -15,7 +15,7 @@ from bot import api_client
 from vk_bot import formatting
 from vk_bot.fsm import Fsm
 from vk_bot.handlers import dispatch_callback, dispatch_message
-from vk_bot.keyboards import BTN_GROUP, empty_inline_keyboard, empty_keyboard
+from vk_bot.keyboards import BTN_GROUP
 from vk_bot.longpoll import VkCallback, VkMessage
 
 STATUS = {
@@ -326,12 +326,14 @@ async def test_manual_add_callbacks_are_not_supported(fake_bot, command):
 async def test_lower_menu_group_button_shows_card(fake_bot, backend):
     await dispatch_message(fake_bot, message(BTN_GROUP))
 
-    assert "Участники (3):" in fake_bot.sent[-1]["text"]
+    text = fake_bot.sent[-1]["text"]
+    assert "Участников: 3" in text
+    assert "Иван — 👑 владелец" not in text
     assert fake_bot.sent[-1]["keyboard"]["inline"] is True
 
 
 @pytest.mark.anyio
-async def test_members_command_opens_separate_management_screen(fake_bot, backend):
+async def test_members_command_opens_separate_screen(fake_bot, backend):
     await dispatch_message(fake_bot, message("/members"))
 
     text = fake_bot.sent[-1]["text"]
@@ -342,8 +344,7 @@ async def test_members_command_opens_separate_management_screen(fake_bot, backen
         for row in fake_bot.sent[-1]["keyboard"]["buttons"]
         for button in row
     ]
-    assert "members:perm" in commands
-    assert "members:policy" in commands
+    assert commands == ["group:back"]
 
 
 @pytest.mark.anyio
@@ -436,29 +437,43 @@ async def test_permission_toggle_keeps_target_platform(fake_bot, backend):
 
 
 @pytest.mark.anyio
-async def test_leave_confirmation_removes_menu(fake_bot, backend):
+async def test_leave_confirmation_returns_to_onboarding(fake_bot, backend):
     calls, _ = backend
 
     await dispatch_callback(fake_bot, callback("group:leave"))
-    assert "ABC1234" in fake_bot.sent[-1]["text"]
+    assert "Вы больше не будете видеть" in fake_bot.sent[-1]["text"]
+    # Владельцу честно предупреждаем: группа может остаться без владельца.
+    assert "без активного владельца" in fake_bot.sent[-1]["text"]
 
     await dispatch_callback(fake_bot, callback("leave:confirm"))
 
     assert calls["leave_group"] == [(100, "vk")]
-    # Старая клавиатура подтверждения не должна висеть под сообщением.
-    assert fake_bot.edits[-1]["keyboard"] == empty_inline_keyboard()
-    assert fake_bot.sent[-1]["keyboard"] == empty_keyboard()
+    assert "нет группы" in fake_bot.edits[-1]["text"]
+    commands = [
+        json.loads(button["action"]["payload"])["command"]
+        for row in fake_bot.edits[-1]["keyboard"]["buttons"]
+        for button in row
+    ]
+    assert commands == ["onboarding:create", "onboarding:join"]
 
 
 @pytest.mark.anyio
-async def test_leave_cancel_clears_confirmation_keyboard(fake_bot, backend):
+async def test_leave_cancel_returns_to_source_screen(fake_bot, backend):
     calls, _ = backend
 
     await dispatch_callback(fake_bot, callback("group:leave"))
     await dispatch_callback(fake_bot, callback("leave:cancel"))
 
     assert calls["leave_group"] == []
-    assert fake_bot.edits[-1]["keyboard"] == empty_inline_keyboard()
+    # Владелец пришёл из настроек — туда и возвращаемся.
+    assert "Настройки группы" in fake_bot.edits[-1]["text"]
+    commands = [
+        json.loads(button["action"]["payload"])["command"]
+        for row in fake_bot.edits[-1]["keyboard"]["buttons"]
+        for button in row
+    ]
+    assert "group:leave" in commands
+    assert "group:back" in commands
 
 
 @pytest.mark.anyio

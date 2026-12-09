@@ -41,10 +41,19 @@ from bot.formatting import (
 # сообщение, поэтому они вынесены в константы, а не рассыпаны по коду.
 # С шага 29.2 подписи разделов общие с VK-ботом (`bot_shared.labels`).
 from bot_shared.labels import (
+    BTN_BACK,
+    BTN_CANCEL,
     BTN_GROUP,
     BTN_HOMEWORK,
+    BTN_LEAVE_GROUP,
+    BTN_MEMBERS,
+    BTN_NOTIFICATIONS,
+    BTN_OPEN_HOMEWORK,
+    BTN_QR,
     BTN_SCHEDULE,
     BTN_SEARCH,
+    BTN_SETTINGS,
+    BTN_YES_LEAVE,
 )
 
 MAIN_MENU_BUTTONS = frozenset({BTN_HOMEWORK, BTN_SCHEDULE, BTN_SEARCH, BTN_GROUP})
@@ -150,59 +159,65 @@ def group_keyboard() -> InlineKeyboardMarkup:
     )
 
 
-def group_screen_keyboard(is_owner: bool = False) -> InlineKeyboardMarkup:
-    """Кнопки объединённого экрана «👥 Группа» (Шаг 19).
+def group_back_keyboard() -> InlineKeyboardMarkup:
+    """Подэкран группы: единственная кнопка «Назад» к карточке группы."""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [InlineKeyboardButton(text=BTN_BACK, callback_data="grp:back")]
+        ]
+    )
 
-    QR-код и выход — всем участникам, настройки — только владельцу: экран
-    «⚙️ Настройки группы» управляет правами публикации.
+
+def group_screen_keyboard(is_owner: bool = False) -> InlineKeyboardMarkup:
+    """Кнопки корневой карточки «👥 Группа» (Шаг 29.3).
+
+    Участники, QR и уведомления — всем; настройки — владельцу вместо выхода.
+    Выход участника — здесь, выход владельца — только в настройках.
     """
     rows = [
         [
-            InlineKeyboardButton(
-                text="📱 QR-код приглашения",
-                callback_data="grp:qr",
-            )
+            InlineKeyboardButton(text=BTN_MEMBERS, callback_data="grp:members"),
         ],
         [
-            # Настройки уведомлений — личные, поэтому кнопка есть у ЛЮБОГО
-            # участника, а не только у владельца (Шаг 24.2a).
+            InlineKeyboardButton(text=BTN_QR, callback_data="grp:qr"),
             InlineKeyboardButton(
-                text=NOTIF_OPEN_BUTTON_TEXT,
+                text=BTN_NOTIFICATIONS,
                 callback_data=NOTIF_OPEN_CALLBACK,
-            )
+            ),
         ],
     ]
     if is_owner:
         rows.append(
             [
                 InlineKeyboardButton(
-                    text="⚙️ Настройки группы",
+                    text=BTN_SETTINGS,
                     callback_data="grp:settings",
                 )
             ]
         )
-    rows.append(
-        [
-            InlineKeyboardButton(
-                text="🚪 Выйти из группы",
-                callback_data="grp:leave",
-            )
-        ]
-    )
+    else:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=BTN_LEAVE_GROUP,
+                    callback_data="grp:leave",
+                )
+            ]
+        )
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def leave_confirmation_keyboard() -> InlineKeyboardMarkup:
-    """Клавиатура подтверждения выхода из группы."""
+    """Модальное подтверждение выхода: только «Да, выйти» и «Отмена»."""
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
                 InlineKeyboardButton(
-                    text="Да, выйти",
+                    text=BTN_YES_LEAVE,
                     callback_data="leave:confirm",
                 ),
                 InlineKeyboardButton(
-                    text="Отмена",
+                    text=BTN_CANCEL,
                     callback_data="leave:cancel",
                 ),
             ]
@@ -675,18 +690,14 @@ def search_cancel_keyboard() -> InlineKeyboardMarkup:
 
 
 def notification_digest_keyboard() -> InlineKeyboardMarkup:
-    """Кнопки под присланной сводкой: открыть задания или настройки."""
+    """Под сводкой — только вход в задания; настройки живут в карточке группы."""
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
                 InlineKeyboardButton(
-                    text=NOTIF_OPEN_LIST_BUTTON_TEXT,
+                    text=BTN_OPEN_HOMEWORK,
                     callback_data=NOTIF_OPEN_LIST_CALLBACK,
-                ),
-                InlineKeyboardButton(
-                    text=NOTIF_SETTINGS_BUTTON_TEXT,
-                    callback_data=NOTIF_OPEN_CALLBACK,
-                ),
+                )
             ]
         ]
     )
@@ -723,9 +734,7 @@ def notification_settings_keyboard(settings: dict) -> InlineKeyboardMarkup:
                     "🔔 Уведомления: Вкл" if enabled else "🔕 Уведомления: Выкл"
                 ),
                 callback_data=NOTIF_TOGGLE_ENABLED_CALLBACK,
-            )
-        ],
-        [
+            ),
             InlineKeyboardButton(
                 text=(
                     "🔴 Просроченные: Вкл"
@@ -733,13 +742,17 @@ def notification_settings_keyboard(settings: dict) -> InlineKeyboardMarkup:
                     else "⚪ Просроченные: Выкл"
                 ),
                 callback_data=NOTIF_TOGGLE_OVERDUE_CALLBACK,
-            )
+            ),
         ],
         [
             InlineKeyboardButton(
                 text=f"⏰ Время: {notify_time}",
                 callback_data=NOTIF_TIME_CALLBACK,
-            )
+            ),
+            InlineKeyboardButton(
+                text=f"🌍 Пояс: {format_timezone_label(offset)}",
+                callback_data=NOTIF_TZ_CALLBACK,
+            ),
         ],
     ]
 
@@ -751,8 +764,8 @@ def notification_settings_keyboard(settings: dict) -> InlineKeyboardMarkup:
     rows.append(
         [
             InlineKeyboardButton(
-                text=f"🌍 Пояс: {format_timezone_label(offset)}",
-                callback_data=NOTIF_TZ_CALLBACK,
+                text=NOTIF_BACK_BUTTON_TEXT,
+                callback_data="grp:back",
             )
         ]
     )

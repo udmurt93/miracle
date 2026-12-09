@@ -11,7 +11,7 @@ from __future__ import annotations
 import pytest
 from aiogram.fsm.storage.base import StorageKey
 
-from aiogram.types import ReplyKeyboardMarkup, ReplyKeyboardRemove
+from aiogram.types import ReplyKeyboardMarkup
 
 from bot import api_client
 from bot.api_client import ApiError
@@ -308,7 +308,13 @@ async def test_leave_confirm_calls_backend(dp, bot, session_fake, monkeypatch) -
     await feed_callback(dp, bot, "leave:confirm", 1009)
 
     assert left_ids == [1009]
-    assert "вышли из группы" in session_fake.edits[-1]["text"]
+    assert "У вас ещё нет группы" in session_fake.edits[-1]["text"]
+    callbacks = [
+        b.callback_data
+        for row in session_fake.edits[-1]["reply_markup"].inline_keyboard
+        for b in row
+    ]
+    assert callbacks == ["onboarding:create", "onboarding:join"]
 
 
 @pytest.mark.anyio
@@ -324,13 +330,34 @@ async def test_leave_cancel_does_not_call_backend(
         leave_calls.append(user_id)
         return True
 
-    _patch(monkeypatch, get_my_group=fake_get, leave_group=fake_leave)
+    async def fake_members(user_id: int) -> list[dict]:
+        return [
+            {
+                "telegram_user_id": 1010,
+                "full_name": "Иван",
+                "is_owner": True,
+                "can_post": True,
+            }
+        ]
+
+    _patch(
+        monkeypatch,
+        get_my_group=fake_get,
+        leave_group=fake_leave,
+        list_members=fake_members,
+    )
 
     await feed_message(dp, bot, "/leave", 1010)
     await feed_callback(dp, bot, "leave:cancel", 1010)
 
     assert leave_calls == []
-    assert "отменён" in session_fake.edits[-1]["text"]
+    assert "Настройки группы" in session_fake.edits[-1]["text"]
+    callbacks = [
+        b.callback_data
+        for row in session_fake.edits[-1]["reply_markup"].inline_keyboard
+        for b in row
+    ]
+    assert "grp:leave" in callbacks
 
 
 # --- нижнее меню (Шаг 19) ---
@@ -396,7 +423,7 @@ async def test_join_by_code_sends_main_menu(
 
 
 @pytest.mark.anyio
-async def test_leave_confirm_removes_main_menu_keyboard(
+async def test_leave_confirm_returns_to_onboarding(
     dp, bot, session_fake, monkeypatch
 ) -> None:
     async def fake_get(*args, **kwargs) -> dict:
@@ -410,7 +437,8 @@ async def test_leave_confirm_removes_main_menu_keyboard(
     await feed_message(dp, bot, "/leave", 1023)
     await feed_callback(dp, bot, "leave:confirm", 1023)
 
-    assert isinstance(session_fake.sent[-1]["reply_markup"], ReplyKeyboardRemove)
+    assert "У вас ещё нет группы" in session_fake.edits[-1]["text"]
+    assert session_fake.edits[-1]["reply_markup"] is not None
 
 
 # --- кнопка Mini App (Шаг 20.1) ---

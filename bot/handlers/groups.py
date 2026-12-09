@@ -34,6 +34,7 @@ from bot.formatting import (
     format_group_qr_caption,
     format_group_screen,
     format_group_settings,
+    format_leave_confirmation,
 )
 from bot.keyboards import leave_confirmation_keyboard, onboarding_keyboard
 
@@ -44,7 +45,7 @@ router = Router(name="groups")
 NOT_IN_GROUP_TEXT = "Вы не в группе. Создайте её или присоединитесь по коду."
 SERVICE_UNAVAILABLE_TEXT = "Сервис временно недоступен, попробуйте через минуту."
 GENERIC_ERROR_TEXT = "Что-то пошло не так. Попробуйте позже."
-OWNER_ONLY_TEXT = "Настройки доступны только владельцу группы"
+OWNER_ONLY_TEXT = "Доступно только владельцу группы."
 PERMISSION_GRANTED_TEXT = "Владелец разрешил вам добавлять задания"
 PERMISSION_CHANGED_TEXT = "Право обновлено"
 POLICY_CHANGED_TEXT = "Политика обновлена"
@@ -149,7 +150,7 @@ async def handle_group_back(callback: CallbackQuery, bot_username: str) -> None:
     await _edit(callback, *rendered)
 
 
-@router.callback_query(F.data == "grp:settings")
+@router.callback_query(F.data.startswith("grp:settings"))
 async def handle_group_settings(callback: CallbackQuery, state: FSMContext) -> None:
     """Открыть «⚙️ Настройки группы»: только владельцу."""
     await state.clear()
@@ -176,12 +177,18 @@ async def handle_group_settings(callback: CallbackQuery, state: FSMContext) -> N
         await callback.answer(OWNER_ONLY_TEXT, show_alert=True)
         return
 
-    text, keyboard = format_group_settings(members, status.get("posting_policy", ""))
+    parts = callback.data.split(":")
+    page = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
+    text, keyboard, _, _ = format_group_settings(
+        members, status.get("posting_policy", ""), page=page
+    )
     await _edit(callback, text, keyboard)
     await callback.answer()
 
 
-async def _refresh_settings(callback: CallbackQuery, toast: str | None) -> None:
+async def _refresh_settings(
+    callback: CallbackQuery, toast: str | None, page: int = 0
+) -> None:
     """Перечитать участников и перерисовать экран настроек."""
     try:
         loaded = await _load_settings(callback.from_user.id)
@@ -207,7 +214,9 @@ async def _refresh_settings(callback: CallbackQuery, toast: str | None) -> None:
         await callback.answer(toast)
     else:
         await callback.answer()
-    text, keyboard = format_group_settings(members, status.get("posting_policy", ""))
+    text, keyboard, _, _ = format_group_settings(
+        members, status.get("posting_policy", ""), page=page
+    )
     await _edit(callback, text, keyboard)
 
 
@@ -215,10 +224,11 @@ async def _refresh_settings(callback: CallbackQuery, toast: str | None) -> None:
 async def handle_settings_permission(callback: CallbackQuery) -> None:
     """Выдать/снять право публикации участнику из экрана настроек."""
     parts = callback.data.split(":")
-    if len(parts) != 3:
+    if len(parts) < 3:
         await callback.answer(GENERIC_ERROR_TEXT, show_alert=True)
         return
-    _, raw_user_id, raw_value = parts
+    _, raw_user_id, raw_value = parts[:3]
+    page = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
     target_id = int(raw_user_id)
     can_post = raw_value == "1"
 
@@ -245,13 +255,15 @@ async def handle_settings_permission(callback: CallbackQuery) -> None:
     if can_post:
         await _notify_permission_granted(callback, target_id)
 
-    await _refresh_settings(callback, PERMISSION_CHANGED_TEXT)
+    await _refresh_settings(callback, PERMISSION_CHANGED_TEXT, page=page)
 
 
 @router.callback_query(F.data.startswith("spolicy:"))
 async def handle_settings_policy(callback: CallbackQuery) -> None:
     """Сменить политику публикации для новых участников из настроек."""
-    policy = callback.data.split(":", 1)[1]
+    parts = callback.data.split(":")
+    policy = parts[1] if len(parts) > 1 else ""
+    page = int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else 0
 
     try:
         await api_client.set_policy(callback.from_user.id, policy)
@@ -269,7 +281,7 @@ async def handle_settings_policy(callback: CallbackQuery) -> None:
         await callback.answer(SERVICE_UNAVAILABLE_TEXT, show_alert=True)
         return
 
-    await _refresh_settings(callback, POLICY_CHANGED_TEXT)
+    await _refresh_settings(callback, POLICY_CHANGED_TEXT, page=page)
 
 
 @router.callback_query(F.data == "grp:leave")
@@ -293,7 +305,8 @@ async def handle_group_leave_prompt(
         return
 
     await callback.message.answer(
-        f"Выйти из группы {status['invite_code']}?",
+        format_leave_confirmation(status),
+        parse_mode="HTML",
         reply_markup=leave_confirmation_keyboard(),
     )
     await callback.answer()

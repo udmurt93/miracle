@@ -14,7 +14,13 @@ from aiogram.types import CallbackQuery, Message, ReplyKeyboardRemove
 
 from bot import api_client
 from bot.api_client import ApiError
-from bot.formatting import TEXT_EXPECTED_HINT, format_group_status
+from bot.formatting import (
+    TEXT_EXPECTED_HINT,
+    format_group_screen,
+    format_group_settings,
+    format_group_status,
+    format_leave_confirmation,
+)
 from bot.keyboards import (
     group_keyboard,
     leave_confirmation_keyboard,
@@ -209,16 +215,26 @@ async def handle_leave(message: Message, state: FSMContext) -> None:
         await message.answer("Вы не в группе.")
         return
     await message.answer(
-        f"Выйти из группы {current['invite_code']}?",
+        format_leave_confirmation(current),
+        parse_mode="HTML",
         reply_markup=leave_confirmation_keyboard(),
     )
+
+
+ONBOARDING_TEXT = (
+    "У вас ещё нет группы. Создайте свою или присоединитесь по коду."
+)
 
 
 @router.callback_query(F.data == "leave:confirm")
 async def handle_leave_confirm(callback: CallbackQuery) -> None:
     left = await api_client.leave_group(callback.from_user.id)
     if left:
-        await callback.message.edit_text("Вы вышли из группы.")
+        # После выхода — onboarding.start: те же кнопки, что у нового пользователя.
+        await callback.message.edit_text(
+            ONBOARDING_TEXT,
+            reply_markup=onboarding_keyboard(),
+        )
         # Нижнее меню относится к разделу «в группе»: после выхода его надо
         # убрать, иначе кнопки будут вести в пустоту до следующего /start.
         await callback.message.answer(
@@ -230,6 +246,29 @@ async def handle_leave_confirm(callback: CallbackQuery) -> None:
 
 
 @router.callback_query(F.data == "leave:cancel")
-async def handle_leave_cancel(callback: CallbackQuery) -> None:
-    await callback.message.edit_text("Выход отменён.")
+async def handle_leave_cancel(
+    callback: CallbackQuery, bot_username: str
+) -> None:
+    """«Отмена» возвращает на исходный экран: карточку или настройки владельца."""
+    status = await api_client.get_my_group(callback.from_user.id)
+    if status is None:
+        await callback.message.edit_text(
+            ONBOARDING_TEXT,
+            reply_markup=onboarding_keyboard(),
+        )
+        await callback.answer()
+        return
+
+    members = await api_client.list_members(callback.from_user.id)
+    if status.get("is_owner"):
+        text, keyboard, _, _ = format_group_settings(
+            members or [], status.get("posting_policy", "")
+        )
+    else:
+        text, keyboard = format_group_screen(
+            status, members or [], bot_username
+        )
+    await callback.message.edit_text(
+        text, parse_mode="HTML", reply_markup=keyboard
+    )
     await callback.answer()

@@ -149,10 +149,10 @@ async def test_main_menu_buttons_identical(tg, vk, backend):
 # --- 3. Карточка группы и участники -----------------------------------------
 
 GROUP_SCREEN_ACTIONS = {
+    ActionID.GROUP_MEMBERS_OPEN,
     ActionID.GROUP_QR,
     ActionID.GROUP_NOTIFICATIONS_OPEN,
     ActionID.GROUP_SETTINGS_OPEN,
-    ActionID.GROUP_LEAVE_START,
 }
 
 
@@ -165,12 +165,14 @@ async def test_group_screen_facts_identical(tg, vk, backend):
     for screen in (tg_group, vk_group):
         contains(
             screen,
+            "Название: 11А",
+            "Ваша роль: владелец",
+            "Участников: 2",
             "Код приглашения: ABC123",
             "публиковать могут все участники",
-            "Участники (2):",
-            "Иван — 👑 владелец",
-            "Мария — ✏️ может добавлять ДЗ",
         )
+        # Состав живёт на отдельном экране group.members.
+        assert "Иван — 👑 владелец" not in screen.plain
 
 
 @pytest.mark.anyio
@@ -192,9 +194,8 @@ async def test_members_screen_text_identical(tg, vk, backend):
         contains(
             screen,
             "Участники группы",
-            "1. Иван (владелец)",
-            "2. Мария",
-            "Новые участники сразу могут добавлять задания: да",
+            "1. Иван — 👑 владелец",
+            "2. Мария — ✏️ может добавлять ДЗ",
         )
 
 
@@ -203,18 +204,12 @@ async def test_members_screen_exposes_same_actions(tg, vk, backend):
     tg_screens = await tg.message("/members")
     vk_screens = await vk.message("/members")
 
-    assert actions_of(tg_screens) == {
-        ActionID.GROUP_PERMISSION_TOGGLE,
-        ActionID.GROUP_POLICY_TOGGLE,
-    }
-    assert actions_of(vk_screens) == {
-        ActionID.GROUP_PERMISSION_TOGGLE,
-        ActionID.GROUP_POLICY_TOGGLE,
-    }
+    assert actions_of(tg_screens) == {ActionID.NAV_BACK}
+    assert actions_of(vk_screens) == {ActionID.NAV_BACK}
 
 
 @pytest.mark.anyio
-async def test_members_is_owner_only_in_both_bots(tg, vk, backend):
+async def test_members_screen_open_to_every_member(tg, vk, backend):
     backend.group["is_owner"] = False
     backend.group["can_post"] = False
 
@@ -222,7 +217,36 @@ async def test_members_is_owner_only_in_both_bots(tg, vk, backend):
     vk_members = _last(await vk.message("/members"))
 
     assert tg_members.lines == vk_members.lines
-    contains(tg_members, "только для владельца группы")
+    for screen in (tg_members, vk_members):
+        contains(screen, "Участники группы", "1. Иван — 👑 владелец")
+        assert "только для владельца" not in screen.plain.lower()
+
+
+@pytest.mark.anyio
+async def test_group_settings_owner_only_identical(tg, vk, backend):
+    tg_screens = await tg.callback("grp:settings")
+    vk_screens = await vk.callback("group:settings")
+
+    assert tg_screens[-1].lines == vk_screens[-1].lines
+    contains(tg_screens[-1], "Настройки группы", "Права участников")
+
+    backend.group["is_owner"] = False
+    tg_denied = await tg.callback("grp:settings")
+    vk_denied = await vk.callback("group:settings")
+    assert tg_denied == []
+    assert vk_denied == []
+    assert "владельцу" in _tg_toast(tg)
+    assert "владельцу" in _vk_toast(vk)
+
+
+def _tg_toast(tg) -> str:
+    assert tg.session.answered, "TG не ответил на callback"
+    return tg.session.answered[-1]["text"] or ""
+
+
+def _vk_toast(vk) -> str:
+    assert vk.result is not None, "VK не вернул ответ на callback"
+    return vk.result.get("text") or ""
 
 
 @pytest.mark.anyio

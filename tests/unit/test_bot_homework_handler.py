@@ -1735,7 +1735,7 @@ def _patch_menu(monkeypatch, list_homework_func) -> list[tuple]:
     [
         (BTN_HOMEWORK, "<b>Математика</b>"),
         (BTN_SCHEDULE, "📅"),
-        (BTN_GROUP, "<b>Участники (2):</b>"),
+        (BTN_GROUP, "Участников: 2"),
     ],
 )
 async def test_menu_buttons_reset_fsm_and_open_section(
@@ -1858,7 +1858,7 @@ def _patch_menu(monkeypatch, list_homework) -> list[tuple]:
     [
         (BTN_HOMEWORK, "<b>Математика</b>"),
         (BTN_SCHEDULE, "📅"),
-        (BTN_GROUP, "<b>Участники (2):</b>"),
+        (BTN_GROUP, "Участников: 2"),
     ],
 )
 async def test_menu_buttons_reset_fsm_and_open_section(

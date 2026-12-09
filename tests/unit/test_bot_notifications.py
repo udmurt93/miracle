@@ -288,7 +288,7 @@ async def test_process_due_notifications_sends_and_marks() -> None:
         for row in first["reply_markup"].inline_keyboard
         for button in row
     ]
-    assert callbacks == ["notif:open_list", "notif:open"]
+    assert callbacks == ["notif:open_list"]
 
 
 @pytest.mark.anyio

@@ -72,11 +72,21 @@ TEXT_EXPECTED_HINT = (
 
 # Объединённый экран «👥 Группа» и отдельные настройки (Шаг 19).
 GROUP_SCREEN_HEADER = "👥 <b>Группа</b>"
+GROUP_NAME_FALLBACK = "без названия"
 GROUP_MEMBERS_HEADER_TEMPLATE = "<b>Участники ({count}):</b>"
 GROUP_ROLE_OWNER = "👑 владелец"
 GROUP_ROLE_CAN_POST = "✏️ может добавлять ДЗ"
 GROUP_ROLE_MEMBER = "участник"
 GROUP_SETTINGS_HEADER = "⚙️ <b>Настройки группы</b>"
+GROUP_SETTINGS_PAGE_SIZE = 4
+GROUP_DANGER_ZONE_TEXT = "Опасная зона: выход из группы."
+LEAVE_CONFIRM_TEXT = (
+    "Выйти из группы? Вы больше не будете видеть её задания и расписание."
+)
+LEAVE_OWNER_WARNING = (
+    "Вы владелец. Пока передача владения не поддерживается, после выхода "
+    "группа может остаться без активного владельца."
+)
 GROUP_SETTINGS_HINT = (
     "Право публикации участников и политика для новых участников."
 )
@@ -1107,74 +1117,23 @@ def format_group_qr_caption(status: dict, bot_username: str = "") -> str:
 
 def format_members(
     members: list[dict],
-    posting_policy: str,
-    limit: int = 30,
+    posting_policy: str | None = None,
+    limit: int | None = None,
 ) -> tuple[str, InlineKeyboardMarkup]:
-    """Собрать список участников группы и клавиатуру управления правами.
+    """Информационный состав группы: имена и роли, без управления правами.
 
-    `members` — ответ бэкенда (`MemberOut`): telegram_user_id, full_name,
-    is_owner, can_post. Клавиатура непустая всегда: внизу кнопка смены
-    политики для новых участников. У владельца кнопки нет — его собственное
-    право публикации снять нельзя. Если участников больше `limit`, показываем
-    первых `limit` и подписываем, сколько всего.
+    `posting_policy` и `limit` оставлены в сигнатуре для совместимости со
+    старыми вызовами: экран состава больше не меняет права и показывает всех.
     """
-    total = len(members)
-    shown = max(0, min(total, limit))
+    from bot.keyboards import group_back_keyboard
 
     lines: list[str] = [f"<b>{MEMBER_LIST_HEADER}</b>"]
-    rows: list[list[InlineKeyboardButton]] = []
-
-    for number, member in enumerate(members[:shown], start=1):
-        telegram_user_id = member["telegram_user_id"]
-        # Имя приходит из Telegram, поэтому экранируем его для HTML.
-        display_name = format_member_name(member, escape_html=True)
-        is_owner = bool(member.get("is_owner"))
-
-        line = f"{number}. {display_name}"
-        if is_owner:
-            lines.append(f"{line} (владелец)")
-            continue
-        lines.append(line)
-
-        can_post = bool(member.get("can_post"))
-        marker = "✅" if can_post else "🚫"
-        # В подписи кнопки имя не экранируем: Telegram не разбирает HTML в
-        # тексте инлайн-кнопок, и «&amp;» показался бы пользователю буквально.
-        button_name = _truncate(format_member_name(member), MEMBER_NAME_BUTTON_LIMIT)
-        rows.append(
-            [
-                InlineKeyboardButton(
-                    text=f"{marker} {button_name}",
-                    # callback_data несёт НОВОЕ значение права, а не текущее.
-                    callback_data=f"perm:{telegram_user_id}:{0 if can_post else 1}",
-                )
-            ]
-        )
-
-    if shown < total:
-        lines.append("")
-        lines.append(f"Показаны первые {shown} из {total}")
-
-    if posting_policy == POSTING_POLICY_EVERYONE:
-        policy_text = "Новым участникам: запретить"
-        policy_value = POSTING_POLICY_OWNER_ONLY
-    else:
-        policy_text = "Новым участникам: разрешить добавлять"
-        policy_value = POSTING_POLICY_EVERYONE
-
-    can_add = "да" if posting_policy == POSTING_POLICY_EVERYONE else "нет"
-    lines.append("")
-    lines.append(f"Новые участники сразу могут добавлять задания: {can_add}")
-    rows.append(
-        [
-            InlineKeyboardButton(
-                text=policy_text,
-                callback_data=f"policy:{policy_value}",
-            )
-        ]
-    )
-
-    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
+    if not members:
+        lines.append("В группе пока только вы.")
+    for number, member in enumerate(members, start=1):
+        name = format_member_name(member, escape_html=True)
+        lines.append(f"{number}. {name} — {_member_role_mark(member)}")
+    return "\n".join(lines), group_back_keyboard()
 
 
 def format_member_name(member: dict, *, escape_html: bool = False) -> str:
@@ -1217,57 +1176,75 @@ def format_group_screen(
     status: dict,
     members: list[dict],
     bot_username: str = "",
-    limit: int = 30,
+    limit: int | None = None,
 ) -> tuple[str, InlineKeyboardMarkup]:
-    """Объединённый экран «👥 Группа»: инвайт + состав + кнопки (Шаг 19).
+    """Карточка группы — корневой экран без «Назад» (Шаг 29.3).
 
-    Блок один, чтобы основное действие — пригласить участника — не терялось
-    за списком членов: код, ссылка и политика сверху, состав ниже. Управление
-    правами переехало в `grp:settings`, поэтому здесь только информационные
-    кнопки и выход.
+    Показывает название, роль, число участников, политику и приглашение.
+    Полный состав живёт на отдельном экране `group.members`.
     """
     from bot.keyboards import group_screen_keyboard
 
     link = group_invite_link(status, bot_username)
+    name = (status.get("name") or "").strip() or GROUP_NAME_FALLBACK
+    role = "владелец" if status.get("is_owner") else "участник"
     lines = [
         GROUP_SCREEN_HEADER,
-        f"Код приглашения: <code>{_escape(str(status.get('invite_code', '')))}</code>",
+        f"Название: {_escape(name)}",
+        f"Ваша роль: {role}",
+        f"Участников: {len(members)}",
         f"Политика публикации: {_posting_policy_text(status.get('posting_policy', ''))}",
+        f"Код приглашения: <code>{_escape(str(status.get('invite_code', '')))}</code>",
     ]
     if link:
         lines.append(f"Ссылка-приглашение: {link}")
-
-    total = len(members)
-    shown = max(0, min(total, limit))
-    lines.append("")
-    lines.append(GROUP_MEMBERS_HEADER_TEMPLATE.format(count=total))
-    for number, member in enumerate(members[:shown], start=1):
-        name = format_member_name(member, escape_html=True)
-        lines.append(f"{number}. {name} — {_member_role_mark(member)}")
-    if shown < total:
-        lines.append(f"Показаны первые {shown} из {total}")
 
     return "\n".join(lines), group_screen_keyboard(
         is_owner=bool(status.get("is_owner"))
     )
 
 
+def format_leave_confirmation(status: dict) -> str:
+    """Текст модального подтверждения выхода; владельцу — честное предупреждение."""
+    lines = [LEAVE_CONFIRM_TEXT]
+    if status.get("is_owner"):
+        lines.extend(["", LEAVE_OWNER_WARNING])
+    return "\n".join(lines)
+
+
+def _group_settings_page(
+    members: list[dict], page: int
+) -> tuple[list[dict], int, int, int, int]:
+    """Срез состава для настроек: 4 участника на страницу."""
+    total = len(members)
+    pages = max(1, (total + GROUP_SETTINGS_PAGE_SIZE - 1) // GROUP_SETTINGS_PAGE_SIZE)
+    page = max(0, min(int(page), pages - 1))
+    start = page * GROUP_SETTINGS_PAGE_SIZE
+    end = min(start + GROUP_SETTINGS_PAGE_SIZE, total)
+    return members[start:end], page, pages, start, end
+
+
 def format_group_settings(
     members: list[dict],
     posting_policy: str,
-    limit: int = 30,
-) -> tuple[str, InlineKeyboardMarkup]:
-    """Экран «⚙️ Настройки группы»: права участников и политика (Шаг 19).
+    page: int = 0,
+    limit: int | None = None,
+) -> tuple[str, InlineKeyboardMarkup, int, int]:
+    """Экран «⚙️ Настройки группы»: политика, права по страницам и выход.
 
-    Сделан расширяемым меню: заголовок и описание политики, затем текущее
-    управление публикацией. Состав показываем целиком, чтобы владелец видел
-    эффект выдачи права без прыжков между экранами. Callback-префиксы `sperm:`
-    и `spolicy:` отделены от `/members` (`perm:`/`policy:`), чтобы каждая
-    механика обновляла именно свой экран.
+    Возвращает текст, клавиатуру и фактическую страницу/число страниц, чтобы
+    хендлер мог сохранить позицию после переключения права.
     """
+    page_members, page, pages, start, end = _group_settings_page(members, page)
     total = len(members)
-    shown = max(0, min(total, limit))
     can_add = "да" if posting_policy == POSTING_POLICY_EVERYONE else "нет"
+
+    if pages > 1:
+        members_header = (
+            f"<b>Права участников ({start + 1}–{end} из {total}):</b>"
+        )
+    else:
+        members_header = "<b>Права участников:</b>"
 
     lines = [
         GROUP_SETTINGS_HEADER,
@@ -1276,32 +1253,35 @@ def format_group_settings(
         f"Политика публикации: {_posting_policy_text(posting_policy)}",
         f"Новые участники сразу могут добавлять задания: {can_add}",
         "",
-        GROUP_MEMBERS_HEADER_TEMPLATE.format(count=total),
+        members_header,
     ]
-    rows: list[list[InlineKeyboardButton]] = []
-
-    for number, member in enumerate(members[:shown], start=1):
+    for number, member in enumerate(page_members, start=start + 1):
         name = format_member_name(member, escape_html=True)
         lines.append(f"{number}. {name} — {_member_role_mark(member)}")
+    lines.extend(["", GROUP_DANGER_ZONE_TEXT])
+
+    permission_buttons: list[InlineKeyboardButton] = []
+    for member in page_members:
         if member.get("is_owner"):
             # Право владельца снять нельзя — кнопки для него нет.
             continue
         can_post = bool(member.get("can_post"))
         marker = "✅" if can_post else "🚫"
         button_name = _truncate(format_member_name(member), MEMBER_NAME_BUTTON_LIMIT)
-        rows.append(
-            [
-                InlineKeyboardButton(
-                    text=f"{marker} {button_name}",
-                    callback_data=(
-                        f"sperm:{member['telegram_user_id']}:{0 if can_post else 1}"
-                    ),
-                )
-            ]
+        permission_buttons.append(
+            InlineKeyboardButton(
+                text=f"{marker} {button_name}",
+                callback_data=(
+                    f"sperm:{member['telegram_user_id']}:"
+                    f"{0 if can_post else 1}:{page}"
+                ),
+            )
         )
 
-    if shown < total:
-        lines.append(f"Показаны первые {shown} из {total}")
+    rows: list[list[InlineKeyboardButton]] = [
+        permission_buttons[index : index + 2]
+        for index in range(0, len(permission_buttons), 2)
+    ]
 
     if posting_policy == POSTING_POLICY_EVERYONE:
         policy_text = "Новым участникам: запретить"
@@ -1313,20 +1293,41 @@ def format_group_settings(
         [
             InlineKeyboardButton(
                 text=policy_text,
-                callback_data=f"spolicy:{policy_value}",
+                callback_data=f"spolicy:{policy_value}:{page}",
             )
         ]
     )
     rows.append(
         [
             InlineKeyboardButton(
-                text="◀️ К группе",
+                text="🚪 Выйти из группы",
+                callback_data="grp:leave",
+            )
+        ]
+    )
+    if pages > 1:
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="◀",
+                    callback_data=f"grp:settings:{max(0, page - 1)}",
+                ),
+                InlineKeyboardButton(
+                    text="▶",
+                    callback_data=f"grp:settings:{min(pages - 1, page + 1)}",
+                ),
+            ]
+        )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text="◀️ Назад",
                 callback_data="grp:back",
             )
         ]
     )
 
-    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
+    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows), page, pages
 
 
 def _weekday_name(weekday: object) -> str:

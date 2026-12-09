@@ -146,6 +146,8 @@ async def dispatch_callback(bot, callback) -> dict | None:
         return await start.handle_onboarding_join(bot, callback)
     if command == "group:qr":
         return await groups.handle_group_qr(bot, callback)
+    if command == "group:members":
+        return await members.handle_members_callback(bot, callback)
     if command == "group:settings":
         return await groups.handle_group_settings(bot, callback)
     if command == "group:back":

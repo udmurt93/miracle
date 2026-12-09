@@ -10,11 +10,19 @@ from __future__ import annotations
 import json
 
 from bot_shared.labels import (
+    BTN_BACK,
+    BTN_CANCEL,
     BTN_GROUP,
     BTN_HOMEWORK,
+    BTN_LEAVE_GROUP,
+    BTN_MEMBERS,
     BTN_NOTIFICATIONS,
+    BTN_OPEN_HOMEWORK,
+    BTN_QR,
     BTN_SCHEDULE,
     BTN_SEARCH,
+    BTN_SETTINGS,
+    BTN_YES_LEAVE,
 )
 
 # Тексты нижней клавиатуры — контракт с диспетчером сообщений.
@@ -40,6 +48,8 @@ MAX_INLINE_BUTTONS = 10
 MAX_INLINE_ROWS = 6
 MAX_MEMBER_BUTTONS = 8
 PERMISSION_BUTTONS_PER_ROW = 2
+GROUP_SETTINGS_PAGE_SIZE = 4
+MEMBERS_PAGE_SIZE = 6
 
 
 def _payload(command: str, **extra) -> str:
@@ -105,58 +115,27 @@ def cancel_keyboard() -> dict:
 
 
 def group_screen_keyboard(is_owner: bool) -> dict:
-    """Кнопки экрана группы как в TG: QR, уведомления, настройки, выход."""
+    """Кнопки корневой карточки группы: участники, QR, уведомления, роль."""
     rows = [
-        [callback_button("📱 QR-код приглашения", "group:qr")],
-        [callback_button(BTN_NOTIFICATIONS, "section:notifications")],
+        [callback_button(BTN_MEMBERS, "group:members")],
+        [
+            callback_button(BTN_QR, "group:qr"),
+            callback_button(BTN_NOTIFICATIONS, "section:notifications"),
+        ],
     ]
     if is_owner:
-        rows.append([callback_button("⚙️ Настройки группы", "group:settings")])
-    rows.append([callback_button("🚪 Выйти из группы", "group:leave")])
+        rows.append([callback_button(BTN_SETTINGS, "group:settings")])
+    else:
+        rows.append([callback_button(BTN_LEAVE_GROUP, "group:leave")])
     return keyboard(rows, inline=True)
 
 
-def members_keyboard(members: list[dict], posting_policy: str) -> dict:
-    """Экран `/members`: права участников и политика, как в TG.
-
-    VK ограничивает inline-клавиатуру 10 кнопками и 6 рядами, поэтому права
-    показываем по две в ряд для первых `MAX_MEMBER_BUTTONS` участников.
-    """
-    buttons: list[dict] = []
-    for member in members:
-        if member.get("is_owner"):
-            continue
-        target = _member_platform(member)
-        if target is None:
-            continue
-        platform, user_id = target
-        can_post = bool(member.get("can_post"))
-        marker = "✅" if can_post else "🚫"
-        buttons.append(
-            callback_button(
-                f"{marker} {_member_label(member)}",
-                "members:perm",
-                platform=platform,
-                user_id=user_id,
-                can_post=not can_post,
-            )
-        )
-
-    buttons = buttons[:MAX_MEMBER_BUTTONS]
-    rows = [
-        buttons[index : index + PERMISSION_BUTTONS_PER_ROW]
-        for index in range(0, len(buttons), PERMISSION_BUTTONS_PER_ROW)
-    ]
-
-    if posting_policy == POLICY_EVERYONE:
-        policy_label = "Новым участникам: запретить"
-        policy_value = POLICY_OWNER_ONLY
-    else:
-        policy_label = "Новым участникам: разрешить добавлять"
-        policy_value = POLICY_EVERYONE
-    rows.append(
-        [callback_button(policy_label, "members:policy", policy=policy_value)]
-    )
+def members_keyboard(page: int = 0, pages: int = 1) -> dict:
+    """Информационный состав: только пагинация (если нужна) и «Назад»."""
+    rows: list[list[dict]] = []
+    if pages > 1:
+        rows.append(_nav_row("group:members", page, pages))
+    rows.append([callback_button(BTN_BACK, "group:back")])
     return keyboard(rows, inline=True)
 
 
@@ -164,8 +143,8 @@ def leave_confirmation_keyboard() -> dict:
     return keyboard(
         [
             [
-                callback_button("Да, выйти", "leave:confirm"),
-                callback_button("Отмена", "leave:cancel"),
+                callback_button(BTN_YES_LEAVE, "leave:confirm"),
+                callback_button(BTN_CANCEL, "leave:cancel"),
             ]
         ],
         inline=True,
@@ -181,18 +160,23 @@ def _member_platform(member: dict) -> tuple[str, int] | None:
     return None
 
 
-def settings_keyboard(members: list[dict], posting_policy: str) -> dict:
-    """Экран настроек: права участников и политика для новых.
+def settings_keyboard(
+    members: list[dict], posting_policy: str, page: int = 0
+) -> dict:
+    """Экран настроек: права по 4 на страницу, политика, выход и «Назад».
 
-    В payload кнопки едет платформа цели: владелец VK-группы может управлять
-    и Telegram-, и VK-участниками, поэтому одного id недостаточно.
-
-    VK разрешает не больше 10 кнопок и 6 рядов во inline-клавиатуре, поэтому
-    права показываем для первых `MAX_MEMBER_BUTTONS` участников по две
-    кнопки в ряд: 4 ряда прав + политика + «назад» = ровно 6 рядов.
+    VK разрешает не больше 10 кнопок и 6 рядов: 2 ряда прав + политика +
+    выход + пагинация + «Назад» = максимум 6 рядов и 9 кнопок.
     """
+    pages = max(
+        1, (len(members) + GROUP_SETTINGS_PAGE_SIZE - 1) // GROUP_SETTINGS_PAGE_SIZE
+    )
+    page = max(0, min(page, pages - 1))
+    start = page * GROUP_SETTINGS_PAGE_SIZE
+    page_members = members[start : start + GROUP_SETTINGS_PAGE_SIZE]
+
     buttons: list[dict] = []
-    for member in members:
+    for member in page_members:
         if member.get("is_owner"):
             continue
         target = _member_platform(member)
@@ -201,18 +185,17 @@ def settings_keyboard(members: list[dict], posting_policy: str) -> dict:
         platform, user_id = target
         can_post = bool(member.get("can_post"))
         marker = "✅" if can_post else "🚫"
-        name = _member_label(member)
         buttons.append(
             callback_button(
-                f"{marker} {name}",
+                f"{marker} {_member_label(member)}",
                 "settings:perm",
                 platform=platform,
                 user_id=user_id,
                 can_post=not can_post,
+                page=page,
             )
         )
 
-    buttons = buttons[:MAX_MEMBER_BUTTONS]
     rows = [
         buttons[index : index + PERMISSION_BUTTONS_PER_ROW]
         for index in range(0, len(buttons), PERMISSION_BUTTONS_PER_ROW)
@@ -225,9 +208,19 @@ def settings_keyboard(members: list[dict], posting_policy: str) -> dict:
         policy_label = "Новым участникам: разрешить добавлять"
         policy_value = POLICY_EVERYONE
     rows.append(
-        [callback_button(policy_label, "settings:policy", policy=policy_value)]
+        [
+            callback_button(
+                policy_label,
+                "settings:policy",
+                policy=policy_value,
+                page=page,
+            )
+        ]
     )
-    rows.append([callback_button("◀️ К группе", "group:back")])
+    rows.append([callback_button(BTN_LEAVE_GROUP, "group:leave")])
+    if pages > 1:
+        rows.append(_nav_row("group:settings", page, pages))
+    rows.append([callback_button(BTN_BACK, "group:back")])
     return keyboard(rows, inline=True)
 
 
@@ -987,29 +980,24 @@ def notification_settings_keyboard(settings: dict) -> dict:
                     if enabled
                     else "🔕 Уведомления: Выкл",
                     "notif:toggle",
-                )
-            ],
-            [
+                ),
                 callback_button(
                     "🔴 Просроченные: Вкл"
                     if overdue
                     else "⚪ Просроченные: Выкл",
                     "notif:overdue",
-                )
+                ),
             ],
             [
-                callback_button(
-                    f"⏰ Время: {notify_time}", "notif:time"
-                )
-            ],
-            [day_button(day) for day in NOTIF_DAYS_BEFORE[:3]],
-            [day_button(day) for day in NOTIF_DAYS_BEFORE[3:]],
-            [
+                callback_button(f"⏰ Время: {notify_time}", "notif:time"),
                 callback_button(
                     f"🌍 Пояс: {format_timezone_label(offset)}",
                     "notif:tz",
-                )
+                ),
             ],
+            [day_button(day) for day in NOTIF_DAYS_BEFORE[:3]],
+            [day_button(day) for day in NOTIF_DAYS_BEFORE[3:]],
+            [callback_button(BTN_BACK, "group:back")],
         ],
         inline=True,
     )
@@ -1044,14 +1032,14 @@ def notification_time_keyboard() -> dict:
     rows.append(
         [callback_button("✏️ Ввести вручную", "notif:time_custom")]
     )
-    rows.append([callback_button("◀ Назад", "notif:open")])
+    rows.append([callback_button(BTN_BACK, "notif:open")])
     return keyboard(rows, inline=True)
 
 
 def notification_time_cancel_keyboard() -> dict:
     """Отмена ручного ввода времени."""
     return keyboard(
-        [[callback_button("❌ Отмена", "notif:time")]],
+        [[callback_button(BTN_CANCEL, "notif:time")]],
         inline=True,
     )
 
@@ -1078,17 +1066,18 @@ def notification_timezone_keyboard(page: int = 0) -> dict:
     ]
     if pages > 1:
         rows.append(_nav_row("notif:tz", page, pages))
-    rows.append([callback_button("◀ Назад", "notif:open")])
+    rows.append([callback_button(BTN_BACK, "notif:open")])
     return keyboard(rows, inline=True)
 
 
 def notification_digest_keyboard() -> dict:
-    """Кнопки под сводкой: открыть задания или настройки."""
+    """Под сводкой — только вход в задания; настройки живут в карточке группы."""
     return keyboard(
         [
             [
-                callback_button("📋 Открыть задания", "hw:list", archive=0, page=0),
-                callback_button("🔔 Настройки", "notif:open"),
+                callback_button(
+                    BTN_OPEN_HOMEWORK, "hw:list", archive=0, page=0
+                )
             ]
         ],
         inline=True,

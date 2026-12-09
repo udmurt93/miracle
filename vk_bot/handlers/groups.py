@@ -115,15 +115,24 @@ async def handle_group_settings(bot, callback) -> dict | None:
     status, members = loaded
     if not status.get("is_owner"):
         return {"type": "show_snackbar", "text": formatting.NOT_OWNER_TEXT}
+    try:
+        page = int(callback.payload.get("page") or 0)
+    except (TypeError, ValueError):
+        page = 0
+    text, page, _ = formatting.format_group_settings(
+        members, status.get("posting_policy", ""), page=page
+    )
     await bot.edit(
         callback,
-        formatting.format_group_settings(members, status.get("posting_policy", "")),
-        settings_keyboard(members, status.get("posting_policy", "")),
+        text,
+        settings_keyboard(members, status.get("posting_policy", ""), page),
     )
     return None
 
 
-async def _refresh_settings(bot, callback, toast: str) -> dict | None:
+async def _refresh_settings(
+    bot, callback, toast: str, page: int = 0
+) -> dict | None:
     try:
         loaded = await _load_screen(bot, callback.user_id)
     except (ApiError, httpx.HTTPError) as error:
@@ -133,10 +142,13 @@ async def _refresh_settings(bot, callback, toast: str) -> dict | None:
     status, members = loaded
     if not status.get("is_owner"):
         return {"type": "show_snackbar", "text": formatting.NOT_OWNER_TEXT}
+    text, page, _ = formatting.format_group_settings(
+        members, status.get("posting_policy", ""), page=page
+    )
     await bot.edit(
         callback,
-        formatting.format_group_settings(members, status.get("posting_policy", "")),
-        settings_keyboard(members, status.get("posting_policy", "")),
+        text,
+        settings_keyboard(members, status.get("posting_policy", ""), page),
     )
     return {"type": "show_snackbar", "text": toast}
 
@@ -145,6 +157,10 @@ async def handle_settings_policy(bot, callback) -> dict | None:
     policy = str(callback.payload.get("policy") or "").strip()
     if policy not in ("everyone", "owner_only"):
         return {"type": "show_snackbar", "text": formatting.GENERIC_ERROR_TEXT}
+    try:
+        page = int(callback.payload.get("page") or 0)
+    except (TypeError, ValueError):
+        page = 0
     try:
         await api_client.set_policy(
             callback.user_id,
@@ -162,7 +178,7 @@ async def handle_settings_policy(bot, callback) -> dict | None:
             "type": "show_snackbar",
             "text": formatting.SERVICE_UNAVAILABLE_TEXT,
         }
-    return await _refresh_settings(bot, callback, POLICY_CHANGED_TEXT)
+    return await _refresh_settings(bot, callback, POLICY_CHANGED_TEXT, page=page)
 
 
 async def handle_settings_permission(bot, callback) -> dict | None:
@@ -172,6 +188,10 @@ async def handle_settings_permission(bot, callback) -> dict | None:
     can_post = bool(payload.get("can_post"))
     if target_id is None:
         return {"type": "show_snackbar", "text": formatting.GENERIC_ERROR_TEXT}
+    try:
+        page = int(payload.get("page") or 0)
+    except (TypeError, ValueError):
+        page = 0
     try:
         await api_client.set_member_permission(
             callback.user_id,
@@ -199,7 +219,9 @@ async def handle_settings_permission(bot, callback) -> dict | None:
         except Exception as error:  # noqa: BLE001 — уведомление не критично
             logger.info("Cannot notify VK user %s: %s", target_id, error)
 
-    return await _refresh_settings(bot, callback, PERMISSION_CHANGED_TEXT)
+    return await _refresh_settings(
+        bot, callback, PERMISSION_CHANGED_TEXT, page=page
+    )
 
 
 async def handle_group_leave_prompt(bot, callback) -> dict | None:
@@ -211,7 +233,7 @@ async def handle_group_leave_prompt(bot, callback) -> dict | None:
         return {"type": "show_snackbar", "text": formatting.NOT_IN_GROUP_TEXT}
     await bot.send(
         callback.peer_id,
-        f"Выйти из группы {status.get('invite_code', '')}?",
+        formatting.format_leave_confirmation(status),
         keyboard=leave_confirmation_keyboard(),
     )
     return None
@@ -228,7 +250,7 @@ async def handle_leave_command(bot, message) -> None:
         return
     await bot.send(
         message.peer_id,
-        f"Выйти из группы {status.get('invite_code', '')}?",
+        formatting.format_leave_confirmation(status),
         keyboard=leave_confirmation_keyboard(),
     )
 
@@ -243,15 +265,49 @@ async def handle_leave_confirm(bot, callback) -> dict | None:
             callback, formatting.NOT_IN_GROUP_TEXT, empty_inline_keyboard()
         )
         return None
-    await bot.edit(callback, formatting.LEFT_GROUP_TEXT, empty_inline_keyboard())
-    await bot.send(callback.peer_id, MENU_HIDDEN_TEXT, keyboard=empty_keyboard())
+    await bot.edit(
+        callback,
+        formatting.ONBOARDING_TEXT,
+        onboarding_keyboard(),
+    )
+    # Меню скрываем: кнопки разделов без группы ведут в пустоту до /start.
+    await bot.send(
+        callback.peer_id, MENU_HIDDEN_TEXT, keyboard=empty_keyboard()
+    )
     return None
 
 
 async def handle_leave_cancel(bot, callback) -> dict | None:
-    await bot.edit(
-        callback, formatting.LEAVE_CANCELLED_TEXT, empty_inline_keyboard()
-    )
+    """«Отмена» возвращает на исходный экран: карточку или настройки."""
+    try:
+        loaded = await _load_screen(bot, callback.user_id)
+    except (ApiError, httpx.HTTPError) as error:
+        return {"type": "show_snackbar", "text": _error_text(error)}
+    if loaded is None:
+        await bot.edit(
+            callback,
+            formatting.ONBOARDING_TEXT,
+            onboarding_keyboard(),
+        )
+        return None
+    status, members = loaded
+    if status.get("is_owner"):
+        text, page, _ = formatting.format_group_settings(
+            members, status.get("posting_policy", "")
+        )
+        await bot.edit(
+            callback,
+            text,
+            settings_keyboard(
+                members, status.get("posting_policy", ""), page
+            ),
+        )
+    else:
+        await bot.edit(
+            callback,
+            formatting.format_group_card(status, members, bot.vk_app_id),
+            group_screen_keyboard(bool(status.get("is_owner"))),
+        )
     return None
 
 

@@ -405,106 +405,49 @@ def _member(
     }
 
 
-def test_members_owner_marked_and_has_no_button() -> None:
+def test_members_show_roles_and_back_button() -> None:
     members = [
         _member(1001, "Иван", is_owner=True, can_post=True),
         _member(1002, "Пётр"),
     ]
 
-    text, keyboard = format_members(members, "owner_only")
+    text, keyboard = format_members(members)
 
-    assert "1. Иван (владелец)" in text
-    assert "2. Пётр" in text
-    # У владельца кнопки нет: его право снять нельзя. Остаются кнопка Петра и
-    # кнопка политики.
-    labels = [row[0].text for row in keyboard.inline_keyboard]
-    assert labels == ["🚫 Пётр", "Новым участникам: разрешить добавлять"]
-    assert all("Иван" not in label for label in labels)
+    assert "1. Иван — 👑 владелец" in text
+    assert "2. Пётр — участник" in text
+    assert _buttons(keyboard) == ["grp:back"]
 
 
-def test_members_button_carries_new_permission_value() -> None:
-    members = [
-        _member(1001, "Иван", is_owner=True, can_post=True),
-        _member(1002, "Пётр", can_post=True),
-        _member(1003, "Аня", can_post=False),
-    ]
+def test_members_empty_group_has_placeholder() -> None:
+    text, keyboard = format_members([])
 
-    _, keyboard = format_members(members, "owner_only")
-
-    buttons = {row[0].callback_data: row[0].text for row in keyboard.inline_keyboard}
-    # Кнопка показывает текущее состояние, а callback_data — НОВОЕ значение.
-    assert buttons["perm:1002:0"] == "✅ Пётр"
-    assert buttons["perm:1003:1"] == "🚫 Аня"
+    assert "В группе пока только вы." in text
+    assert _buttons(keyboard) == ["grp:back"]
 
 
 def test_members_missing_name_uses_placeholder() -> None:
     members = [_member(1001, None, is_owner=True)]
 
-    text, keyboard = format_members(members, "owner_only")
+    text, _ = format_members(members)
 
-    assert "1. ID 1001 (владелец)" in text
-    # Владелец без кнопки: в клавиатуре только кнопка политики.
-    assert len(keyboard.inline_keyboard) == 1
+    assert "1. ID 1001 — 👑 владелец" in text
 
 
 def test_members_html_escaped_in_text() -> None:
     members = [_member(1001, "<b>Иван & Co</b>", is_owner=True)]
 
-    text, _ = format_members(members, "owner_only")
+    text, _ = format_members(members)
 
     assert "&lt;b&gt;Иван &amp; Co&lt;/b&gt;" in text
     assert "<b>Иван & Co</b>" not in text
 
 
-def test_members_policy_button_and_line_for_owner_only() -> None:
-    members = [_member(1001, "Иван", is_owner=True, can_post=True)]
+def test_members_can_post_role_mark() -> None:
+    members = [_member(1001, "Иван", can_post=True)]
 
-    text, keyboard = format_members(members, "owner_only")
+    text, _ = format_members(members)
 
-    assert "Новые участники сразу могут добавлять задания: нет" in text
-    policy_button = keyboard.inline_keyboard[-1][0]
-    assert policy_button.text == "Новым участникам: разрешить добавлять"
-    assert policy_button.callback_data == "policy:everyone"
-
-
-def test_members_policy_button_and_line_for_everyone() -> None:
-    members = [_member(1001, "Иван", is_owner=True, can_post=True)]
-
-    text, keyboard = format_members(members, "everyone")
-
-    assert "Новые участники сразу могут добавлять задания: да" in text
-    policy_button = keyboard.inline_keyboard[-1][0]
-    assert policy_button.text == "Новым участникам: запретить"
-    assert policy_button.callback_data == "policy:owner_only"
-
-
-def test_members_limit_truncates_and_shows_counter() -> None:
-    members = [_member(1001, "Иван", is_owner=True, can_post=True)] + [
-        _member(2000 + index, f"Участник {index}") for index in range(1, 5)
-    ]
-
-    text, keyboard = format_members(members, "owner_only", limit=2)
-
-    assert "1. Иван (владелец)" in text
-    assert "2. Участник 1" in text
-    assert "Участник 2" not in text
-    assert "Показаны первые 2 из 5" in text
-    # Показаны владелец и «Участник 1»; кнопка есть только у второго,
-    # плюс кнопка политики.
-    assert len(keyboard.inline_keyboard) == 2
-
-
-def test_members_long_name_truncated_in_button_only() -> None:
-    long_name = "И" * 100
-    members = [_member(1001, "Иван", is_owner=True), _member(1002, long_name)]
-
-    text, keyboard = format_members(members, "owner_only")
-
-    # В тексте имя целиком, в подписи кнопки — обрезано.
-    assert long_name in text
-    button_label = keyboard.inline_keyboard[0][0].text
-    assert button_label.endswith("…")
-    assert len(button_label) <= MEMBER_NAME_BUTTON_LIMIT + 3
+    assert "Иван — ✏️ может добавлять ДЗ" in text
 
 
 # --- расписание ---
@@ -1384,7 +1327,7 @@ def _status(**overrides) -> dict:
     return status
 
 
-def test_group_screen_shows_invite_and_member_roles() -> None:
+def test_group_screen_shows_invite_and_member_count() -> None:
     members = [
         _member(1001, "Иван", is_owner=True, can_post=True),
         _member(1002, "Пётр", can_post=True),
@@ -1393,18 +1336,19 @@ def test_group_screen_shows_invite_and_member_roles() -> None:
 
     text, keyboard = format_group_screen(_status(), members, "miracle_bot")
 
+    assert "Название: без названия" in text
+    assert "Ваша роль: владелец" in text
+    assert "Участников: 3" in text
     assert "Код приглашения: <code>ABC1234</code>" in text
     assert "https://t.me/miracle_bot?start=join_ABC1234" in text
     assert "Политика публикации: публикует только владелец" in text
-    assert "<b>Участники (3):</b>" in text
-    assert "Иван — 👑 владелец" in text
-    assert "Пётр — ✏️ может добавлять ДЗ" in text
-    assert "Аня — участник" in text
+    # Состав — на отдельном экране group.members.
+    assert "Иван" not in text
     assert _buttons(keyboard) == [
+        "grp:members",
         "grp:qr",
         "notif:open",
         "grp:settings",
-        "grp:leave",
     ]
 
 
@@ -1415,7 +1359,12 @@ def test_group_screen_member_has_no_settings_button() -> None:
         _status(is_owner=False, can_post=False), members, "miracle_bot"
     )
 
-    assert _buttons(keyboard) == ["grp:qr", "notif:open", "grp:leave"]
+    assert _buttons(keyboard) == [
+        "grp:members",
+        "grp:qr",
+        "notif:open",
+        "grp:leave",
+    ]
 
 
 def test_group_settings_lists_permissions_and_policy() -> None:
@@ -1425,15 +1374,18 @@ def test_group_settings_lists_permissions_and_policy() -> None:
         _member(1003, "Аня", can_post=True),
     ]
 
-    text, keyboard = format_group_settings(members, "owner_only")
+    text, keyboard, page, pages = format_group_settings(members, "owner_only")
 
     assert "⚙️ <b>Настройки группы</b>" in text
     assert "Новые участники сразу могут добавлять задания: нет" in text
     assert "Пётр — участник" in text
+    assert page == 0
+    assert pages == 1
     assert _buttons(keyboard) == [
-        "sperm:1002:1",
-        "sperm:1003:0",
-        "spolicy:everyone",
+        "sperm:1002:1:0",
+        "sperm:1003:0:0",
+        "spolicy:everyone:0",
+        "grp:leave",
         "grp:back",
     ]
 
@@ -1762,7 +1714,7 @@ def test_format_member_name_escapes_html_when_asked() -> None:
     assert result == "&lt;b&gt;Иван &amp; Co&lt;/b&gt; (@iv&amp;an)"
 
 
-def test_group_screen_shows_first_name_and_username() -> None:
+def test_members_screen_shows_first_name_and_username() -> None:
     members = [
         {
             "telegram_user_id": 1001,
@@ -1782,13 +1734,13 @@ def test_group_screen_shows_first_name_and_username() -> None:
         },
     ]
 
-    text, _ = format_group_screen(_status(), members, "miracle_bot")
+    text, _ = format_members(members)
 
     assert "1. Иван (@ivan) — 👑 владелец" in text
     assert "2. @petr — участник" in text
 
 
-def test_members_button_uses_username_and_truncates() -> None:
+def test_members_screen_has_only_back_button() -> None:
     members = [
         _member(1001, "Иван", is_owner=True),
         {
@@ -1801,8 +1753,7 @@ def test_members_button_uses_username_and_truncates() -> None:
         },
     ]
 
-    _, keyboard = format_members(members, "owner_only")
+    _, keyboard = format_members(members)
 
-    label = keyboard.inline_keyboard[0][0].text
-    assert label.startswith("🚫 Оченьдлинноеимя")
-    assert label.endswith("…")
+    # Управления правами на информационном экране нет — только «Назад».
+    assert _buttons(keyboard) == ["grp:back"]

@@ -1,8 +1,9 @@
-"""`/members` в VK: состав и управление правами (как в TG).
+"""Экран состава группы `group.members` в VK (Шаг 29.3).
 
-Экран отдельный от карточки `/group`: команда доступна только владельцу,
-показывает список участников и кнопки выдачи права публикации. Карточка
-группы остаётся информационной.
+Состав доступен любому участнику: имена, роли и право добавлять ДЗ. Менять
+права здесь нельзя — это делает владелец в `group.settings`. VK показывает
+по 6 участников на страницу, чтобы уложиться в лимит 10 кнопок / 6 рядов.
+Старые callback `members:perm`/`members:policy` остаются рабочими.
 """
 
 from __future__ import annotations
@@ -18,8 +19,8 @@ from vk_bot.keyboards import members_keyboard, onboarding_keyboard
 
 logger = logging.getLogger("miracle.vk_bot.members")
 
-NOT_IN_GROUP_TEXT = "Вы ещё не в группе."
-OWNER_ONLY_TEXT = "Эта команда только для владельца группы."
+NOT_IN_GROUP_TEXT = "Вы не в группе. Создайте её или присоединитесь по коду."
+OWNER_ONLY_TEXT = "Доступно только владельцу группы."
 POLICY_CHANGED_TEXT = "Политика обновлена"
 PERMISSION_CHANGED_TEXT = "Право обновлено"
 
@@ -34,39 +35,27 @@ def _error_text(error: Exception) -> str:
     return formatting.SERVICE_UNAVAILABLE_TEXT
 
 
-async def _load_members(user_id: int) -> tuple[str, dict] | None:
-    """Текст экрана и клавиатура; None — пользователя нет в группе."""
+async def _load_members(
+    user_id: int, page: int = 0
+) -> tuple[str, dict, int, int] | None:
+    """Текст, клавиатура, страница и число страниц; None — нет группы."""
     status = await api_client.get_my_group(user_id, platform="vk")
     if status is None:
         return None
-    if not status.get("is_owner"):
-        raise ApiError(403, "Only the group owner can do this")
-
     members = await api_client.list_members(user_id, platform="vk")
     if members is None:
         return None
-    text = formatting.format_members_screen(
-        members, status.get("posting_policy", "")
-    )
-    return text, members_keyboard(members, status.get("posting_policy", ""))
+    text, page, pages = formatting.format_members_screen(members, page=page)
+    return text, members_keyboard(page, pages), page, pages
 
 
 async def handle_members(bot, message) -> None:
-    """Показать управление участниками (только владельцу)."""
+    """`/members` — алиас `group.members`."""
     try:
         rendered = await _load_members(message.user_id)
-    except ApiError as error:
-        if error.status_code == 403:
-            await bot.send(message.peer_id, OWNER_ONLY_TEXT)
-            return
+    except (ApiError, httpx.HTTPError) as error:
         logger.warning("VK /members failed: %s", error)
         await bot.send_main_menu(message.peer_id, _error_text(error))
-        return
-    except httpx.HTTPError as error:
-        logger.warning("Backend unavailable on VK /members: %s", error)
-        await bot.send_main_menu(
-            message.peer_id, formatting.SERVICE_UNAVAILABLE_TEXT
-        )
         return
 
     if rendered is None:
@@ -77,29 +66,41 @@ async def handle_members(bot, message) -> None:
         )
         return
 
-    text, keyboard = rendered
+    text, keyboard, _, _ = rendered
     await bot.send(message.peer_id, text, keyboard=keyboard)
 
 
-async def _refresh(bot, callback, toast: str) -> dict | None:
+async def handle_members_callback(bot, callback) -> dict | None:
+    """Открыть состав из карточки группы."""
     try:
-        rendered = await _load_members(callback.user_id)
-    except ApiError as error:
-        if error.status_code == 403:
-            return {"type": "show_snackbar", "text": OWNER_ONLY_TEXT}
-        logger.warning("VK /members refresh failed: %s", error)
+        page = int(callback.payload.get("page") or 0)
+    except (TypeError, ValueError):
+        page = 0
+    try:
+        rendered = await _load_members(callback.user_id, page=page)
+    except (ApiError, httpx.HTTPError) as error:
         return {"type": "show_snackbar", "text": _error_text(error)}
-    except httpx.HTTPError as error:
-        logger.warning("Backend unavailable on VK /members refresh: %s", error)
-        return {
-            "type": "show_snackbar",
-            "text": formatting.SERVICE_UNAVAILABLE_TEXT,
-        }
 
     if rendered is None:
         return {"type": "show_snackbar", "text": NOT_IN_GROUP_TEXT}
 
-    text, keyboard = rendered
+    text, keyboard, _, _ = rendered
+    await bot.edit(callback, text, keyboard)
+    return None
+
+
+async def _refresh(
+    bot, callback, toast: str, page: int = 0
+) -> dict | None:
+    try:
+        rendered = await _load_members(callback.user_id, page=page)
+    except (ApiError, httpx.HTTPError) as error:
+        return {"type": "show_snackbar", "text": _error_text(error)}
+
+    if rendered is None:
+        return {"type": "show_snackbar", "text": NOT_IN_GROUP_TEXT}
+
+    text, keyboard, _, _ = rendered
     await bot.edit(callback, text, keyboard)
     return {"type": "show_snackbar", "text": toast}
 
@@ -170,6 +171,7 @@ async def handle_members_policy(bot, callback) -> dict | None:
 
 __all__ = [
     "handle_members",
+    "handle_members_callback",
     "handle_members_permission",
     "handle_members_policy",
 ]

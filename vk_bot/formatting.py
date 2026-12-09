@@ -10,8 +10,10 @@ from __future__ import annotations
 from datetime import date, datetime, timedelta
 
 from vk_bot.keyboards import (
+    GROUP_SETTINGS_PAGE_SIZE,
     HOMEWORK_PAGE_SIZE,
     MAX_MEMBER_BUTTONS,
+    MEMBERS_PAGE_SIZE,
     NOTIF_DAY_LABELS,
     NOTIF_DAYS_BEFORE,
     POLICY_EVERYONE,
@@ -28,6 +30,16 @@ MEMBER_LIST_HEADER = "Участники группы"
 ROLE_OWNER = "👑 владелец"
 ROLE_CAN_POST = "✏️ может добавлять ДЗ"
 ROLE_MEMBER = "участник"
+
+GROUP_SETTINGS_HINT = "Право публикации участников и политика для новых участников."
+GROUP_DANGER_ZONE_TEXT = "Опасная зона: выход из группы."
+LEAVE_CONFIRM_TEXT = (
+    "Выйти из группы? Вы больше не будете видеть её задания и расписание."
+)
+LEAVE_OWNER_WARNING = (
+    "Вы владелец. Пока передача владения не поддерживается, после выхода "
+    "группа может остаться без активного владельца."
+)
 
 NOT_IN_GROUP_TEXT = "Вы не в группе."
 ONBOARDING_TEXT = "У вас ещё нет группы. Создайте свою или войдите по коду."
@@ -122,82 +134,93 @@ def format_group_card(
     status: dict,
     members: list[dict],
     vk_app_id: int | None = None,
-    limit: int = 30,
+    limit: int | None = None,
 ) -> str:
-    """Карточка `/group`: приглашение, политика и состав с ролями (как в TG)."""
+    """Карточка группы: название, роль, число участников, политика и инвайт."""
     link = invite_link(status, vk_app_id)
+    role = "владелец" if status.get("is_owner") else "участник"
 
     lines = [
         GROUP_CARD_HEADER,
-        f"Код приглашения: {status.get('invite_code', '')}",
+        f"Название: {group_name(status)}",
+        f"Ваша роль: {role}",
+        f"Участников: {len(members)}",
         f"Политика публикации: {posting_policy_text(status.get('posting_policy', ''))}",
+        f"Код приглашения: {status.get('invite_code', '')}",
     ]
     if link:
         lines.append(f"Ссылка-приглашение: {link}")
+    return "\n".join(lines)
 
-    total = len(members)
-    shown = max(0, min(total, limit))
-    lines.append("")
-    lines.append(MEMBERS_HEADER_TEMPLATE.format(count=total))
-    for number, member in enumerate(members[:shown], start=1):
-        lines.append(f"{number}. {member_name(member)} — {member_role(member)}")
-    if shown < total:
-        lines.append(f"Показаны первые {shown} из {total}")
+
+def format_leave_confirmation(status: dict) -> str:
+    """Текст подтверждения выхода; владельцу — предупреждение о владении."""
+    lines = [LEAVE_CONFIRM_TEXT]
+    if status.get("is_owner"):
+        lines.extend(["", LEAVE_OWNER_WARNING])
     return "\n".join(lines)
 
 
 def format_members_screen(
     members: list[dict],
-    posting_policy: str,
-    limit: int = 30,
-) -> str:
-    """Экран `/members`: состав и политика для новых (как в TG)."""
+    page: int = 0,
+    limit: int | None = None,
+) -> tuple[str, int, int]:
+    """Информационный состав группы: имя и роль, без управления правами.
+
+    VK показывает по 6 участников на страницу; возвращает фактическую
+    страницу и число страниц для клавиатуры.
+    """
     total = len(members)
-    shown = max(0, min(total, limit))
+    pages = max(1, (total + MEMBERS_PAGE_SIZE - 1) // MEMBERS_PAGE_SIZE)
+    page = max(0, min(int(page), pages - 1))
+    start = page * MEMBERS_PAGE_SIZE
+    values = members[start : start + MEMBERS_PAGE_SIZE]
 
     lines: list[str] = [MEMBER_LIST_HEADER]
-    for number, member in enumerate(members[:shown], start=1):
-        line = f"{number}. {member_name(member)}"
-        if member.get("is_owner"):
-            lines.append(f"{line} (владелец)")
-            continue
-        lines.append(line)
-
-    if shown < total:
-        lines.append("")
-        lines.append(f"Показаны первые {shown} из {total}")
-
-    can_add = "да" if posting_policy == POLICY_EVERYONE else "нет"
-    lines.append("")
-    lines.append(f"Новые участники сразу могут добавлять задания: {can_add}")
-    return "\n".join(lines)
+    if not members:
+        lines.append("В группе пока только вы.")
+    for number, member in enumerate(values, start=start + 1):
+        lines.append(f"{number}. {member_name(member)} — {member_role(member)}")
+    if pages > 1:
+        lines.extend(["", f"Страница {page + 1} из {pages}"])
+    return "\n".join(lines), page, pages
 
 
 def format_group_settings(
     members: list[dict],
     posting_policy: str,
-    limit: int = MAX_MEMBER_BUTTONS,
-) -> str:
+    page: int = 0,
+    limit: int | None = None,
+) -> tuple[str, int, int]:
+    """Настройки группы: политика, права по 4 участника на страницу, выход."""
     total = len(members)
-    shown = max(0, min(total, limit))
+    pages = max(
+        1, (total + GROUP_SETTINGS_PAGE_SIZE - 1) // GROUP_SETTINGS_PAGE_SIZE
+    )
+    page = max(0, min(int(page), pages - 1))
+    start = page * GROUP_SETTINGS_PAGE_SIZE
+    values = members[start : start + GROUP_SETTINGS_PAGE_SIZE]
     can_add = "да" if posting_policy == POLICY_EVERYONE else "нет"
+
+    if pages > 1:
+        members_header = f"Права участников ({start + 1}–{min(start + GROUP_SETTINGS_PAGE_SIZE, total)} из {total}):"
+    else:
+        members_header = "Права участников:"
+
     lines = [
         "⚙️ Настройки группы",
-        "Право публикации участников и политика для новых участников.",
+        GROUP_SETTINGS_HINT,
         "",
         f"Политика публикации: {posting_policy_text(posting_policy)}",
         f"Новые участники сразу могут добавлять задания: {can_add}",
         "",
-        MEMBERS_HEADER_TEMPLATE.format(count=total),
+        members_header,
     ]
-    for number, member in enumerate(members[:shown], start=1):
+    for number, member in enumerate(values, start=start + 1):
         lines.append(f"{number}. {member_name(member)} — {member_role(member)}")
-    if shown < total:
-        lines.append(
-            f"Показаны первые {shown} из {total}: VK ограничивает число "
-            "кнопок управления."
-        )
-    return "\n".join(lines)
+    lines.extend(["", GROUP_DANGER_ZONE_TEXT])
+    return "\n".join(lines), page, pages
 
 
 def format_qr_caption(status: dict, vk_app_id: int | None = None) -> str:

@@ -55,17 +55,18 @@ def test_member_role():
     assert formatting.member_role({}) == formatting.ROLE_MEMBER
 
 
-def test_group_card_contains_code_policy_and_members():
+def test_group_card_contains_code_policy_and_member_count():
     text = formatting.format_group_card(STATUS, MEMBERS, vk_app_id=777)
 
     assert text.startswith("👥 Группа")
-    assert "11А" not in text
+    assert "Название: 11А" in text
+    assert "Ваша роль: владелец" in text
+    assert "Участников: 2" in text
     assert "ABC1234" in text
     assert "https://vk.com/app777#join_ABC1234" in text
     assert "публикует только владелец" in text
-    assert "Участники (2):" in text
-    assert "1. Иван — 👑 владелец" in text
-    assert "2. Пётр (@petr) — участник" in text
+    # Состав — на отдельном экране group.members.
+    assert "Иван" not in text
     assert "<b>" not in text and "<a " not in text
 
 
@@ -79,13 +80,15 @@ def test_group_status_has_no_members_or_name():
     assert "Участники" not in text
 
 
-def test_members_screen_shows_list_and_policy():
-    text = formatting.format_members_screen(MEMBERS, "everyone")
+def test_members_screen_shows_roles_and_pagination():
+    text, page, pages = formatting.format_members_screen(MEMBERS)
 
     assert "Участники группы" in text
-    assert "1. Иван (владелец)" in text
-    assert "2. Пётр (@petr)" in text
-    assert "Новые участники сразу могут добавлять задания: да" in text
+    assert "1. Иван — 👑 владелец" in text
+    assert "2. Пётр (@petr) — участник" in text
+    assert page == 0
+    assert pages == 1
+    assert "Права" not in text
 
 
 def test_group_card_without_name_uses_fallback():
@@ -93,27 +96,31 @@ def test_group_card_without_name_uses_fallback():
     assert formatting.group_name(status) == formatting.GROUP_NAME_FALLBACK
 
 
-def test_group_card_truncates_long_member_list():
+def test_group_card_shows_member_count_without_list():
     members = [{"vk_user_id": number} for number in range(1, 41)]
-    text = formatting.format_group_card(STATUS, members, limit=5)
+    text = formatting.format_group_card(STATUS, members)
 
-    assert text.count("VK #") == 5
-    assert "Показаны первые 5 из 40" in text
+    assert "Участников: 40" in text
+    assert "VK #" not in text
 
 
 def test_group_settings_shows_policy_and_permissions():
-    text = formatting.format_group_settings(MEMBERS, "everyone")
+    text, page, pages = formatting.format_group_settings(MEMBERS, "everyone")
 
     assert "публиковать могут все участники" in text
     assert "Новые участники сразу могут добавлять задания: да" in text
+    assert page == 0
+    assert pages == 1
 
 
-def test_group_settings_truncates_permission_list():
+def test_group_settings_paginates_permission_list():
     members = [{"vk_user_id": number} for number in range(1, 21)]
-    text = formatting.format_group_settings(members, "owner_only")
+    text, page, pages = formatting.format_group_settings(members, "owner_only")
 
-    assert text.count("VK #") == formatting.MAX_MEMBER_BUTTONS
-    assert "Показаны первые 8 из 20" in text
+    assert text.count("VK #") == formatting.GROUP_SETTINGS_PAGE_SIZE
+    assert "Права участников (1–4 из 20):" in text
+    assert page == 0
+    assert pages == 5
 
 
 def test_qr_caption_contains_code_and_vk_link():

@@ -79,15 +79,16 @@ async def test_group_shows_invite_and_members_with_owner_buttons(
     assert "ABC1234" in last["text"]
     assert "https://t.me/miracle_bot?start=join_ABC1234" in last["text"]
     assert "Политика публикации" in last["text"]
-    assert "<b>Участники (2):</b>" in last["text"]
-    assert "Иван — 👑 владелец" in last["text"]
-    assert "Пётр — участник" in last["text"]
-    # Настройки — только у владельца, выход есть у всех.
+    assert "Название: без названия" in last["text"]
+    assert "Ваша роль: владелец" in last["text"]
+    assert "Участников: 2" in last["text"]
+    # Состав — на отдельном экране, на карточке только счётчик.
+    assert "Иван — 👑 владелец" not in last["text"]
     assert _callbacks(last["reply_markup"]) == [
+        "grp:members",
         "grp:qr",
         "notif:open",
         "grp:settings",
-        "grp:leave",
     ]
 
 
@@ -106,12 +107,11 @@ async def test_group_screen_for_member_has_no_settings_button(
     await feed_message(dp, bot, "/group", 3003)
 
     assert _callbacks(session_fake.sent[-1]["reply_markup"]) == [
+        "grp:members",
         "grp:qr",
         "notif:open",
         "grp:leave",
     ]
-    # Право публикации у Петра не выдано — он обычный участник.
-    assert "Пётр — участник" in session_fake.sent[-1]["text"]
 
 
 @pytest.mark.anyio
@@ -132,8 +132,9 @@ async def test_group_settings_owner_sees_permissions_and_policy(
     assert "⚙️ <b>Настройки группы</b>" in edit["text"]
     assert "право публикации" in edit["text"].lower()
     assert _callbacks(edit["reply_markup"]) == [
-        "sperm:3003:1",
-        "spolicy:everyone",
+        "sperm:3003:1:0",
+        "spolicy:everyone:0",
+        "grp:leave",
         "grp:back",
     ]
     assert session_fake.answered[-1]["text"] is None
@@ -201,7 +202,7 @@ async def test_group_settings_permission_toggle_refreshes_screen(
 
     assert granted == [(3002, 3003, True)]
     # Экран настроек перерисован, кнопка теперь снимает право.
-    assert "sperm:3003:0" in _callbacks(session_fake.edits[-1]["reply_markup"])
+    assert "sperm:3003:0:0" in _callbacks(session_fake.edits[-1]["reply_markup"])
     assert "grp:back" in _callbacks(session_fake.edits[-1]["reply_markup"])
 
 
@@ -220,12 +221,12 @@ async def test_group_settings_back_returns_group_screen(
     await feed_callback(dp, bot, "grp:back", 3002)
 
     edit = session_fake.edits[-1]
-    assert "<b>Участники (2):</b>" in edit["text"]
+    assert "Участников: 2" in edit["text"]
     assert _callbacks(edit["reply_markup"]) == [
+        "grp:members",
         "grp:qr",
         "notif:open",
         "grp:settings",
-        "grp:leave",
     ]
 
 

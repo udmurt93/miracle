@@ -277,7 +277,9 @@ async def test_vk_owner_manages_policy_and_member_rights(
 
 
 @pytest.mark.anyio
-async def test_non_owner_cannot_manage_members(session_factory, monkeypatch):
+async def test_non_owner_sees_members_but_cannot_manage(
+    session_factory, monkeypatch
+):
     vk = FakeVk()
     bot = build_bot(vk)
 
@@ -293,8 +295,19 @@ async def test_non_owner_cannot_manage_members(session_factory, monkeypatch):
         assert joined.status_code == 200
 
         await bot.handle_message(user_message("/members", user_id=8202))
+        await bot.handle_callback(user_callback("group:settings", user_id=8202))
 
-    assert vk.sent[-1]["text"] == "Эта команда только для владельца группы."
+    # Состав открыт всем, а настройки — только владельцу.
+    assert "Участники группы" in vk.sent[-1]["text"]
+    commands = [
+        json.loads(button["action"]["payload"])["command"]
+        for row in vk.sent[-1]["keyboard"]["buttons"]
+        for button in row
+    ]
+    assert commands == ["group:back"]
+    answer = vk.answers[-1]["event_data"]
+    assert answer["type"] == "show_snackbar"
+    assert "владельцу" in answer["text"]
 
 
 @pytest.mark.anyio
@@ -315,8 +328,13 @@ async def test_vk_user_leaves_group_after_confirmation(session_factory, monkeypa
             await client.get("/groups/me", params={"vk_user_id": VK_USER})
         ).status_code == 404
 
-    assert vk.sent[-1]["keyboard"]["buttons"] == []
-    assert "Вы вышли из группы" in vk.edits[-1]["text"]
+    assert "нет группы" in vk.edits[-1]["text"]
+    commands = [
+        json.loads(button["action"]["payload"])["command"]
+        for row in vk.edits[-1]["keyboard"]["buttons"]
+        for button in row
+    ]
+    assert commands == ["onboarding:create", "onboarding:join"]
 
 
 @pytest.mark.anyio
