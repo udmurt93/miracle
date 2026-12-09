@@ -9,7 +9,14 @@ FSM-состояния, затем медиа-шаги (фото/файлы), з
 from __future__ import annotations
 
 from vk_bot import formatting, media
-from vk_bot.handlers import groups, homework, notifications, schedule, start
+from vk_bot.handlers import (
+    groups,
+    homework,
+    members,
+    notifications,
+    schedule,
+    start,
+)
 from vk_bot.keyboards import (
     BTN_ADD_HOMEWORK,
     BTN_GROUP,
@@ -54,12 +61,11 @@ async def dispatch_message(bot, message) -> None:
         args = text[len("/join") :].strip()
         await start.handle_join_command(bot, message, args)
         return
-    if lowered in ("/group", "/members"):
-        await (
-            groups.handle_members(bot, message)
-            if lowered == "/members"
-            else groups.handle_group(bot, message)
-        )
+    if lowered == "/group":
+        await groups.handle_group(bot, message)
+        return
+    if lowered == "/members":
+        await members.handle_members(bot, message)
         return
     if lowered == "/leave":
         await groups.handle_leave_command(bot, message)
@@ -85,7 +91,9 @@ async def dispatch_message(bot, message) -> None:
         return
 
     # Кнопки нижнего меню сбрасывают FSM — как в Telegram-боте.
-    if text in MAIN_MENU_BUTTONS:
+    # «Добавить ДЗ» и «Уведомления» скрыты из меню, но старые клавиатуры
+    # в чатах продолжают работать.
+    if text in MAIN_MENU_BUTTONS or text in (BTN_ADD_HOMEWORK, BTN_NOTIFICATIONS):
         bot.fsm.clear(message.user_id)
         if text == BTN_GROUP:
             await groups.handle_group(bot, message)
@@ -103,9 +111,6 @@ async def dispatch_message(bot, message) -> None:
 
     # Активный FSM: любой не-командный текст — ввод текущего шага.
     state = bot.fsm.get_state(message.user_id)
-    if state == start.STATE_GROUP_NAME:
-        await start.handle_group_name(bot, message)
-        return
     if state == start.STATE_INVITE_CODE:
         await start.handle_invite_code(bot, message)
         return
@@ -153,8 +158,6 @@ async def dispatch_callback(bot, callback) -> dict | None:
         return await start.handle_onboarding_join(bot, callback)
     if command == "group:qr":
         return await groups.handle_group_qr(bot, callback)
-    if command == "group:regen":
-        return await groups.handle_group_regenerate(bot, callback)
     if command == "group:settings":
         return await groups.handle_group_settings(bot, callback)
     if command == "group:back":
@@ -169,6 +172,10 @@ async def dispatch_callback(bot, callback) -> dict | None:
         return await groups.handle_settings_policy(bot, callback)
     if command == "settings:perm":
         return await groups.handle_settings_permission(bot, callback)
+    if command == "members:policy":
+        return await members.handle_members_policy(bot, callback)
+    if command == "members:perm":
+        return await members.handle_members_permission(bot, callback)
 
     if command.startswith(("hw:", "add:")):
         return await homework.handle_callback(bot, callback)

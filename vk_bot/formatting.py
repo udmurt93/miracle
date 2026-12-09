@@ -25,6 +25,7 @@ from vk_bot.keyboards import (
 GROUP_CARD_HEADER = "👥 Группа"
 GROUP_NAME_FALLBACK = "без названия"
 MEMBERS_HEADER_TEMPLATE = "Участники ({count}):"
+MEMBER_LIST_HEADER = "Участники группы"
 
 ROLE_OWNER = "👑 владелец"
 ROLE_CAN_POST = "✏️ может добавлять ДЗ"
@@ -43,9 +44,6 @@ HELP_TEXT = (
     "• /cancel или «Отмена» — сбросить текущее действие\n\n"
     "Задания и расписание подключаются в следующем обновлении."
 )
-GROUP_NAME_PROMPT = (
-    "Как назвать группу? Пришлите название одним сообщением."
-)
 INVITE_CODE_PROMPT = (
     "Пришлите код приглашения одним сообщением или отправьте /cancel."
 )
@@ -55,6 +53,7 @@ SERVICE_UNAVAILABLE_TEXT = "Сервис временно недоступен, 
 GENERIC_ERROR_TEXT = "Что-то пошло не так. Попробуйте позже."
 LEAVE_CANCELLED_TEXT = "Выход отменён."
 LEFT_GROUP_TEXT = "Вы вышли из группы."
+PERMISSION_GRANTED_TEXT = "Владелец разрешил вам добавлять задания"
 
 
 def posting_policy_text(policy: str) -> str:
@@ -102,22 +101,37 @@ def invite_link(status: dict, vk_app_id: int | None) -> str:
     ).strip()
 
 
+def format_group_status(status: dict, vk_app_id: int | None = None) -> str:
+    """`/start`: статус группы без отдельного имени и состава (как в TG)."""
+    role = "владелец" if status.get("is_owner") else "участник"
+    can_post = "да" if status.get("can_post") else "нет"
+    link = invite_link(status, vk_app_id)
+
+    lines = [
+        "Ваша группа",
+        f"Код приглашения: {status.get('invite_code', '')}",
+        f"Ваша роль: {role}",
+        f"Политика публикации: {posting_policy_text(status.get('posting_policy', ''))}",
+        f"Можете публиковать ДЗ: {can_post}",
+    ]
+    if link:
+        lines.append(f"Ссылка-приглашение: {link}")
+    return "\n".join(lines)
+
+
 def format_group_card(
     status: dict,
     members: list[dict],
     vk_app_id: int | None = None,
     limit: int = 30,
 ) -> str:
-    role = "владелец" if status.get("is_owner") else "участник"
-    can_post = "да" if status.get("can_post") else "нет"
+    """Карточка `/group`: приглашение, политика и состав с ролями (как в TG)."""
     link = invite_link(status, vk_app_id)
 
     lines = [
-        f"{GROUP_CARD_HEADER}: {group_name(status)}",
+        GROUP_CARD_HEADER,
         f"Код приглашения: {status.get('invite_code', '')}",
         f"Политика публикации: {posting_policy_text(status.get('posting_policy', ''))}",
-        f"Ваша роль: {role}",
-        f"Можете публиковать ДЗ: {can_post}",
     ]
     if link:
         lines.append(f"Ссылка-приглашение: {link}")
@@ -130,6 +144,33 @@ def format_group_card(
         lines.append(f"{number}. {member_name(member)} — {member_role(member)}")
     if shown < total:
         lines.append(f"Показаны первые {shown} из {total}")
+    return "\n".join(lines)
+
+
+def format_members_screen(
+    members: list[dict],
+    posting_policy: str,
+    limit: int = 30,
+) -> str:
+    """Экран `/members`: состав и политика для новых (как в TG)."""
+    total = len(members)
+    shown = max(0, min(total, limit))
+
+    lines: list[str] = [MEMBER_LIST_HEADER]
+    for number, member in enumerate(members[:shown], start=1):
+        line = f"{number}. {member_name(member)}"
+        if member.get("is_owner"):
+            lines.append(f"{line} (владелец)")
+            continue
+        lines.append(line)
+
+    if shown < total:
+        lines.append("")
+        lines.append(f"Показаны первые {shown} из {total}")
+
+    can_add = "да" if posting_policy == POLICY_EVERYONE else "нет"
+    lines.append("")
+    lines.append(f"Новые участники сразу могут добавлять задания: {can_add}")
     return "\n".join(lines)
 
 
@@ -899,7 +940,6 @@ def split_text(text: str, limit: int = 4000) -> list[str]:
 __all__ = [
     "CANCELLED_TEXT",
     "GENERIC_ERROR_TEXT",
-    "GROUP_NAME_PROMPT",
     "HELP_TEXT",
     "INVITE_CODE_PROMPT",
     "LEFT_GROUP_TEXT",

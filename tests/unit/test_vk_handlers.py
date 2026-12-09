@@ -227,27 +227,25 @@ async def test_start_payload_command_starts_bot(fake_bot, backend):
 
 
 @pytest.mark.anyio
-async def test_start_with_group_shows_card(fake_bot, backend):
+async def test_start_with_group_shows_status_and_menu(fake_bot, backend):
     await dispatch_message(fake_bot, message("/start"))
 
-    assert "11А" in fake_bot.sent[0]["text"]
+    assert fake_bot.sent[0]["text"].startswith("Ваша группа")
+    assert "11А" not in fake_bot.sent[0]["text"]
     assert "ABC1234" in fake_bot.sent[0]["text"]
     assert fake_bot.menus
 
 
 @pytest.mark.anyio
-async def test_create_group_flow_reads_name_from_next_message(fake_bot, backend):
+async def test_create_group_creates_without_name_prompt(fake_bot, backend):
     calls, _ = backend
 
     await dispatch_callback(fake_bot, callback("onboarding:create"))
-    assert fake_bot.fsm.get_state(100) == "waiting_for_group_name"
-    assert "название" in fake_bot.edits[-1]["text"].casefold()
 
-    await dispatch_message(fake_bot, message("  11А  "))
-
-    assert calls["create_group"] == [(100, "11А", "vk")]
+    assert calls["create_group"] == [(100, None, "vk")]
     assert fake_bot.fsm.get_state(100) is None
-    assert "11А" in fake_bot.sent[-1]["text"]
+    assert fake_bot.edits[-1]["text"].startswith("Ваша группа")
+    assert fake_bot.menus
 
 
 @pytest.mark.anyio
@@ -301,8 +299,58 @@ async def test_help_and_cancel(fake_bot, backend):
 async def test_lower_menu_group_button_shows_card(fake_bot, backend):
     await dispatch_message(fake_bot, message(BTN_GROUP))
 
-    assert "11А" in fake_bot.sent[-1]["text"]
+    assert "Участники (3):" in fake_bot.sent[-1]["text"]
     assert fake_bot.sent[-1]["keyboard"]["inline"] is True
+
+
+@pytest.mark.anyio
+async def test_members_command_opens_separate_management_screen(fake_bot, backend):
+    await dispatch_message(fake_bot, message("/members"))
+
+    text = fake_bot.sent[-1]["text"]
+    assert "Участники группы" in text
+    assert "Код приглашения" not in text
+    commands = [
+        json.loads(button["action"]["payload"])["command"]
+        for row in fake_bot.sent[-1]["keyboard"]["buttons"]
+        for button in row
+    ]
+    assert "members:perm" in commands
+    assert "members:policy" in commands
+
+
+@pytest.mark.anyio
+async def test_permission_grant_notifies_vk_member(fake_bot, backend):
+    await dispatch_callback(
+        fake_bot,
+        callback(
+            "settings:perm",
+            payload={"platform": "vk", "user_id": 2002, "can_post": True},
+        ),
+    )
+
+    notifications = [
+        item
+        for item in fake_bot.sent
+        if item["text"] == "Владелец разрешил вам добавлять задания"
+    ]
+    assert notifications[-1]["peer_id"] == 2002
+
+
+@pytest.mark.anyio
+async def test_permission_grant_does_not_notify_telegram_member(fake_bot, backend):
+    await dispatch_callback(
+        fake_bot,
+        callback(
+            "settings:perm",
+            payload={"platform": "tg", "user_id": 3003, "can_post": True},
+        ),
+    )
+
+    assert all(
+        item["text"] != "Владелец разрешил вам добавлять задания"
+        for item in fake_bot.sent
+    )
 
 
 @pytest.mark.anyio
@@ -316,30 +364,13 @@ async def test_group_qr_uploads_png_and_sends_attachment(fake_bot, backend):
 
 
 @pytest.mark.anyio
-async def test_owner_regenerates_invite_code(fake_bot, backend):
-    calls, state = backend
-    state["status"] = {**STATUS, "invite_code": "NEWCODE"}
+async def test_regen_callback_is_not_supported(fake_bot, backend):
+    calls, _ = backend
 
     result = await dispatch_callback(fake_bot, callback("group:regen"))
 
-    assert calls["regenerate_invite_code"] == [(100, "vk")]
-    assert result["type"] == "show_snackbar"
-    assert "NEWCODE" in fake_bot.edits[-1]["text"]
-
-
-@pytest.mark.anyio
-async def test_member_cannot_regenerate_invite_code(
-    fake_bot, backend, monkeypatch
-):
-    async def forbidden(*args, **kwargs):
-        raise api_client.ApiError(403, "owner only")
-
-    monkeypatch.setattr(api_client, "regenerate_invite_code", forbidden)
-
-    result = await dispatch_callback(fake_bot, callback("group:regen"))
-
-    assert result["type"] == "show_snackbar"
-    assert "владельцу" in result["text"]
+    assert result is None
+    assert calls["regenerate_invite_code"] == []
     assert fake_bot.edits == []
 
 

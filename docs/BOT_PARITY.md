@@ -1,6 +1,6 @@
 # Контракт паритета Telegram-бота и VK-бота
 
-Статус: Шаг 28.2. Эталон — Telegram-бот (`bot/`). VK-бот (`vk_bot/`) обязан
+Статус: Шаг 28.3. Эталон — Telegram-бот (`bot/`). VK-бот (`vk_bot/`) обязан
 повторять его пользовательские сценарии; различия допустимы только там, где
 их диктует транспорт VK.
 
@@ -33,7 +33,9 @@
 `homework.back`, `homework.add`, `homework.draft.confirm`,
 `homework.draft.clarify`, `homework.draft.cancel`,
 `homework.draft.duplicate_skip`, `homework.draft.scope`, `menu:<подпись>`
-для кнопок нижнего меню и `app:open` для кнопки Mini App. Поэтому `toggle:<id>`
+для кнопок нижнего меню, `app:open` для кнопки Mini App, `group.qr`,
+`group.settings`, `group.leave`, `notifications.open`, `members.permission`
+и `members.policy` для групповых экранов. Поэтому `toggle:<id>`
 в TG и `{"command":"hw:toggle"}` в VK — одно действие, а разные подписи
 (`📎 Файлы (1)` / `📎 Вложения (1/5)`) сводятся по префиксу иконки.
 
@@ -57,19 +59,18 @@
 |---|----------|----------------------|--------------------------|-------|
 | 1 | `/start` в группе: код, роль, политика, меню | `start.py` | `start.py` | `test_start_*` |
 | 2 | Главное меню: Задания / Расписание / Поиск / Группа | `menu.py` | `__init__.py`, `keyboards` | `test_main_menu_*` |
-| 3 | Список ДЗ: предмет, описание, срок, вложения, личное | `homework.py` `/list` | `homework.py` `handle_homework` | `test_homework_list_*` |
-| 4 | Карточка ДЗ: те же поля + отметка/файлы/правка/удаление | `homework.py`, `formatting` | `homework.py` `_show_card` | `test_homework_item_*` |
-| 5 | Расписание на сегодня: пары дня | `schedule.py` `/schedule` | `schedule.py` `handle_schedule` | `test_schedule_today_*` |
-| 6 | Поиск по заданиям | `homework.py` `/search` | `homework.py` `handle_search` | `test_search_*` |
-| 7 | Ошибка API (5xx) на списке ДЗ | `homework.py` `_handle_api_error` | `homework.py` `_api_error_text` | `test_api_error_*` |
-| 8 | Приём ДЗ свободным текстом: предпросмотр, дубликат, уточнение, подтверждение, отмена и вложение | `homework.py` `handle_homework_text`, `_start_draft`, `_confirm_draft` | `homework.py` `handle_free_text`, `_start_draft`, `_handle_draft_callback` | `test_free_text_*` |
+| 3 | Карточка `/group`: код, политика, состав с ролями | `groups.py` | `groups.py` | `test_group_screen_*` |
+| 4 | `/members`: состав, права и политика (только владелец) | `members.py` | `members.py` | `test_members_*` |
+| 5 | Список ДЗ: предмет, описание, срок, вложения, личное | `homework.py` `/list` | `homework.py` `handle_homework` | `test_homework_list_*` |
+| 6 | Карточка ДЗ: те же поля + отметка/файлы/правка/удаление | `homework.py`, `formatting` | `homework.py` `_show_card` | `test_homework_item_*` |
+| 7 | Расписание на сегодня: пары дня | `schedule.py` `/schedule` | `schedule.py` `handle_schedule` | `test_schedule_today_*` |
+| 8 | Поиск по заданиям | `homework.py` `/search` | `homework.py` `handle_search` | `test_search_*` |
+| 9 | Ошибка API (5xx) на списке ДЗ | `homework.py` `_handle_api_error` | `homework.py` `_api_error_text` | `test_api_error_*` |
+| 10 | Приём ДЗ свободным текстом: предпросмотр, дубликат, уточнение, подтверждение, отмена и вложение | `homework.py` `handle_homework_text`, `_start_draft`, `_confirm_draft` | `homework.py` `handle_free_text`, `_start_draft`, `_handle_draft_callback` | `test_free_text_*` |
 
-Вне стенда Шага 28.2, но обязаны паритетно работать (следующие шаги):
+Вне стенда Шага 28.3, но обязаны паритетно работать (следующие шаги):
 
 - онбординг без группы: создать группу / войти по коду (`start.py`);
-- участники и права: `/members`, настройки публикации (`members.py`,
-  `groups.py` / `groups.py`);
-- группа: `/group`, QR-код приглашения, выход (`groups.py` / `groups.py`);
 - уведомления: `/notifications`, дни, время, часовой пояс, дайджест
   (`notifications.py` / `notifications.py`);
 - правка/удаление ДЗ (`homework.py` / `homework.py`);
@@ -100,25 +101,27 @@
 
 | Расхождение | Причина | Куда чинить |
 |---|---|---|
-| `/start`: текст карточки группы | VK показывает `👥 Группа: <имя>` и список участников, TG — `Ваша группа` без участников | шаг 28.x, `vk_bot/formatting.format_group_card` |
-| Главное меню: состав кнопок | VK добавляет `➕ Добавить ДЗ` и `🔔 Уведомления`, которых нет в TG-меню | шаг 28.x, `vk_bot/keyboards.main_keyboard` |
 | Список ДЗ: текст экрана | VK добавляет строку `Область: …`, режет по 4 задания и пишет `N. Предмет: …`; TG группирует по предметам | шаг 28.x, `vk_bot/formatting.format_homework_list` |
 | Список ДЗ: отметка выполнения | TG отмечает выполнение кнопкой прямо в списке, VK открывает карточку | шаг 28.x, `vk_bot/handlers/homework._show_list` |
 | Карточка ДЗ: текст | В TG отдельного экрана карточки нет (поля в списке/меню правки), в VK — отдельный экран | шаг 28.x, согласовать экран карточки в TG |
 | Расписание: текст дня | VK пишет `Расписание на 09.12 (среда)`, строку области и время/кабинет/преподавателя; TG — дату, источник и только предметы | шаг 28.x, `vk_bot/formatting.format_schedule_day` |
 | Поиск: текст экрана | VK: `🔍 Поиск: <запрос>` + строка области, TG: `Найдено по запросу «…»` | шаг 28.x, `vk_bot/formatting.format_search_results` |
 
+Шаг 28.3 закрыл расхождения `/start`, главного меню, карточки группы и
+участников: их текст и действия сравниваются без `xfail`.
+
 ## VK-only возможности (убрать, если не согласованы отдельно)
 
-Перечислены в постановке Шага 28.1. Пока production-код не меняется — они
-зафиксированы здесь и учитываются как допустимый шум в `actions`:
+Перечислены в постановке Шага 28.1. Запрос имени группы и перегенерация кода
+приглашения удалены в Шаге 28.3. Остаются до Шага 28.6:
 
 - команда `/today` (алиас расписания);
 - команда `/import` (импорт расписания без команды TG);
 - команда `/add` (ручное добавление ДЗ, в TG — свободный текст);
-- фильтр области ДЗ `all / group / personal` в списке;
-- запрос имени группы при создании (TG создаёт группу без ввода имени);
-- перегенерация кода приглашения (в TG её нет).
+- фильтр области ДЗ `all / group / personal` в списке.
+
+Эти команды не выводятся в главном меню VK: там те же четыре раздела, что
+в TG.
 
 ## Запуск
 

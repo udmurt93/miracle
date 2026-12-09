@@ -21,11 +21,9 @@ BTN_APP = "📱 Приложение"
 MAIN_MENU_BUTTONS = frozenset(
     {
         BTN_HOMEWORK,
-        BTN_ADD_HOMEWORK,
         BTN_SCHEDULE,
         BTN_SEARCH,
         BTN_GROUP,
-        BTN_NOTIFICATIONS,
     }
 )
 
@@ -72,11 +70,10 @@ def keyboard(rows: list[list[dict]], *, inline: bool = False) -> dict:
 
 
 def main_keyboard(vk_app_id: int | None = None) -> dict:
-    """Нижнее меню: разделы бота и (если задан) запуск Mini App."""
+    """Нижнее меню: те же четыре раздела, что в Telegram-боте."""
     rows = [
-        [text_button(BTN_HOMEWORK), text_button(BTN_ADD_HOMEWORK)],
-        [text_button(BTN_SCHEDULE), text_button(BTN_SEARCH)],
-        [text_button(BTN_GROUP), text_button(BTN_NOTIFICATIONS)],
+        [text_button(BTN_HOMEWORK), text_button(BTN_SCHEDULE)],
+        [text_button(BTN_SEARCH), text_button(BTN_GROUP)],
     ]
     if vk_app_id:
         rows.append([open_app_button(vk_app_id)])
@@ -106,17 +103,58 @@ def cancel_keyboard() -> dict:
 
 
 def group_screen_keyboard(is_owner: bool) -> dict:
-    """Кнопки экрана группы: QR, новый код (владельцу), уведомления, настройки, выход."""
-    invite_row = [callback_button("📱 QR-код приглашения", "group:qr")]
-    if is_owner:
-        invite_row.append(callback_button("🔄 Новый код", "group:regen"))
+    """Кнопки экрана группы как в TG: QR, уведомления, настройки, выход."""
     rows = [
-        invite_row,
+        [callback_button("📱 QR-код приглашения", "group:qr")],
         [callback_button(BTN_NOTIFICATIONS, "section:notifications")],
     ]
     if is_owner:
         rows.append([callback_button("⚙️ Настройки группы", "group:settings")])
     rows.append([callback_button("🚪 Выйти из группы", "group:leave")])
+    return keyboard(rows, inline=True)
+
+
+def members_keyboard(members: list[dict], posting_policy: str) -> dict:
+    """Экран `/members`: права участников и политика, как в TG.
+
+    VK ограничивает inline-клавиатуру 10 кнопками и 6 рядами, поэтому права
+    показываем по две в ряд для первых `MAX_MEMBER_BUTTONS` участников.
+    """
+    buttons: list[dict] = []
+    for member in members:
+        if member.get("is_owner"):
+            continue
+        target = _member_platform(member)
+        if target is None:
+            continue
+        platform, user_id = target
+        can_post = bool(member.get("can_post"))
+        marker = "✅" if can_post else "🚫"
+        buttons.append(
+            callback_button(
+                f"{marker} {_member_label(member)}",
+                "members:perm",
+                platform=platform,
+                user_id=user_id,
+                can_post=not can_post,
+            )
+        )
+
+    buttons = buttons[:MAX_MEMBER_BUTTONS]
+    rows = [
+        buttons[index : index + PERMISSION_BUTTONS_PER_ROW]
+        for index in range(0, len(buttons), PERMISSION_BUTTONS_PER_ROW)
+    ]
+
+    if posting_policy == POLICY_EVERYONE:
+        policy_label = "Новым участникам: запретить"
+        policy_value = POLICY_OWNER_ONLY
+    else:
+        policy_label = "Новым участникам: разрешить добавлять"
+        policy_value = POLICY_EVERYONE
+    rows.append(
+        [callback_button(policy_label, "members:policy", policy=policy_value)]
+    )
     return keyboard(rows, inline=True)
 
 

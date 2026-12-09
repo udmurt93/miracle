@@ -36,7 +36,7 @@ GROUP = {
     "id": 1,
     "name": "11А",
     "invite_code": "ABC123",
-    "invite_link": "",
+    "invite_link": "https://t.me/miracle_bot?start=join_ABC123",
     "is_owner": True,
     "can_post": True,
     "posting_policy": "everyone",
@@ -47,8 +47,20 @@ GROUP = {
 }
 
 MEMBERS = [
-    {"first_name": "Иван", "is_owner": True, "can_post": True},
-    {"first_name": "Мария", "is_owner": False, "can_post": True},
+    {
+        "telegram_user_id": 100,
+        "vk_user_id": 100,
+        "first_name": "Иван",
+        "is_owner": True,
+        "can_post": True,
+    },
+    {
+        "telegram_user_id": 101,
+        "vk_user_id": 101,
+        "first_name": "Мария",
+        "is_owner": False,
+        "can_post": True,
+    },
 ]
 
 HOMEWORK_ITEMS = [
@@ -178,6 +190,12 @@ _TG_CALLBACK_ACTIONS = (
     ("sched_view:", "schedule.view"),
     ("sched_cfg", "schedule.settings"),
     ("search:cancel", "search.cancel"),
+    ("grp:qr", "group.qr"),
+    ("grp:settings", "group.settings"),
+    ("grp:leave", "group.leave"),
+    ("notif:open", "notifications.open"),
+    ("perm:", "members.permission"),
+    ("policy:", "members.policy"),
 )
 
 _VK_COMMAND_ACTIONS = {
@@ -199,6 +217,15 @@ _VK_COMMAND_ACTIONS = {
     "sched:view": "schedule.view",
     "sched:scope": "schedule.scope",
     "sched:page": "schedule.page",
+    "group:qr": "group.qr",
+    "group:settings": "group.settings",
+    "group:leave": "group.leave",
+    "group:back": "group.back",
+    "section:notifications": "notifications.open",
+    "members:perm": "members.permission",
+    "members:policy": "members.policy",
+    "settings:perm": "members.permission",
+    "settings:policy": "members.policy",
 }
 
 
@@ -339,6 +366,8 @@ class FakeBackend:
 
     async def get_my_group(self, user_id, *, platform="telegram", **kwargs):
         self._enter("get_my_group", platform=platform)
+        if self.group is None:
+            return None
         return dict(self.group)
 
     async def list_members(self, user_id, *, platform="telegram", **kwargs):
@@ -477,6 +506,38 @@ class FakeBackend:
         self._enter("toggle_completion", platform=platform, homework_id=homework_id)
         return {"id": homework_id, "completed": True}
 
+    async def set_member_permission(
+        self,
+        requester_id,
+        target_id,
+        can_post,
+        *,
+        platform="telegram",
+        target_platform=None,
+        **kwargs,
+    ):
+        self._enter(
+            "set_member_permission",
+            platform=platform,
+            target_platform=target_platform,
+            target_id=target_id,
+            can_post=can_post,
+        )
+        for member in self.members:
+            member_id = member.get(
+                "vk_user_id"
+                if (target_platform or platform) == "vk"
+                else "telegram_user_id"
+            )
+            if member_id == target_id:
+                member["can_post"] = can_post
+        return {"ok": True}
+
+    async def set_policy(self, user_id, policy, *, platform="telegram", **kwargs):
+        self._enter("set_policy", platform=platform, policy=policy)
+        self.group["posting_policy"] = policy
+        return dict(self.group)
+
     async def list_schedule(self, user_id, scope="effective", *, platform="telegram", **kwargs):
         self._enter("list_schedule", platform=platform, scope=scope)
         return [dict(entry) for entry in self.entries]
@@ -493,6 +554,8 @@ class FakeBackend:
             "save_homework",
             "search_homework",
             "toggle_completion",
+            "set_member_permission",
+            "set_policy",
             "list_schedule",
         ):
             monkeypatch.setattr(api_client, name, getattr(self, name))

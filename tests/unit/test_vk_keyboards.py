@@ -20,11 +20,9 @@ def test_main_keyboard_has_sections_and_no_app_without_id():
     labels = [action["label"] for action in actions]
     assert labels == [
         keyboards.BTN_HOMEWORK,
-        keyboards.BTN_ADD_HOMEWORK,
         keyboards.BTN_SCHEDULE,
         keyboards.BTN_SEARCH,
         keyboards.BTN_GROUP,
-        keyboards.BTN_NOTIFICATIONS,
     ]
     assert all(action["type"] == "text" for action in actions)
 
@@ -74,6 +72,7 @@ def test_group_screen_keyboard_owner_has_settings():
     assert "group:settings" not in member_commands
     assert "group:qr" in owner_commands
     assert "group:leave" in owner_commands
+    assert "group:regen" not in owner_commands
 
 
 def test_settings_keyboard_encodes_target_platform():

@@ -92,13 +92,6 @@ async def test_start_shows_same_group_facts(tg, vk, backend):
     has_actions(vk_screens, {"menu:" + value.casefold() for value in SECTIONS})
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "VK /start показывает карточку «👥 Группа: <имя>» со списком участников, "
-        "TG — «Ваша группа» без участников"
-    ),
-)
 @pytest.mark.anyio
 async def test_start_screen_text_identical(tg, vk, backend):
     tg_group = screen_with(await tg.message("/start"), "ABC123")
@@ -125,22 +118,119 @@ async def test_main_menu_sections_open_same_section(tg, vk, backend):
         contains(screen, "математика", "параграф 12", "физика")
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "VK-меню добавляет «➕ Добавить ДЗ» и «🔔 Уведомления», которых нет "
-        "в нижнем меню TG"
-    ),
-)
 @pytest.mark.anyio
 async def test_main_menu_buttons_identical(tg, vk, backend):
     tg_buttons = {b for s in await tg.message("/start") for b in s.buttons}
     vk_buttons = {b for s in await vk.message("/start") for b in s.buttons}
 
     assert tg_buttons == vk_buttons
+    assert tg_buttons == SECTIONS
 
 
-# --- 3. Список ДЗ -----------------------------------------------------------
+# --- 3. Карточка группы и участники -----------------------------------------
+
+GROUP_SCREEN_ACTIONS = {
+    "group.qr",
+    "notifications.open",
+    "group.settings",
+    "group.leave",
+}
+
+
+@pytest.mark.anyio
+async def test_group_screen_facts_identical(tg, vk, backend):
+    tg_group = screen_with(await tg.message("/group"), "ABC123")
+    vk_group = screen_with(await vk.message("/group"), "ABC123")
+
+    assert tg_group.lines == vk_group.lines
+    for screen in (tg_group, vk_group):
+        contains(
+            screen,
+            "Код приглашения: ABC123",
+            "публиковать могут все участники",
+            "Участники (2):",
+            "Иван — 👑 владелец",
+            "Мария — ✏️ может добавлять ДЗ",
+        )
+
+
+@pytest.mark.anyio
+async def test_group_screen_exposes_same_actions(tg, vk, backend):
+    tg_screens = await tg.message("/group")
+    vk_screens = await vk.message("/group")
+
+    assert actions_of(tg_screens) == GROUP_SCREEN_ACTIONS
+    assert actions_of(vk_screens) == GROUP_SCREEN_ACTIONS
+
+
+@pytest.mark.anyio
+async def test_members_screen_text_identical(tg, vk, backend):
+    tg_members = _last(await tg.message("/members"))
+    vk_members = _last(await vk.message("/members"))
+
+    assert tg_members.lines == vk_members.lines
+    for screen in (tg_members, vk_members):
+        contains(
+            screen,
+            "Участники группы",
+            "1. Иван (владелец)",
+            "2. Мария",
+            "Новые участники сразу могут добавлять задания: да",
+        )
+
+
+@pytest.mark.anyio
+async def test_members_screen_exposes_same_actions(tg, vk, backend):
+    tg_screens = await tg.message("/members")
+    vk_screens = await vk.message("/members")
+
+    assert actions_of(tg_screens) == {"members.permission", "members.policy"}
+    assert actions_of(vk_screens) == {"members.permission", "members.policy"}
+
+
+@pytest.mark.anyio
+async def test_members_is_owner_only_in_both_bots(tg, vk, backend):
+    backend.group["is_owner"] = False
+    backend.group["can_post"] = False
+
+    tg_members = _last(await tg.message("/members"))
+    vk_members = _last(await vk.message("/members"))
+
+    assert tg_members.lines == vk_members.lines
+    contains(tg_members, "только для владельца группы")
+
+
+@pytest.mark.anyio
+async def test_outside_group_has_no_group_controls(tg, vk, backend):
+    backend.group = None
+
+    for transport in (tg, vk):
+        screens = await transport.message("/group")
+        assert actions_of(screens) & GROUP_SCREEN_ACTIONS == set()
+        _last(screens)  # бот что-то показал вместо пустоты
+        assert all("QR" not in button for screen in screens for button in screen.buttons)
+
+
+@pytest.mark.anyio
+async def test_granting_permission_notifies_member(vk, backend):
+    backend.members[1]["can_post"] = False
+
+    screens = await vk.callback(
+        "members:perm", platform="vk", user_id=101, can_post=True
+    )
+
+    assert any(
+        screen.plain == "Владелец разрешил вам добавлять задания"
+        for screen in screens
+    )
+    permission_calls = [
+        kwargs for name, kwargs in backend.calls if name == "set_member_permission"
+    ]
+    assert permission_calls[-1]["can_post"] is True
+    assert permission_calls[-1]["target_id"] == 101
+
+
+# --- 5. Список ДЗ -----------------------------------------------------------
 
 
 @pytest.mark.anyio
@@ -187,7 +277,7 @@ async def test_homework_list_exposes_toggle_inline(tg, vk, backend):
     assert "homework.toggle" in vk_list.actions
 
 
-# --- 4. Карточка ДЗ ---------------------------------------------------------
+# --- 6. Карточка ДЗ ---------------------------------------------------------
 
 
 @pytest.mark.anyio
@@ -217,7 +307,7 @@ async def test_homework_item_screen_text_identical(tg, vk, backend):
     assert tg_card.lines == vk_card.lines
 
 
-# --- 5. Расписание ----------------------------------------------------------
+# --- 7. Расписание ----------------------------------------------------------
 
 
 @pytest.mark.anyio
@@ -248,7 +338,7 @@ async def test_schedule_day_text_identical(tg, vk, backend):
     assert tg_screen.lines == vk_screen.lines
 
 
-# --- 6. Поиск ---------------------------------------------------------------
+# --- 8. Поиск ---------------------------------------------------------------
 
 
 @pytest.mark.anyio
@@ -275,7 +365,7 @@ async def test_search_screen_text_identical(tg, vk, backend):
     assert tg_screen.lines == vk_screen.lines
 
 
-# --- 7. Ошибка API ----------------------------------------------------------
+# --- 9. Ошибка API ----------------------------------------------------------
 
 
 @pytest.mark.anyio
@@ -289,7 +379,7 @@ async def test_api_error_text_identical(tg, vk, backend):
     assert "сервис временно недоступен" in tg_screen.plain.casefold()
 
 
-# --- 8. Приём ДЗ свободным текстом ------------------------------------------
+# --- 10. Приём ДЗ свободным текстом ------------------------------------------
 
 
 @pytest.mark.anyio

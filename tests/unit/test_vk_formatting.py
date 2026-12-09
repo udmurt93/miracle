@@ -55,10 +55,11 @@ def test_member_role():
     assert formatting.member_role({}) == formatting.ROLE_MEMBER
 
 
-def test_group_card_contains_name_code_policy_and_members():
+def test_group_card_contains_code_policy_and_members():
     text = formatting.format_group_card(STATUS, MEMBERS, vk_app_id=777)
 
-    assert "11А" in text
+    assert text.startswith("👥 Группа")
+    assert "11А" not in text
     assert "ABC1234" in text
     assert "https://vk.com/app777#join_ABC1234" in text
     assert "публикует только владелец" in text
@@ -66,6 +67,25 @@ def test_group_card_contains_name_code_policy_and_members():
     assert "1. Иван — 👑 владелец" in text
     assert "2. Пётр (@petr) — участник" in text
     assert "<b>" not in text and "<a " not in text
+
+
+def test_group_status_has_no_members_or_name():
+    text = formatting.format_group_status(STATUS, vk_app_id=777)
+
+    assert text.startswith("Ваша группа")
+    assert "11А" not in text
+    assert "ABC1234" in text
+    assert "https://vk.com/app777#join_ABC1234" in text
+    assert "Участники" not in text
+
+
+def test_members_screen_shows_list_and_policy():
+    text = formatting.format_members_screen(MEMBERS, "everyone")
+
+    assert "Участники группы" in text
+    assert "1. Иван (владелец)" in text
+    assert "2. Пётр (@petr)" in text
+    assert "Новые участники сразу могут добавлять задания: да" in text
 
 
 def test_group_card_without_name_uses_fallback():

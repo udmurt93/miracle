@@ -200,9 +200,10 @@ async def test_vk_user_joins_telegram_group_by_code(session_factory, monkeypatch
         assert VK_USER in member_ids
 
     card = vk.sent[-2]
-    assert "11А" in card["text"]
+    assert card["text"].startswith("Ваша группа")
     assert code in card["text"]
-    assert "Ваня (@vanya)" in card["text"]
+    assert "Ваня (@vanya)" not in card["text"]
+    assert "Ваша роль: участник" in card["text"]
 
 
 @pytest.mark.anyio
@@ -213,13 +214,12 @@ async def test_vk_create_group_flow_and_qr(session_factory, monkeypatch):
     async with backend_client(session_factory, monkeypatch) as client:
         await bot.handle_message(user_message("/start"))
         await bot.handle_callback(user_callback("onboarding:create"))
-        await bot.handle_message(user_message("11Б"))
 
         status = await client.get(
             "/groups/me", params={"vk_user_id": VK_USER}
         )
         assert status.status_code == 200
-        assert status.json()["name"] == "11Б"
+        assert status.json()["name"] is None
         code = status.json()["invite_code"]
 
         await bot.handle_callback(user_callback("group:qr"))
@@ -261,15 +261,6 @@ async def test_vk_owner_manages_policy_and_member_rights(
             )
         )
 
-        await bot.handle_callback(user_callback("group:regen"))
-        new_code = (
-            await client.get("/groups/me", params={"vk_user_id": VK_USER})
-        ).json()["invite_code"]
-        old_code_join = await client.post(
-            "/groups/join",
-            json={"vk_user_id": 8202, "invite_code": code},
-        )
-
         status = (
             await client.get("/groups/me", params={"vk_user_id": VK_USER})
         ).json()
@@ -282,15 +273,10 @@ async def test_vk_owner_manages_policy_and_member_rights(
     assert status["posting_policy"] == "everyone"
     target = next(m for m in members if m["telegram_user_id"] == TG_USER)
     assert target["can_post"] is True
-    assert new_code != code
-    assert old_code_join.status_code == 404
-    assert vk.answers[-1]["event_data"]["text"] == "Код приглашения обновлён"
 
 
 @pytest.mark.anyio
-async def test_non_owner_cannot_regenerate_invite_code(
-    session_factory, monkeypatch
-):
+async def test_non_owner_cannot_manage_members(session_factory, monkeypatch):
     vk = FakeVk()
     bot = build_bot(vk)
 
@@ -305,15 +291,9 @@ async def test_non_owner_cannot_regenerate_invite_code(
         )
         assert joined.status_code == 200
 
-        await bot.handle_callback(user_callback("group:regen", user_id=8202))
+        await bot.handle_message(user_message("/members", user_id=8202))
 
-        current = (
-            await client.get("/groups/me", params={"vk_user_id": VK_USER})
-        ).json()["invite_code"]
-
-    assert current == code
-    assert vk.answers[-1]["event_data"]["type"] == "show_snackbar"
-    assert "владельцу" in vk.answers[-1]["event_data"]["text"]
+    assert vk.sent[-1]["text"] == "Эта команда только для владельца группы."
 
 
 @pytest.mark.anyio

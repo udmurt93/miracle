@@ -16,6 +16,7 @@ from vk_bot.keyboards import (
     empty_keyboard,
     group_screen_keyboard,
     leave_confirmation_keyboard,
+    onboarding_keyboard,
     settings_keyboard,
 )
 
@@ -23,7 +24,6 @@ logger = logging.getLogger("miracle.vk_bot.groups")
 
 POLICY_CHANGED_TEXT = "Политика обновлена"
 PERMISSION_CHANGED_TEXT = "Право обновлено"
-CODE_REGENERATED_TEXT = "Код приглашения обновлён"
 MENU_HIDDEN_TEXT = (
     "Вы вышли из группы. Кнопки меню скрыты — /start начнёт заново."
 )
@@ -71,7 +71,7 @@ async def _send_group_screen(bot, peer_id: int, user_id: int) -> bool:
         await bot.send(
             peer_id,
             formatting.NOT_IN_GROUP_TEXT,
-            keyboard=group_screen_keyboard(False),
+            keyboard=onboarding_keyboard(),
         )
         return False
     status, members = loaded
@@ -89,11 +89,6 @@ async def handle_group(bot, message) -> None:
     await _send_group_screen(bot, message.peer_id, message.user_id)
 
 
-async def handle_members(bot, message) -> None:
-    """`/members` — тот же состав, что на карточке группы."""
-    await _send_group_screen(bot, message.peer_id, message.user_id)
-
-
 async def handle_group_back(bot, callback) -> dict | None:
     try:
         loaded = await _load_screen(bot, callback.user_id)
@@ -108,39 +103,6 @@ async def handle_group_back(bot, callback) -> dict | None:
         group_screen_keyboard(bool(status.get("is_owner"))),
     )
     return None
-
-
-async def handle_group_regenerate(bot, callback) -> dict | None:
-    """Владелец выпускает новый инвайт-код; карточка перерисовывается."""
-    try:
-        await api_client.regenerate_invite_code(callback.user_id, platform="vk")
-    except ApiError as error:
-        if error.status_code == 403:
-            return {"type": "show_snackbar", "text": formatting.NOT_OWNER_TEXT}
-        if error.status_code == 404:
-            return {"type": "show_snackbar", "text": formatting.NOT_IN_GROUP_TEXT}
-        logger.warning("VK regenerate invite code failed: %s", error)
-        return {"type": "show_snackbar", "text": _error_text(error)}
-    except httpx.HTTPError as error:
-        logger.warning("Backend unavailable on VK regenerate: %s", error)
-        return {
-            "type": "show_snackbar",
-            "text": formatting.SERVICE_UNAVAILABLE_TEXT,
-        }
-
-    try:
-        loaded = await _load_screen(bot, callback.user_id)
-    except (ApiError, httpx.HTTPError) as error:
-        return {"type": "show_snackbar", "text": _error_text(error)}
-    if loaded is None:
-        return {"type": "show_snackbar", "text": formatting.NOT_IN_GROUP_TEXT}
-    status, members = loaded
-    await bot.edit(
-        callback,
-        formatting.format_group_card(status, members, bot.vk_app_id),
-        group_screen_keyboard(bool(status.get("is_owner"))),
-    )
-    return {"type": "show_snackbar", "text": CODE_REGENERATED_TEXT}
 
 
 async def handle_group_settings(bot, callback) -> dict | None:
@@ -229,6 +191,14 @@ async def handle_settings_permission(bot, callback) -> dict | None:
             "type": "show_snackbar",
             "text": formatting.SERVICE_UNAVAILABLE_TEXT,
         }
+
+    if can_post and target_platform == "vk":
+        # TG уведомляет участника; VK может написать только VK-участнику.
+        try:
+            await bot.send(int(target_id), formatting.PERMISSION_GRANTED_TEXT)
+        except Exception as error:  # noqa: BLE001 — уведомление не критично
+            logger.info("Cannot notify VK user %s: %s", target_id, error)
+
     return await _refresh_settings(bot, callback, PERMISSION_CHANGED_TEXT)
 
 
@@ -326,12 +296,10 @@ __all__ = [
     "handle_group_back",
     "handle_group_leave_prompt",
     "handle_group_qr",
-    "handle_group_regenerate",
     "handle_group_settings",
     "handle_leave_cancel",
     "handle_leave_command",
     "handle_leave_confirm",
-    "handle_members",
     "handle_settings_permission",
     "handle_settings_policy",
 ]
