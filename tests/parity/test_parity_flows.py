@@ -5,7 +5,7 @@
 - зелёные тесты проверяют контракт: одинаковые факты, одинаковые логические
   действия и одинаковый текст экранов;
 - `xfail(strict=True)` фиксировал известные расхождения VK с эталоном TG;
-  на Шаге 28.5 реестр расхождений пуст, маркеров в тестах нет
+  на Шаге 28.7 реестр расхождений пуст, маркеров в тестах нет
   (реестр: `docs/BOT_PARITY.md`).
 
 Стенд не требует `.env`, БД, сети, реального Telegram/VK и LLM.
@@ -351,6 +351,23 @@ async def test_homework_item_card_is_vk_only_addition(tg, vk, backend):
     assert DONE_ITEM_ACTIONS <= vk_card.actions
     assert "homework.open" in vk_list.actions
     assert "homework.open" not in tg_list.actions
+
+
+@pytest.mark.anyio
+async def test_homework_add_button_is_vk_only_addition(tg, vk, backend):
+    """Ручное добавление — разрешённое platform-only дополнение VK (различие 9).
+
+    В TG задание добавляется только свободным текстом, поэтому кнопки и
+    действия `homework.add` в списке нет. В VK кнопка «➕ Добавить» открывает
+    пошаговый диалог и сохраняет задание тем же API.
+    """
+    tg_list = _last(await tg.message("/list"))
+    vk_list = _last(await vk.message("/list"))
+    vk_scope = _last(await vk.callback("add:start"))
+
+    assert "homework.add" in vk_list.actions
+    assert "homework.add" not in tg_list.actions
+    contains(vk_scope, "Добавить задание")
 
 
 @pytest.mark.anyio
