@@ -165,7 +165,7 @@ async def dispatch_callback(bot, callback) -> dict | None:
     if command == "members:perm":
         return await members.handle_members_permission(bot, callback)
 
-    if command.startswith(("hw:", "add:")):
+    if command.startswith("hw:"):
         return await homework.handle_callback(bot, callback)
     if command.startswith("sched:"):
         return await schedule.handle_callback(bot, callback)

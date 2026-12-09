@@ -354,20 +354,30 @@ async def test_homework_item_card_is_vk_only_addition(tg, vk, backend):
 
 
 @pytest.mark.anyio
-async def test_homework_add_button_is_vk_only_addition(tg, vk, backend):
-    """Ручное добавление — разрешённое platform-only дополнение VK (различие 9).
+async def test_homework_add_is_free_text_only(tg, vk, backend):
+    """Добавление ДЗ — только свободным текстом, как в TG (Шаг 28.8).
 
-    В TG задание добавляется только свободным текстом, поэтому кнопки и
-    действия `homework.add` в списке нет. В VK кнопка «➕ Добавить» открывает
-    пошаговый диалог и сохраняет задание тем же API.
+    Кнопки `homework.add` нет ни в одном боте, а старый callback ручного
+    визарда VK ничего не открывает.
     """
     tg_list = _last(await tg.message("/list"))
     vk_list = _last(await vk.message("/list"))
-    vk_scope = _last(await vk.callback("add:start"))
 
-    assert "homework.add" in vk_list.actions
     assert "homework.add" not in tg_list.actions
-    contains(vk_scope, "Добавить задание")
+    assert "homework.add" not in vk_list.actions
+    assert await vk.callback("add:start") == []
+
+    text = "Математика: параграф 12, задачи 3-5"
+    tg_draft = _last(await tg.message(text))
+    vk_draft = _last(await vk.message(text))
+
+    assert tg_draft.lines == vk_draft.lines
+    assert DRAFT_ACTIONS <= tg_draft.actions
+    assert DRAFT_ACTIONS <= vk_draft.actions
+
+    names = [name for name, _ in backend.calls]
+    assert "draft_homework" in names
+    assert "save_homework" not in names
 
 
 @pytest.mark.anyio

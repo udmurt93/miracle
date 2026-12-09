@@ -16,8 +16,9 @@ import httpx
 import pytest
 
 from backend.app.db import get_db
-from backend.app.llm.schemas import ParsedSchedule, ParsedScheduleSlot
+from backend.app.llm.schemas import ParsedHomework, ParsedSchedule, ParsedScheduleSlot
 from backend.app.main import app
+from backend.app.routers import homework as homework_router
 from backend.app.routers import schedule as schedule_router
 from bot import api_client
 from vk_bot.bot import VkBot
@@ -410,16 +411,26 @@ async def test_vk_homework_full_lifecycle_with_photo(session_factory, monkeypatc
     async with backend_client(session_factory, monkeypatch) as client:
         await _create_vk_group(client)
 
-        await bot.handle_callback(user_callback("add:start"))
-        await bot.handle_callback(
-            user_callback("add:scope", payload={"scope": "group"})
+        monkeypatch.setattr(
+            homework_router,
+            "parse_homework_text",
+            lambda *args, **kwargs: ParsedHomework(
+                subject="Математика",
+                description="Решить №5",
+                deadline=None,
+                needs_clarification=False,
+                clarification_question=None,
+            ),
         )
-        await bot.handle_callback(user_callback("add:subject_manual"))
-        await bot.handle_message(user_message("Математика"))
-        await bot.handle_callback(user_callback("add:deadline_none"))
-        await bot.handle_message(user_message("Решить №5"))
+        monkeypatch.setattr(
+            homework_router, "check_duplicate", lambda *args, **kwargs: None
+        )
+
+        # Добавление — только свободным текстом: черновик → предпросмотр.
+        await bot.handle_message(user_message("Математика: Решить №5"))
+        assert "Решить №5" in vk.sent[-1]["text"]
         await bot.handle_message(user_message("", raw=_photo_raw()))
-        await bot.handle_callback(user_callback("add:save"))
+        await bot.handle_callback(user_callback("hw:draft_confirm"))
 
         items = (
             await client.get("/homework", params={"vk_user_id": VK_USER})
@@ -513,32 +524,26 @@ async def test_vk_member_adds_personal_homework_with_document(
         )
         assert joined.status_code == 200
 
-        await bot.handle_callback(user_callback("add:start"))
-        # Участник без права публикации видит только личный вариант.
-        commands = [payload["command"] for payload in _payloads(vk.edits[-1])]
-        assert "add:scope" in commands
-        assert all(
-            payload.get("scope") != "group"
-            for payload in _payloads(vk.edits[-1])
-            if payload["command"] == "add:scope"
+        monkeypatch.setattr(
+            homework_router,
+            "parse_homework_text",
+            lambda *args, **kwargs: ParsedHomework(
+                subject=None,
+                description="Личный конспект",
+                deadline=None,
+                needs_clarification=False,
+                clarification_question=None,
+            ),
+        )
+        monkeypatch.setattr(
+            homework_router, "check_duplicate", lambda *args, **kwargs: None
         )
 
-        # Попытка создать групповое задание отклоняется мягко.
-        result = await bot.handle_callback(
-            user_callback("add:scope", payload={"scope": "group"})
-        )
-        assert result is None
-        assert vk.answers[-1]["event_data"]["type"] == "show_snackbar"
-
-        await bot.handle_callback(
-            user_callback("add:scope", payload={"scope": "personal"})
-        )
-        await bot.handle_callback(user_callback("add:subject_manual"))
-        await bot.handle_message(user_message("-"))
-        await bot.handle_callback(user_callback("add:deadline_none"))
+        # Участник без права публикации: свободный текст сразу personal.
         await bot.handle_message(user_message("Личный конспект"))
+        assert "Личное задание" in vk.sent[-1]["text"]
         await bot.handle_message(user_message("", raw=_doc_raw()))
-        await bot.handle_callback(user_callback("add:save"))
+        await bot.handle_callback(user_callback("hw:draft_confirm"))
 
         items = (
             await client.get("/homework", params={"vk_user_id": VK_USER})

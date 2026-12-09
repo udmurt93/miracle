@@ -1,11 +1,12 @@
-"""Раздел «Задания» VK-бота (Шаг 27.4).
+"""Раздел «Задания» VK-бота (Шаги 27.4, 28.8).
 
 Полный паритет с Telegram-ботом: список актуальных/архивных/личных заданий,
 карточка с отметкой выполнения и файлами, правка предмета/описания/срока/
-вложений, удаление с подтверждением и ручное добавление через FSM.
+вложений, удаление с подтверждением. Добавление — только свободным текстом:
+черновик (`draft_homework`) → предпросмотр → подтверждение, как в TG.
 
 VK ограничивает inline-клавиатуру 10 кнопками и 6 рядами, поэтому список
-показывает по четыре задания на страницу, а действия живут в карточке.
+показывает по два задания на страницу, а действия живут в карточке.
 """
 
 from __future__ import annotations
@@ -23,10 +24,6 @@ from vk_bot import formatting, media
 logger = logging.getLogger("miracle.vk_bot.homework")
 
 # --- состояния FSM ---
-STATE_ADD_SUBJECT = "hw_add_subject_manual"
-STATE_ADD_DEADLINE = "hw_add_deadline_input"
-STATE_ADD_TEXT = "hw_add_text"
-STATE_ADD_ATTACHMENTS = "hw_add_attachments"
 STATE_EDIT_SUBJECT = "hw_edit_subject"
 STATE_EDIT_DESCRIPTION = "hw_edit_description"
 STATE_EDIT_DEADLINE = "hw_edit_deadline"
@@ -37,10 +34,6 @@ STATE_DRAFT_CLARIFY = "hw_draft_clarify"
 
 HOMEWORK_STATES = frozenset(
     {
-        STATE_ADD_SUBJECT,
-        STATE_ADD_DEADLINE,
-        STATE_ADD_TEXT,
-        STATE_ADD_ATTACHMENTS,
         STATE_EDIT_SUBJECT,
         STATE_EDIT_DESCRIPTION,
         STATE_EDIT_DEADLINE,
@@ -57,19 +50,6 @@ SERVICE_UNAVAILABLE_TEXT = "Сервис временно недоступен, 
 GENERIC_ERROR_TEXT = "Что-то пошло не так. Попробуйте позже."
 STALE_TEXT = "Задание не найдено или уже недоступно."
 NOT_IN_GROUP_TEXT = "Вы не в группе."
-CANCELLED_TEXT = "Отменено, задание не записано."
-SUBJECT_PROMPT = (
-    "📚 Пришлите название предмета одним сообщением.\n"
-    "Дефис «-» — задание без предмета."
-)
-DEADLINE_PROMPT = (
-    "📅 Пришлите дату в формате ДД.ММ.ГГГГ или ДД.ММ.\n"
-    "Например: 15.12.2026"
-)
-TEXT_PROMPT = "📝 Пришлите текст задания одним сообщением."
-ATTACHMENTS_PROMPT = (
-    "📎 Прикрепите фото или файлы (до 5) или нажмите «✅ Сохранить»."
-)
 EDIT_SUBJECT_PROMPT = (
     "📚 Новый предмет одним сообщением. Дефис «-» убирает предмет."
 )
@@ -162,15 +142,6 @@ def keyboards_onboarding() -> dict:
     from vk_bot.keyboards import onboarding_keyboard
 
     return onboarding_keyboard()
-
-
-async def _ensure_group(user_id: int) -> dict:
-    """Текущая группа; ошибки бэкенда поднимаются вызывающему.
-
-    Возвращать None на любую ошибку нельзя: 5xx иначе выглядел бы как
-    «вы не в группе» и уводил в онбординг.
-    """
-    return await api_client.get_my_group(user_id, platform="vk")
 
 
 # --- свободный текст: черновик ДЗ (Шаг 28.2) ---
@@ -581,7 +552,6 @@ async def _send_search_results(bot, event, query: str) -> None:
             include_archived=False,
             sort_by="subject",
             show_controls=False,
-            show_add=False,
         ),
     )
 
@@ -713,60 +683,7 @@ async def _send_files(bot, event, payload: dict) -> dict | None:
     return None
 
 
-# --- ручное добавление задания ---
-
-
-async def handle_add_homework(bot, event) -> None:
-    """Начать добавление: сначала выбираем область."""
-    user_id = _user_id(event)
-    bot.fsm.clear(user_id)
-    try:
-        group = await _ensure_group(user_id)
-    except ApiError as error:
-        _log_error(error, "get_my_group")
-        await _show(bot, event, _api_error_text(error))
-        return
-    except httpx.HTTPError as error:
-        _log_error(error, "get_my_group")
-        await _show(bot, event, SERVICE_UNAVAILABLE_TEXT)
-        return
-    if group is None:
-        await _onboarding(bot, event)
-        return
-    can_post = bool(group.get("can_post"))
-    bot.fsm.update_data(user_id, add_can_post=can_post)
-    if can_post:
-        text = "➕ Добавить задание\nКому оно нужно?"
-    else:
-        text = (
-            "➕ Добавить задание\n"
-            "У вас нет права публиковать для всей группы, поэтому можно "
-            "добавить только личное задание."
-        )
-    from vk_bot.keyboards import add_scope_keyboard
-
-    await _show(bot, event, text, add_scope_keyboard(can_post))
-
-
-async def _subjects_and_entries(user_id: int):
-    try:
-        entries = await api_client.list_schedule(
-            user_id, scope="effective", platform="vk"
-        )
-    except (ApiError, httpx.HTTPError) as error:
-        _log_error(error, "list_schedule")
-        entries = []
-    if entries is None:
-        return [], []
-    subjects: list[str] = []
-    seen: set[str] = set()
-    for entry in entries:
-        name = (entry.get("subject") or "").strip()
-        key = name.casefold()
-        if name and key not in seen:
-            seen.add(key)
-            subjects.append(name)
-    return subjects, entries
+# --- ближайшая пара по расписанию ---
 
 
 def _next_schedule_date(entries: list[dict], subject: str | None) -> date | None:
@@ -788,162 +705,6 @@ def _next_schedule_date(entries: list[dict], subject: str | None) -> date | None
         if best is None or candidate < best:
             best = candidate
     return best
-
-
-async def _start_scope(bot, event, scope: str) -> dict | None:
-    user_id = _user_id(event)
-    data = bot.fsm.get_data(user_id)
-    if not data.get("add_can_post") and scope == "group":
-        return {
-            "type": "show_snackbar",
-            "text": "Нет права публикации — доступно личное задание",
-        }
-    bot.fsm.update_data(user_id, add_scope=scope)
-    subjects, entries = await _subjects_and_entries(user_id)
-    bot.fsm.update_data(user_id, add_subjects=subjects, add_entries=entries)
-    from vk_bot.keyboards import add_subject_keyboard
-
-    await _show(
-        bot,
-        event,
-        "📚 Выберите предмет из расписания или введите вручную.",
-        add_subject_keyboard(subjects, 0),
-    )
-    return None
-
-
-async def _choose_subject(bot, event, index: int) -> None:
-    user_id = _user_id(event)
-    data = bot.fsm.get_data(user_id)
-    subjects = list(data.get("add_subjects") or [])
-    if not (0 <= index < len(subjects)):
-        await _show(bot, event, "Предмет не найден, начните заново.")
-        return
-    subject = subjects[index]
-    entries = list(data.get("add_entries") or [])
-    schedule_date = _next_schedule_date(entries, subject)
-    bot.fsm.update_data(
-        user_id,
-        add_subject=subject,
-        add_schedule_date=schedule_date.isoformat() if schedule_date else None,
-    )
-    from vk_bot.keyboards import add_deadline_keyboard
-
-    label = (
-        schedule_date.strftime("%d.%m") if schedule_date else None
-    )
-    await _show(
-        bot,
-        event,
-        f"📚 Предмет: {subject}\n📅 Когда сдавать?",
-        add_deadline_keyboard(schedule_date=label),
-    )
-
-
-async def _apply_subject(bot, event, subject: str | None) -> None:
-    user_id = _user_id(event)
-    data = bot.fsm.get_data(user_id)
-    entries = list(data.get("add_entries") or [])
-    schedule_date = _next_schedule_date(entries, subject)
-    bot.fsm.set_state(user_id, None)
-    bot.fsm.update_data(
-        user_id,
-        add_subject=subject,
-        add_schedule_date=schedule_date.isoformat() if schedule_date else None,
-    )
-    from vk_bot.keyboards import add_deadline_keyboard
-
-    label = schedule_date.strftime("%d.%m") if schedule_date else None
-    await _show(
-        bot,
-        event,
-        f"📚 Предмет: {subject or formatting.NO_SUBJECT_TEXT}\n📅 Когда сдавать?",
-        add_deadline_keyboard(schedule_date=label),
-    )
-
-
-async def _ask_text(bot, event) -> None:
-    """Перейти к вводу текста задания."""
-    user_id = _user_id(event)
-    bot.fsm.set_state(user_id, STATE_ADD_TEXT)
-    from vk_bot.keyboards import cancel_keyboard
-
-    await _show(bot, event, TEXT_PROMPT, cancel_keyboard())
-
-
-async def _ask_attachments(bot, event, toast: str | None = None) -> None:
-    user_id = _user_id(event)
-    bot.fsm.set_state(user_id, STATE_ADD_ATTACHMENTS)
-    data = bot.fsm.get_data(user_id)
-    count = len(data.get("add_attachments") or [])
-    from vk_bot.keyboards import add_save_keyboard
-
-    prefix = f"{toast}\n\n" if toast else ""
-    await _show(
-        bot,
-        event,
-        f"{prefix}{ATTACHMENTS_PROMPT}\nПрикреплено: {count}/5",
-        add_save_keyboard(),
-    )
-
-
-async def _save_homework(bot, event) -> dict | None:
-    user_id = _user_id(event)
-    data = bot.fsm.get_data(user_id)
-    description = (data.get("add_description") or "").strip()
-    if not description:
-        return {"type": "show_snackbar", "text": "Сначала пришлите текст задания"}
-    subject = data.get("add_subject")
-    deadline = data.get("add_deadline")
-    deadline_from_schedule = bool(data.get("add_deadline_from_schedule"))
-    scope = data.get("add_scope") or "personal"
-    attachments = list(data.get("add_attachments") or [])
-    raw_text = f"{subject}: {description}" if subject else description
-
-    try:
-        result = await api_client.save_homework(
-            user_id,
-            raw_text,
-            subject,
-            description,
-            None if deadline_from_schedule else deadline,
-            attachments=attachments,
-            deadline_from_schedule=deadline_from_schedule,
-            scope=scope,
-            platform="vk",
-        )
-    except ApiError as error:
-        _log_error(error, "save_homework")
-        if error.status_code == 403 and scope == "group":
-            return {
-                "type": "show_snackbar",
-                "text": "Нет права публикации. Попробуйте личное задание.",
-            }
-        return {"type": "show_snackbar", "text": _api_error_text(error)}
-    except httpx.HTTPError as error:
-        _log_error(error, "save_homework")
-        return {"type": "show_snackbar", "text": SERVICE_UNAVAILABLE_TEXT}
-
-    bot.fsm.clear(user_id)
-    from vk_bot.keyboards import keyboard, callback_button
-
-    await _show(
-        bot,
-        event,
-        formatting.format_saved_homework(result),
-        keyboard(
-            [
-                [
-                    callback_button(
-                        "📋 К заданиям", "hw:list", archive=0, page=0
-                    ),
-                    callback_button("➕ Ещё", "add:start"),
-                ]
-            ],
-            inline=True,
-        ),
-    )
-    return None
 
 
 # --- правка ---
@@ -1300,87 +1061,6 @@ async def handle_callback(bot, callback) -> dict | None:
             await _show_edit(bot, callback, item)
         return None
 
-    if command == "add:start":
-        await handle_add_homework(bot, callback)
-        return None
-
-    if command == "add:cancel":
-        bot.fsm.clear(user_id)
-        from vk_bot.keyboards import empty_inline_keyboard
-
-        await _show(
-            bot,
-            callback,
-            CANCELLED_TEXT,
-            empty_inline_keyboard(),
-        )
-        return None
-
-    if command == "add:scope":
-        return await _start_scope(bot, callback, str(payload.get("scope") or ""))
-
-    if command == "add:subject_page":
-        data = bot.fsm.get_data(user_id)
-        from vk_bot.keyboards import add_subject_keyboard
-
-        await _show(
-            bot,
-            callback,
-            "📚 Выберите предмет из расписания или введите вручную.",
-            add_subject_keyboard(
-                list(data.get("add_subjects") or []),
-                int(payload.get("page") or 0),
-            ),
-        )
-        return None
-
-    if command == "add:subject":
-        await _choose_subject(bot, callback, int(payload.get("index") or 0))
-        return None
-
-    if command == "add:subject_manual":
-        bot.fsm.set_state(user_id, STATE_ADD_SUBJECT)
-        from vk_bot.keyboards import cancel_keyboard
-
-        await _show(bot, callback, SUBJECT_PROMPT, cancel_keyboard())
-        return None
-
-    if command == "add:subject_none":
-        await _apply_subject(bot, callback, None)
-        return None
-
-    if command == "add:deadline_sched":
-        data = bot.fsm.get_data(user_id)
-        if not data.get("add_schedule_date"):
-            return {
-                "type": "show_snackbar",
-                "text": "Этого предмета нет в расписании — введите дату",
-            }
-        bot.fsm.update_data(
-            user_id,
-            add_deadline=None,
-            add_deadline_from_schedule=True,
-        )
-        await _ask_text(bot, callback)
-        return None
-
-    if command == "add:deadline_input":
-        bot.fsm.set_state(user_id, STATE_ADD_DEADLINE)
-        from vk_bot.keyboards import cancel_keyboard
-
-        await _show(bot, callback, DEADLINE_PROMPT, cancel_keyboard())
-        return None
-
-    if command == "add:deadline_none":
-        bot.fsm.update_data(
-            user_id, add_deadline=None, add_deadline_from_schedule=False
-        )
-        await _ask_text(bot, callback)
-        return None
-
-    if command == "add:save":
-        return await _save_homework(bot, callback)
-
     logger.info("Unknown VK homework callback: %s", command)
     return None
 
@@ -1434,40 +1114,6 @@ async def handle_state_text(bot, message) -> bool:
         # В TG текст в этом состоянии игнорируется (кроме медиа): черновик
         # подтверждают кнопкой. Повторный разбор молча не заменяем.
         return True
-    if state == STATE_ADD_SUBJECT:
-        subject = None if text in {"-", "—", "–"} else (text or None)
-        await _apply_subject(bot, message, subject)
-        return True
-    if state == STATE_ADD_DEADLINE:
-        parsed = formatting.parse_deadline_input(text)
-        if parsed is None:
-            from vk_bot.keyboards import cancel_keyboard
-
-            await _show(bot, message, "Не понял дату. " + DEADLINE_PROMPT, cancel_keyboard())
-            return True
-        bot.fsm.set_state(user_id, None)
-        bot.fsm.update_data(
-            user_id,
-            add_deadline=parsed.isoformat(),
-            add_deadline_from_schedule=False,
-        )
-        await _ask_text(bot, message)
-        return True
-    if state == STATE_ADD_TEXT:
-        if not text:
-            await _show(bot, message, TEXT_PROMPT)
-            return True
-        bot.fsm.update_data(user_id, add_description=text)
-        await _ask_attachments(bot, message)
-        return True
-    if state == STATE_ADD_ATTACHMENTS:
-        data = bot.fsm.get_data(user_id)
-        description = (data.get("add_description") or "").strip()
-        if text:
-            description = f"{description}\n{text}".strip()
-            bot.fsm.update_data(user_id, add_description=description)
-        await _ask_attachments(bot, message, "Текст добавлен.")
-        return True
     if state == STATE_EDIT_SUBJECT:
         data = bot.fsm.get_data(user_id)
         homework_id = int(data.get("edit_homework_id") or 0)
@@ -1508,43 +1154,6 @@ async def handle_state_media(bot, message) -> bool:
     if state == STATE_DRAFT_CONFIRM:
         await _add_draft_attachment(bot, message)
         return True
-    if state == STATE_ADD_ATTACHMENTS:
-        data = bot.fsm.get_data(user_id)
-        attachments = list(data.get("add_attachments") or [])
-        incoming_list = media.extract_attachments(message.raw)
-        if not incoming_list:
-            await bot.send(_peer_id(message), "Принимаю только фото и файлы.")
-            return True
-        added = 0
-        for incoming in incoming_list:
-            if len(attachments) >= MAX_ATTACHMENTS:
-                await bot.send(
-                    _peer_id(message),
-                    "К одному заданию можно прикрепить не больше 5 файлов.",
-                )
-                break
-            try:
-                payload = await media.download_attachment(bot.api, incoming)
-            except media.AttachmentTooLarge:
-                await bot.send(
-                    _peer_id(message), "Файл слишком большой (максимум 10 МБ)."
-                )
-                continue
-            except httpx.HTTPError as error:
-                _log_error(error, "download_attachment")
-                await bot.send(_peer_id(message), SERVICE_UNAVAILABLE_TEXT)
-                continue
-            attachments.append(payload)
-            added += 1
-        if added == 0:
-            return True
-        bot.fsm.update_data(user_id, add_attachments=attachments)
-        await _ask_attachments(
-            bot,
-            message,
-            "✅ Файл добавлен." if added == 1 else "✅ Файлы добавлены.",
-        )
-        return True
     if state == STATE_EDIT_ATTACHMENT:
         data = bot.fsm.get_data(user_id)
         await _add_attachment_to_item(
@@ -1559,7 +1168,6 @@ async def handle_state_media(bot, message) -> bool:
 
 __all__ = [
     "HOMEWORK_STATES",
-    "handle_add_homework",
     "handle_callback",
     "handle_free_media",
     "handle_free_text",

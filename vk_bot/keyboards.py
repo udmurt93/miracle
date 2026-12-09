@@ -262,7 +262,6 @@ def vk_invite_link(vk_app_id: int | None, invite_code: str) -> str:
 
 HOMEWORK_PAGE_SIZE = 2
 SCHEDULE_PAGE_SIZE = 8
-SUBJECT_PAGE_SIZE = 6
 TIMEZONE_PAGE_SIZE = 7
 
 HOMEWORK_SCOPE_GROUP = "group"
@@ -352,7 +351,6 @@ def homework_list_keyboard(
     include_archived: bool = False,
     sort_by: str = "deadline",
     show_controls: bool = True,
-    show_add: bool = True,
 ) -> dict:
     """Список заданий: 2 строки-задания + фильтры + навигация.
 
@@ -425,10 +423,6 @@ def homework_list_keyboard(
                 page=0,
             ),
         ]
-        # «Добавить» остаётся в списке, пока хватает лимита кнопок: на
-        # многостраничном списке его место занимает навигация.
-        if show_add and pages == 1:
-            controls.append(callback_button("➕ Добавить", "add:start"))
         rows.append(controls)
 
     if pages > 1:
@@ -654,84 +648,6 @@ def homework_draft_keyboard(
         )
         rows.append([callback_button("🔄 Уточнить", "hw:draft_clarify")])
     return keyboard(rows, inline=True)
-
-
-def add_scope_keyboard(can_post: bool) -> dict:
-    """Кому добавить задание: группе (если есть право) или только себе."""
-    rows: list[list[dict]] = []
-    if can_post:
-        rows.append(
-            [callback_button("👥 Для группы", "add:scope", scope="group")]
-        )
-    rows.append(
-        [callback_button("👤 Только для себя", "add:scope", scope="personal")]
-    )
-    rows.append([callback_button("❌ Отмена", "add:cancel")])
-    return keyboard(rows, inline=True)
-
-
-def add_subject_keyboard(subjects: list[str], page: int = 0) -> dict:
-    """Предмет из расписания (по 2 в ряд) + ручной ввод + отмена.
-
-    В payload едет индекс, а не название: лимит payload VK — 255 байт, а
-    предмет может быть длинным.
-    """
-    visible, page, pages = _page_slice(
-        list(range(len(subjects))), page, SUBJECT_PAGE_SIZE
-    )
-    rows: list[list[dict]] = []
-    for offset in range(0, len(visible), 2):
-        chunk = visible[offset : offset + 2]
-        rows.append(
-            [
-                callback_button(
-                    _short(subjects[index], 28),
-                    "add:subject",
-                    index=index,
-                )
-                for index in chunk
-            ]
-        )
-    if pages > 1:
-        rows.append(_nav_row("add:subject_page", page, pages))
-    rows.append(
-        [callback_button("✏️ Ввести вручную", "add:subject_manual")]
-    )
-    rows.append([callback_button("❌ Отмена", "add:cancel")])
-    return keyboard(rows, inline=True)
-
-
-def add_deadline_keyboard(
-    *, schedule_date: str | None = None
-) -> dict:
-    """Срок нового задания: ближайшая пара, ручная дата или без срока."""
-    rows: list[list[dict]] = []
-    if schedule_date:
-        rows.append(
-            [
-                callback_button(
-                    f"📅 Ближайшая пара ({schedule_date})",
-                    "add:deadline_sched",
-                )
-            ]
-        )
-    rows.append(
-        [callback_button("✏️ Ввести дату", "add:deadline_input")]
-    )
-    rows.append([callback_button("🚫 Без срока", "add:deadline_none")])
-    rows.append([callback_button("❌ Отмена", "add:cancel")])
-    return keyboard(rows, inline=True)
-
-
-def add_save_keyboard() -> dict:
-    """Шаг вложений: сохранить задание или отменить."""
-    return keyboard(
-        [
-            [callback_button("✅ Сохранить", "add:save")],
-            [callback_button("❌ Отмена", "add:cancel")],
-        ],
-        inline=True,
-    )
 
 
 SCHEDULE_NAV_TODAY = "today"
@@ -1203,12 +1119,7 @@ __all__ = [
     "SCHEDULE_SCOPE_LABELS",
     "SCHEDULE_SCOPE_NEXT",
     "SCHEDULE_SCOPE_PERSONAL",
-    "SUBJECT_PAGE_SIZE",
     "TIMEZONE_PAGE_SIZE",
-    "add_deadline_keyboard",
-    "add_save_keyboard",
-    "add_scope_keyboard",
-    "add_subject_keyboard",
     "callback_button",
     "cancel_keyboard",
     "empty_inline_keyboard",

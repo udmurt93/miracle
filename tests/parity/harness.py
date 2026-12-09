@@ -161,8 +161,6 @@ def _action_from_label(label: str) -> str | None:
         return "homework.delete"
     if value.startswith("🗄") or low.startswith("📋 актуальные"):
         return "homework.archive"
-    if value.startswith("➕"):
-        return "homework.add"
     if low.startswith("◀") and ("списк" in low or "назад" in low):
         return "homework.back"
     if value.startswith("📚"):
@@ -253,7 +251,6 @@ _VK_COMMAND_ACTIONS = {
     "hw:draft_cancel": "homework.draft.cancel",
     "hw:draft_dup_skip": "homework.draft.duplicate_skip",
     "hw:draft_scope": "homework.draft.scope",
-    "add:start": "homework.add",
     "sched:view": "schedule.view",
     "sched:scope": "schedule.scope",
     "sched:page": "schedule.page",

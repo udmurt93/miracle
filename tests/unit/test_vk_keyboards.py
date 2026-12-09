@@ -178,21 +178,17 @@ def test_homework_card_and_edit_keyboards_fit_limits():
     )
 
 
-def test_add_flow_keyboards_fit_limits_with_many_subjects():
-    subjects = [f"Предмет {number}" for number in range(1, 31)]
+def test_homework_list_has_no_manual_add_button():
+    """Ручного визарда больше нет: список не предлагает «➕ Добавить»."""
+    markup = keyboards.homework_list_keyboard(_homework_items(2), user_id=100)
 
-    _assert_inline_limits(keyboards.add_scope_keyboard(True))
-    _assert_inline_limits(keyboards.add_subject_keyboard(subjects, page=0))
-    _assert_inline_limits(keyboards.add_deadline_keyboard(schedule_date="15.12"))
-    _assert_inline_limits(keyboards.add_save_keyboard())
-
-    markup = keyboards.add_subject_keyboard(subjects, page=0)
+    _assert_inline_limits(markup)
+    labels = [button["action"]["label"] for button in _buttons(markup)]
     payloads = [
         json.loads(button["action"]["payload"]) for button in _buttons(markup)
     ]
-    subject_buttons = [p for p in payloads if p["command"] == "add:subject"]
-    assert len(subject_buttons) == keyboards.SUBJECT_PAGE_SIZE
-    assert any(p["command"] == "add:subject_page" for p in payloads)
+    assert all("Добавить" not in label for label in labels)
+    assert all(not payload["command"].startswith("add:") for payload in payloads)
 
 
 def test_schedule_keyboards_fit_limits():

@@ -577,16 +577,6 @@ def format_homework_delete_confirm(item: dict) -> str:
     return "\n".join(lines)
 
 
-def format_saved_homework(result: dict) -> str:
-    """Ответ после ручного сохранения задания."""
-    subject = (result.get("subject") or "").strip()
-    description = _short_text(result.get("description"), 200)
-    text = f"✅ Записал: {subject + ': ' if subject else ''}{description}"
-    deadline = format_deadline(result.get("deadline"), with_year=True)
-    text += f". Срок: {deadline}" if deadline else ". Срок не указан"
-    return text
-
-
 def _truncate_plain(text: object, limit: int) -> str:
     """Обрезка как в TG (`_truncate`): без схлопывания переносов строк."""
     value = str(text or "")
@@ -1039,7 +1029,6 @@ __all__ = [
     "format_notification_digest",
     "format_notification_settings",
     "format_qr_caption",
-    "format_saved_homework",
     "format_schedule_day",
     "format_schedule_draft",
     "format_schedule_empty",

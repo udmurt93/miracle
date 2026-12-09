@@ -312,6 +312,17 @@ async def test_removed_vk_only_commands_are_not_commands(fake_bot, command):
 
 
 @pytest.mark.anyio
+@pytest.mark.parametrize("command", ["add:start", "add:scope", "add:save"])
+async def test_manual_add_callbacks_are_not_supported(fake_bot, command):
+    """Callback-и ручного визарда удалены: добавление только свободным текстом."""
+    result = await dispatch_callback(fake_bot, callback(command))
+
+    assert result is None
+    assert fake_bot.sent == []
+    assert fake_bot.edits == []
+
+
+@pytest.mark.anyio
 async def test_lower_menu_group_button_shows_card(fake_bot, backend):
     await dispatch_message(fake_bot, message(BTN_GROUP))
 
