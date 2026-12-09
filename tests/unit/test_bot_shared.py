@@ -1,0 +1,189 @@
+"""Инварианты общего слоя `bot_shared` (Шаг 29.2).
+
+Проверяем, что каталоги действий и экранов остаются согласованными с
+`docs/BOT_UX.md`: уникальные ID, корректная навигация, существующие Action ID
+в метаданных экранов и непустые уникальные подписи.
+"""
+
+from __future__ import annotations
+
+import ast
+from pathlib import Path
+
+from bot_shared import labels
+from bot_shared.actions import (
+    ACTION_IDS,
+    LEGACY_ALIASES,
+    ActionID,
+    canonical_action,
+    is_known_action,
+)
+from bot_shared.screens import SCREENS, ScreenKind
+
+BOT_SHARED_DIR = Path(__file__).resolve().parents[2] / "bot_shared"
+
+# Раздел 3 UX-контракта: ровно эти Screen ID.
+EXPECTED_SCREEN_IDS = {
+    "menu.main",
+    "group.card",
+    "group.members",
+    "group.settings",
+    "group.leave",
+    "schedule.view.today",
+    "schedule.view.tomorrow",
+    "schedule.view.this_week",
+    "schedule.view.next_week",
+    "schedule.manage",
+    "schedule.edit.day",
+    "schedule.import",
+    "homework.list",
+    "homework.card",
+    "homework.files",
+    "homework.add.preview",
+    "homework.edit.preview",
+    "search.prompt",
+    "search.results",
+    "notifications.settings",
+    "notifications.time",
+    "notifications.timezone",
+    "onboarding.start",
+    "onboarding.create",
+    "onboarding.join",
+}
+
+
+# --- Действия ---------------------------------------------------------------
+
+
+def test_action_ids_are_unique_and_non_empty() -> None:
+    values = [action.value for action in ActionID]
+    assert len(values) == len(set(values))
+    assert all(value.strip() for value in values)
+    assert ACTION_IDS == set(values)
+
+
+def test_action_ids_do_not_contain_transport_details() -> None:
+    # Action ID — смысл, а не callback_data/payload.
+    assert not any(value.startswith((":", "{", "hw")) for value in ACTION_IDS)
+
+
+def test_legacy_aliases_are_non_empty_and_point_to_catalog() -> None:
+    assert LEGACY_ALIASES
+    for old, mapped in LEGACY_ALIASES.items():
+        assert old.strip(), "пустой старый ID"
+        assert isinstance(mapped, ActionID)
+        assert mapped.value in ACTION_IDS
+
+
+def test_canonical_action_maps_every_legacy_id() -> None:
+    for old, mapped in LEGACY_ALIASES.items():
+        assert canonical_action(old) == mapped.value
+
+
+def test_canonical_action_keeps_catalog_ids() -> None:
+    for action in ActionID:
+        assert canonical_action(action) == action.value
+
+
+def test_canonical_action_maps_menu_labels() -> None:
+    assert canonical_action("menu:📋 задания") == ActionID.MENU_HOMEWORK
+    assert canonical_action("menu:📅 расписание") == ActionID.MENU_SCHEDULE
+    assert canonical_action("menu:🔍 поиск") == ActionID.MENU_SEARCH
+    assert canonical_action("menu:👥 группа") == ActionID.MENU_GROUP
+
+
+def test_unknown_action_stays_visible() -> None:
+    # Неизвестное не подменяем молча: тесты паритета должны это заметить.
+    assert canonical_action("legacy.unknown") == "legacy.unknown"
+    assert not is_known_action("legacy.unknown")
+
+
+# --- Экраны -----------------------------------------------------------------
+
+
+def test_screen_ids_match_ux_contract() -> None:
+    assert set(SCREENS) == EXPECTED_SCREEN_IDS
+    assert len(SCREENS) == len(EXPECTED_SCREEN_IDS)
+
+
+def test_screen_ids_and_titles_are_non_empty() -> None:
+    for screen_id, spec in SCREENS.items():
+        assert screen_id == spec.id
+        assert spec.title.strip()
+        assert spec.kind in set(ScreenKind)
+
+
+def test_root_screens_have_no_back() -> None:
+    for spec in SCREENS.values():
+        if spec.kind is ScreenKind.ROOT:
+            assert spec.back is None
+            assert spec.back_action is None
+
+
+def test_sub_and_input_screens_have_existing_parent() -> None:
+    for spec in SCREENS.values():
+        if spec.kind in (ScreenKind.SUB, ScreenKind.INPUT):
+            assert spec.back in SCREENS, f"{spec.id}: неизвестный родитель {spec.back}"
+            assert spec.back_action == ActionID.NAV_BACK
+
+
+def test_modal_screens_have_cancel_instead_of_back() -> None:
+    for spec in SCREENS.values():
+        if spec.kind is ScreenKind.MODAL:
+            assert spec.back is None
+            assert spec.cancel is not None
+            assert spec.cancel in ACTION_IDS
+
+
+def test_screen_actions_reference_catalog() -> None:
+    for spec in SCREENS.values():
+        referenced = [*spec.primary, *spec.secondary, spec.back_action, spec.cancel]
+        for action in referenced:
+            if action is not None:
+                assert action in ACTION_IDS, f"{spec.id}: неизвестное действие {action}"
+
+
+# --- Подписи ----------------------------------------------------------------
+
+
+def _label_values() -> dict[str, str]:
+    return {
+        name: value
+        for name, value in vars(labels).items()
+        if name.startswith("BTN_") and isinstance(value, str)
+    }
+
+
+def test_labels_are_non_empty_and_unique() -> None:
+    values = _label_values()
+    assert values
+    for name, value in values.items():
+        assert value.strip(), f"{name} пустая"
+    duplicates = {
+        value for value in values.values() if list(values.values()).count(value) > 1
+    }
+    assert not duplicates, f"дубли подписей: {sorted(duplicates)}"
+
+
+def test_labels_keep_canonical_main_menu() -> None:
+    assert labels.BTN_HOMEWORK == "📋 Задания"
+    assert labels.BTN_SCHEDULE == "📅 Расписание"
+    assert labels.BTN_SEARCH == "🔍 Поиск"
+    assert labels.BTN_GROUP == "👥 Группа"
+
+
+# --- Чистота слоя -----------------------------------------------------------
+
+
+def test_bot_shared_has_no_transport_imports() -> None:
+    forbidden = {"aiogram", "vk_bot", "vk_api", "bot", "backend"}
+    for path in BOT_SHARED_DIR.glob("*.py"):
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                roots = {alias.name.split(".")[0] for alias in node.names}
+            elif isinstance(node, ast.ImportFrom):
+                roots = {(node.module or "").split(".")[0]}
+            else:
+                continue
+            assert not (roots & forbidden), f"{path.name}: запрещённый импорт {roots}"

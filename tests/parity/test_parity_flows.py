@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import pytest
 
+from bot_shared.actions import ActionID
 from tests.parity.harness import (
     TODAY,
     Screen,
@@ -27,17 +28,19 @@ from tests.unit.conftest import photo_sizes
 
 SECTIONS = {"📋 Задания", "📅 Расписание", "🔍 Поиск", "👥 Группа"}
 DONE_ITEM_ACTIONS = {
-    "homework.toggle",
-    "homework.files",
-    "homework.edit",
-    "homework.delete",
+    ActionID.HOMEWORK_TOGGLE,
+    ActionID.HOMEWORK_FILES,
+    ActionID.HOMEWORK_EDIT_START,
+    ActionID.HOMEWORK_DELETE_START,
 }
 DRAFT_ACTIONS = {
-    "homework.draft.confirm",
-    "homework.draft.clarify",
-    "homework.draft.cancel",
+    ActionID.HOMEWORK_ADD_PREVIEW_CONFIRM,
+    ActionID.HOMEWORK_ADD_PREVIEW_CLARIFY,
+    ActionID.HOMEWORK_ADD_PREVIEW_CANCEL,
 }
-DRAFT_DUPLICATE_ACTIONS = DRAFT_ACTIONS | {"homework.draft.duplicate_skip"}
+DRAFT_DUPLICATE_ACTIONS = DRAFT_ACTIONS | {
+    ActionID.HOMEWORK_ADD_PREVIEW_DUPLICATE_SKIP
+}
 
 
 def _vk_photo(url: str = "https://example.test/homework.jpg") -> dict:
@@ -88,8 +91,24 @@ async def test_start_shows_same_group_facts(tg, vk, backend):
             "публиковать могут все участники",
         )
 
-    has_actions(tg_screens, {"menu:" + value.casefold() for value in SECTIONS})
-    has_actions(vk_screens, {"menu:" + value.casefold() for value in SECTIONS})
+    has_actions(
+        tg_screens,
+        {
+            ActionID.MENU_HOMEWORK,
+            ActionID.MENU_SCHEDULE,
+            ActionID.MENU_SEARCH,
+            ActionID.MENU_GROUP,
+        },
+    )
+    has_actions(
+        vk_screens,
+        {
+            ActionID.MENU_HOMEWORK,
+            ActionID.MENU_SCHEDULE,
+            ActionID.MENU_SEARCH,
+            ActionID.MENU_GROUP,
+        },
+    )
 
 
 @pytest.mark.anyio
@@ -130,10 +149,10 @@ async def test_main_menu_buttons_identical(tg, vk, backend):
 # --- 3. Карточка группы и участники -----------------------------------------
 
 GROUP_SCREEN_ACTIONS = {
-    "group.qr",
-    "notifications.open",
-    "group.settings",
-    "group.leave",
+    ActionID.GROUP_QR,
+    ActionID.GROUP_NOTIFICATIONS_OPEN,
+    ActionID.GROUP_SETTINGS_OPEN,
+    ActionID.GROUP_LEAVE_START,
 }
 
 
@@ -184,8 +203,14 @@ async def test_members_screen_exposes_same_actions(tg, vk, backend):
     tg_screens = await tg.message("/members")
     vk_screens = await vk.message("/members")
 
-    assert actions_of(tg_screens) == {"members.permission", "members.policy"}
-    assert actions_of(vk_screens) == {"members.permission", "members.policy"}
+    assert actions_of(tg_screens) == {
+        ActionID.GROUP_PERMISSION_TOGGLE,
+        ActionID.GROUP_POLICY_TOGGLE,
+    }
+    assert actions_of(vk_screens) == {
+        ActionID.GROUP_PERMISSION_TOGGLE,
+        ActionID.GROUP_POLICY_TOGGLE,
+    }
 
 
 @pytest.mark.anyio
@@ -241,9 +266,9 @@ async def test_homework_list_shows_same_items(tg, vk, backend):
     for screen in (tg_list, vk_list):
         contains(screen, "математика", "параграф 12, задачи 3-5", "11.12")
         contains(screen, "физика", "лабораторная работа")
-        assert "homework.archive" in screen.actions
+        assert ActionID.HOMEWORK_ARCHIVE_TOGGLE in screen.actions
 
-    assert {"homework.archive"} <= tg_list.actions & vk_list.actions
+    assert {ActionID.HOMEWORK_ARCHIVE_TOGGLE} <= tg_list.actions & vk_list.actions
 
 
 @pytest.mark.anyio
@@ -287,8 +312,8 @@ async def test_homework_archive_toggle_identical(tg, vk, backend):
     )
 
     assert tg_list.lines == vk_list.lines
-    assert "homework.archive" in tg_list.actions
-    assert "homework.archive" in vk_list.actions
+    assert ActionID.HOMEWORK_ARCHIVE_TOGGLE in tg_list.actions
+    assert ActionID.HOMEWORK_ARCHIVE_TOGGLE in vk_list.actions
 
 
 @pytest.mark.anyio
@@ -299,8 +324,8 @@ async def test_homework_sort_toggle_identical(tg, vk, backend):
     )
 
     assert tg_list.lines == vk_list.lines
-    assert "homework.sort" in tg_list.actions
-    assert "homework.sort" in vk_list.actions
+    assert ActionID.HOMEWORK_SORT_TOGGLE in tg_list.actions
+    assert ActionID.HOMEWORK_SORT_TOGGLE in vk_list.actions
     assert any(
         call["sort_by"] == "subject"
         for name, call in backend.calls
@@ -363,8 +388,8 @@ async def test_homework_add_is_free_text_only(tg, vk, backend):
     tg_list = _last(await tg.message("/list"))
     vk_list = _last(await vk.message("/list"))
 
-    assert "homework.add" not in tg_list.actions
-    assert "homework.add" not in vk_list.actions
+    assert ActionID.HOMEWORK_ADD_START not in tg_list.actions
+    assert ActionID.HOMEWORK_ADD_START not in vk_list.actions
     assert await vk.callback("add:start") == []
 
     text = "Математика: параграф 12, задачи 3-5"
@@ -413,8 +438,8 @@ async def test_schedule_today_shows_same_lessons(tg, vk, backend):
     for screen in (tg_screen, vk_screen):
         contains(screen, "математика", day)
 
-    has_actions([tg_screen], {"schedule.view"})
-    has_actions([vk_screen], {"schedule.view"})
+    has_actions([tg_screen], {ActionID.SCHEDULE_VIEW_TAB})
+    has_actions([vk_screen], {ActionID.SCHEDULE_VIEW_TAB})
 
 
 @pytest.mark.anyio
@@ -433,9 +458,9 @@ async def test_schedule_view_offers_four_tabs_and_settings(tg, vk, backend):
         vk_screen = _last(await vk.callback("sched:view", view=tab))
 
         assert tg_screen.lines == vk_screen.lines
-        assert "schedule.view" in tg_screen.actions
-        assert "schedule.view" in vk_screen.actions
-        assert "schedule.settings" in vk_screen.actions
+        assert ActionID.SCHEDULE_VIEW_TAB in tg_screen.actions
+        assert ActionID.SCHEDULE_VIEW_TAB in vk_screen.actions
+        assert ActionID.SCHEDULE_MANAGE_OPEN in vk_screen.actions
 
 
 @pytest.mark.anyio
@@ -448,8 +473,14 @@ async def test_schedule_empty_state_identical(tg, vk, backend):
     vk_screen = _last(await vk.message("/schedule"))
 
     assert tg_screen.lines == vk_screen.lines
-    assert "schedule.settings.scope" in tg_screen.actions
-    assert "schedule.settings.scope" in vk_screen.actions
+    assert {
+        ActionID.SCHEDULE_SCOPE_GROUP,
+        ActionID.SCHEDULE_SCOPE_PERSONAL,
+    } <= tg_screen.actions
+    assert {
+        ActionID.SCHEDULE_SCOPE_GROUP,
+        ActionID.SCHEDULE_SCOPE_PERSONAL,
+    } <= vk_screen.actions
 
 
 # --- 7.1. Расписание: настройка ---------------------------------------------
@@ -462,7 +493,10 @@ async def test_schedule_settings_screen_identical(tg, vk, backend):
 
     assert tg_screen.lines == vk_screen.lines
     assert tg_screen.actions == vk_screen.actions
-    assert "schedule.settings.scope" in vk_screen.actions
+    assert {
+        ActionID.SCHEDULE_SCOPE_GROUP,
+        ActionID.SCHEDULE_SCOPE_PERSONAL,
+    } <= vk_screen.actions
 
 
 @pytest.mark.anyio
@@ -475,7 +509,7 @@ async def test_schedule_settings_for_member_identical(tg, vk, backend):
 
     assert tg_screen.lines == vk_screen.lines
     assert tg_screen.actions == vk_screen.actions
-    assert "schedule.settings.scope" not in vk_screen.actions
+    assert ActionID.SCHEDULE_SCOPE_GROUP not in vk_screen.actions
 
 
 @pytest.mark.anyio
@@ -486,9 +520,9 @@ async def test_schedule_manage_group_identical(tg, vk, backend):
     assert tg_screen.lines == vk_screen.lines
     assert tg_screen.actions == vk_screen.actions
     assert {
-        "schedule.edit",
-        "schedule.import",
-        "schedule.mode",
+        ActionID.SCHEDULE_EDIT_DAY_OPEN,
+        ActionID.SCHEDULE_IMPORT_START,
+        ActionID.SCHEDULE_MODE_BIWEEKLY,
     } <= vk_screen.actions
 
 
@@ -499,7 +533,7 @@ async def test_schedule_manage_personal_identical(tg, vk, backend):
 
     assert tg_screen.lines == vk_screen.lines
     assert tg_screen.actions == vk_screen.actions
-    assert "schedule.copy" in vk_screen.actions
+    assert ActionID.SCHEDULE_COPY in vk_screen.actions
 
 
 @pytest.mark.anyio
@@ -511,8 +545,8 @@ async def test_schedule_manage_personal_existing_identical(tg, vk, backend):
 
     assert tg_screen.lines == vk_screen.lines
     assert tg_screen.actions == vk_screen.actions
-    assert "schedule.clear" in vk_screen.actions
-    assert "schedule.copy" not in vk_screen.actions
+    assert ActionID.SCHEDULE_CLEAR_START in vk_screen.actions
+    assert ActionID.SCHEDULE_COPY not in vk_screen.actions
 
 
 @pytest.mark.anyio
@@ -543,7 +577,10 @@ async def test_schedule_day_edit_identical(tg, vk, backend):
 
     assert tg_screen.lines == vk_screen.lines
     assert tg_screen.actions == vk_screen.actions
-    assert {"schedule.delete", "schedule.add"} <= vk_screen.actions
+    assert {
+        ActionID.SCHEDULE_DELETE_START,
+        ActionID.SCHEDULE_ADD_START,
+    } <= vk_screen.actions
 
 
 @pytest.mark.anyio
@@ -581,7 +618,7 @@ async def test_schedule_add_prompt_identical(tg, vk, backend):
     )
 
     assert tg_screen.lines == vk_screen.lines
-    assert {"schedule.add.cancel"} <= vk_screen.actions
+    assert {ActionID.NAV_BACK} <= vk_screen.actions
 
 
 @pytest.mark.anyio
@@ -625,7 +662,7 @@ async def test_schedule_biweekly_prompt_identical(tg, vk, backend):
 
     assert tg_screen.lines == vk_screen.lines
     assert tg_screen.actions == vk_screen.actions
-    assert {"schedule.parity", "schedule.add.cancel"} <= vk_screen.actions
+    assert {ActionID.SCHEDULE_PARITY_SET, ActionID.NAV_BACK} <= vk_screen.actions
 
 
 @pytest.mark.anyio
@@ -683,7 +720,7 @@ async def test_schedule_import_preview_identical(tg, vk, backend):
 
     assert tg_screen.lines == vk_screen.lines
     assert tg_screen.actions == vk_screen.actions
-    assert "schedule.import.save" in vk_screen.actions
+    assert ActionID.SCHEDULE_IMPORT_APPEND in vk_screen.actions
 
 
 @pytest.mark.anyio

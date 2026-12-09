@@ -9,12 +9,15 @@ from __future__ import annotations
 
 import json
 
+from bot_shared.labels import (
+    BTN_GROUP,
+    BTN_HOMEWORK,
+    BTN_NOTIFICATIONS,
+    BTN_SCHEDULE,
+    BTN_SEARCH,
+)
+
 # Тексты нижней клавиатуры — контракт с диспетчером сообщений.
-BTN_HOMEWORK = "📋 Задания"
-BTN_SCHEDULE = "📅 Расписание"
-BTN_SEARCH = "🔍 Поиск"
-BTN_GROUP = "👥 Группа"
-BTN_NOTIFICATIONS = "🔔 Уведомления"
 BTN_APP = "📱 Приложение"
 
 MAIN_MENU_BUTTONS = frozenset(

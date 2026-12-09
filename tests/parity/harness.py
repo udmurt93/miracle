@@ -20,6 +20,7 @@ from aiogram.types import InlineKeyboardMarkup, ReplyKeyboardMarkup
 
 from bot import api_client
 from bot.api_client import ApiError
+from bot_shared.actions import ActionID, canonical_action
 from tests.unit.conftest import FakeSession, feed_callback, feed_message
 from vk_bot.fsm import Fsm
 from vk_bot.handlers import dispatch_callback, dispatch_message
@@ -195,6 +196,8 @@ _TG_CALLBACK_ACTIONS = (
     ("list:archive:", "homework.archive"),
     ("list:sort:", "homework.sort"),
     ("sched_view:", "schedule.view"),
+    ("sched_cfg:group", ActionID.SCHEDULE_SCOPE_GROUP),
+    ("sched_cfg:personal", ActionID.SCHEDULE_SCOPE_PERSONAL),
     ("sched_cfg:", "schedule.settings.scope"),
     ("sched_cfg", "schedule.settings"),
     ("sched_copy", "schedule.copy"),
@@ -204,6 +207,8 @@ _TG_CALLBACK_ACTIONS = (
     ("sched_del:", "schedule.delete"),
     ("sched_add:cancel", "schedule.add.cancel"),
     ("sched_add:", "schedule.add"),
+    ("sched_mode:biweekly", ActionID.SCHEDULE_MODE_BIWEEKLY),
+    ("sched_mode:weekly", ActionID.SCHEDULE_MODE_WEEKLY),
     ("sched_mode:", "schedule.mode"),
     ("sched_parity:", "schedule.parity"),
     ("sched_imp:start:", "schedule.import"),
@@ -294,6 +299,11 @@ _VK_COMMAND_ACTIONS = {
 }
 
 
+def _canonical(value: str | None) -> str | None:
+    """Старый логический ID стенда → Action ID каталога (или None)."""
+    return canonical_action(value) if value else None
+
+
 def _tg_action(label: str, callback_data: str | None) -> str | None:
     """TG: смысл берём из callback_data, подпись — только запасной вариант.
 
@@ -303,16 +313,16 @@ def _tg_action(label: str, callback_data: str | None) -> str | None:
     data = callback_data or ""
     for prefix, mapped in _TG_CALLBACK_ACTIONS:
         if data.startswith(prefix):
-            return mapped
-    return _action_from_label(label)
+            return _canonical(mapped)
+    return _canonical(_action_from_label(label))
 
 
 def _vk_action(label: str, action: dict) -> str | None:
     """VK: смысл берём из payload, подпись — только для `hw:list` и текста."""
     if action.get("type") == "open_app":
-        return "app:open"
+        return _canonical("app:open")
     if action.get("type") == "text":
-        return "menu:" + _normalize(label)
+        return _canonical("menu:" + _normalize(label))
 
     import json
 
@@ -322,22 +332,33 @@ def _vk_action(label: str, action: dict) -> str | None:
         payload = {}
     command = str(payload.get("command") or "")
 
+    if command in {"sched:scope", "sched:cfg_scope", "sched:import_scope"}:
+        if str(payload.get("scope") or "") == "personal":
+            return ActionID.SCHEDULE_SCOPE_PERSONAL
+        return ActionID.SCHEDULE_SCOPE_GROUP
+    if command == "sched:mode":
+        if str(payload.get("mode") or "") == "weekly":
+            return ActionID.SCHEDULE_MODE_WEEKLY
+        return ActionID.SCHEDULE_MODE_BIWEEKLY
+    if command == "sched:mode_weekly":
+        return ActionID.SCHEDULE_MODE_WEEKLY
+
     if command == "hw:list":
         # Одна команда на пагинацию и «К списку»: различаем по подписи.
         value = label.strip()
         low = _normalize(value)
         if "списк" in low:
-            return "homework.back"
+            return _canonical("homework.back")
         if value in ("◀", "▶"):
-            return "homework.page"
+            return ActionID.LIST_PREV_PAGE if value == "◀" else ActionID.LIST_NEXT_PAGE
         if value.startswith("🗄") or low.startswith("📋 актуальные"):
-            return "homework.archive"
-        return "homework.list"
+            return _canonical("homework.archive")
+        return _canonical("homework.list")
 
     mapped = _VK_COMMAND_ACTIONS.get(command)
     if mapped is not None:
-        return mapped
-    return _action_from_label(label)
+        return _canonical(mapped)
+    return _canonical(_action_from_label(label))
 
 
 
@@ -349,7 +370,7 @@ def _tg_screen(record: dict) -> Screen:
         for row in markup.keyboard:
             for button in row:
                 labels.append(button.text)
-                actions.add("menu:" + _normalize(button.text))
+                actions.add(canonical_action("menu:" + _normalize(button.text)))
     elif isinstance(markup, InlineKeyboardMarkup):
         for row in markup.inline_keyboard:
             for button in row:

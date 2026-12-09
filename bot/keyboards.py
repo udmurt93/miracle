@@ -39,10 +39,14 @@ from bot.formatting import (
 # Постоянная нижняя клавиатура (Шаг 19): разделы бота вместо слэш-команд.
 # Тексты кнопок — единственный контракт с хендлерами: по ним фильтруется
 # сообщение, поэтому они вынесены в константы, а не рассыпаны по коду.
-BTN_HOMEWORK = "📋 Задания"
-BTN_SCHEDULE = "📅 Расписание"
-BTN_SEARCH = "🔍 Поиск"
-BTN_GROUP = "👥 Группа"
+# С шага 29.2 подписи разделов общие с VK-ботом (`bot_shared.labels`).
+from bot_shared.labels import (
+    BTN_GROUP,
+    BTN_HOMEWORK,
+    BTN_SCHEDULE,
+    BTN_SEARCH,
+)
+
 MAIN_MENU_BUTTONS = frozenset({BTN_HOMEWORK, BTN_SCHEDULE, BTN_SEARCH, BTN_GROUP})
 
 # --- Уведомления о дедлайнах (Шаг 24.2a) ---
