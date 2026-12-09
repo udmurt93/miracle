@@ -12,6 +12,7 @@ import json
 import pytest
 
 from bot import api_client
+from vk_bot import formatting
 from vk_bot.fsm import Fsm
 from vk_bot.handlers import dispatch_callback, dispatch_message
 from vk_bot.keyboards import BTN_GROUP, empty_inline_keyboard, empty_keyboard
@@ -293,6 +294,21 @@ async def test_help_and_cancel(fake_bot, backend):
     await dispatch_message(fake_bot, message("Отмена"))
     assert fake_bot.fsm.get_state(100) is None
     assert "отменено" in fake_bot.menus[-1].casefold()
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("command", ["/today", "/import", "/add"])
+async def test_removed_vk_only_commands_are_not_commands(fake_bot, command):
+    """`/today`, `/import`, `/add` удалены: бот не открывает их экраны.
+
+    Расписание и импорт остаются в разделе «📅 Расписание», добавление ДЗ —
+    свободным текстом, как в TG.
+    """
+    await dispatch_message(fake_bot, message(command))
+
+    assert fake_bot.sent == []
+    assert fake_bot.edits == []
+    assert fake_bot.menus == [formatting.HELP_TEXT]
 
 
 @pytest.mark.anyio

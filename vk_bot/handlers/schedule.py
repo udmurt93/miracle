@@ -805,11 +805,6 @@ async def _handle_parity(bot, event, parity: str) -> dict | None:
 # --- импорт расписания ---
 
 
-async def handle_import(bot, message) -> None:
-    """`/import` — VK-only команда: сразу выбор области импорта."""
-    await _start_import(bot, message)
-
-
 async def _start_import(bot, event) -> None:
     try:
         status = await _load_status(_user_id(event))
@@ -1154,7 +1149,6 @@ __all__ = [
     "STATE_IMPORT_FILES",
     "STATE_PARITY",
     "handle_callback",
-    "handle_import",
     "handle_schedule",
     "handle_state_media",
     "handle_state_text",

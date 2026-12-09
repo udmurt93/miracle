@@ -260,7 +260,7 @@ def test_timezone_keyboard_paginates_all_offsets():
 
     assert len(offsets) == keyboards.TIMEZONE_PAGE_SIZE
     assert offsets[0] == keyboards.NOTIFICATION_TIMEZONE_OFFSETS[0]
-    assert any(p["command"] == "notif:tz_page" for p in payloads)
+    assert any(p["command"] == "notif:tz" for p in payloads)
 
 
 def test_format_timezone_label():

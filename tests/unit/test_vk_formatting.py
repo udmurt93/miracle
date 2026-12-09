@@ -123,11 +123,13 @@ def test_qr_caption_contains_code_and_vk_link():
     assert "https://vk.com/app777#join_ABC1234" in text
 
 
-def test_section_stub_mentions_next_update():
-    text = formatting.section_stub("📋 Задания")
+def test_help_text_lists_ready_sections_without_stale_promises():
+    text = formatting.HELP_TEXT
 
+    assert "Miracle" in text
     assert "📋 Задания" in text
-    assert "следующем обновлении" in text
+    assert "📅 Расписание" in text
+    assert "следующем обновлении" not in text
 
 
 # --- Шаг 27.4: задания, расписание и уведомления ---
@@ -292,7 +294,8 @@ def test_notification_settings_and_digest_are_plain_text():
 
     assert "19:00" in settings_text
     assert "UTC+3 (МСК)" in settings_text
-    assert "за 1 день" in settings_text
+    assert "За 1 день" in settings_text
+    assert "<b>" not in settings_text
     assert "Просрочено:" in digest_text
     assert "На завтра (09.12.2026):" in digest_text
     assert "👤" in digest_text

@@ -18,7 +18,6 @@ from vk_bot.handlers import (
     start,
 )
 from vk_bot.keyboards import (
-    BTN_ADD_HOMEWORK,
     BTN_GROUP,
     BTN_HOMEWORK,
     BTN_NOTIFICATIONS,
@@ -70,11 +69,8 @@ async def dispatch_message(bot, message) -> None:
     if lowered == "/leave":
         await groups.handle_leave_command(bot, message)
         return
-    if lowered in ("/schedule", "/today"):
+    if lowered in ("/schedule",):
         await schedule.handle_schedule(bot, message)
-        return
-    if lowered in ("/import",):
-        await schedule.handle_import(bot, message)
         return
     if lowered in ("/notifications",):
         await notifications.handle_notifications(bot, message)
@@ -86,21 +82,16 @@ async def dispatch_message(bot, message) -> None:
     if lowered in ("/list",):
         await homework.handle_homework(bot, message)
         return
-    if lowered in ("/add",):
-        await homework.handle_add_homework(bot, message)
-        return
 
     # Кнопки нижнего меню сбрасывают FSM — как в Telegram-боте.
-    # «Добавить ДЗ» и «Уведомления» скрыты из меню, но старые клавиатуры
-    # в чатах продолжают работать.
-    if text in MAIN_MENU_BUTTONS or text in (BTN_ADD_HOMEWORK, BTN_NOTIFICATIONS):
+    # «Уведомления» скрыта из меню, но старые клавиатуры в чатах продолжают
+    # работать.
+    if text in MAIN_MENU_BUTTONS or text == BTN_NOTIFICATIONS:
         bot.fsm.clear(message.user_id)
         if text == BTN_GROUP:
             await groups.handle_group(bot, message)
         elif text == BTN_HOMEWORK:
             await homework.handle_homework(bot, message)
-        elif text == BTN_ADD_HOMEWORK:
-            await homework.handle_add_homework(bot, message)
         elif text == BTN_SCHEDULE:
             await schedule.handle_schedule(bot, message)
         elif text == BTN_NOTIFICATIONS:
@@ -120,6 +111,8 @@ async def dispatch_message(bot, message) -> None:
             return
         if await schedule.handle_state_media(bot, message):
             return
+        if await notifications.handle_state_media(bot, message):
+            return
         if await homework.handle_free_media(bot, message):
             return
         await bot.send_main_menu(message.peer_id, _UNEXPECTED_MEDIA_TEXT)
@@ -137,11 +130,6 @@ async def dispatch_message(bot, message) -> None:
         return
 
     await bot.send_main_menu(message.peer_id, formatting.HELP_TEXT)
-
-
-async def _section_stub(bot, callback, title: str) -> dict | None:
-    await bot.send_main_menu(callback.peer_id, formatting.section_stub(title))
-    return None
 
 
 async def dispatch_callback(bot, callback) -> dict | None:

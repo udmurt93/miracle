@@ -36,11 +36,12 @@ HELP_TEXT = (
     "Miracle — трекер домашних заданий.\n\n"
     "Что умею:\n"
     "• /start — начало и меню\n"
+    "• 📋 Задания — список, поиск и добавление текстом\n"
+    "• 📅 Расписание — сегодня, неделя и импорт\n"
     "• 👥 Группа — приглашение, участники и настройки\n"
     "• /join КОД — войти в группу по коду\n"
     "• /leave — выйти из группы\n"
-    "• /cancel или «Отмена» — сбросить текущее действие\n\n"
-    "Задания и расписание подключаются в следующем обновлении."
+    "• /cancel или «Отмена» — сбросить текущее действие"
 )
 INVITE_CODE_PROMPT = (
     "Пришлите код приглашения одним сообщением или отправьте /cancel."
@@ -210,14 +211,6 @@ def format_qr_caption(status: dict, vk_app_id: int | None = None) -> str:
     return "\n".join(lines)
 
 
-def section_stub(title: str) -> str:
-    """Заглушка раздела: ядро готово, хэндлеры подключит Шаг 27.4."""
-    return (
-        f"{title} — раздел появится в следующем обновлении.\n"
-        "Пока доступны «👥 Группа» и /help."
-    )
-
-
 # --- Шаг 27.4: задания, расписание и уведомления ---
 
 NO_SUBJECT_TEXT = "Без предмета"
@@ -272,7 +265,7 @@ NOTIFICATION_BUCKET_LABELS = {
     3: "📆 Через 3 дня",
     7: "🗓 Через неделю",
 }
-NOTIFICATION_DAYS_EMPTY = "не выбраны"
+NOTIFICATION_DAYS_EMPTY = "Не выбраны"
 
 WEEKDAY_FULL_NAMES = (
     "понедельник",
@@ -929,9 +922,7 @@ def format_schedule_draft(draft: dict, scope: str) -> str:
 def _notification_days_text(days: list[int]) -> str:
     if not days:
         return NOTIFICATION_DAYS_EMPTY
-    return ", ".join(
-        NOTIF_DAY_LABELS.get(day, f"за {day} дн.").lower() for day in days
-    )
+    return ", ".join(NOTIF_DAY_LABELS.get(day, f"За {day} дн.") for day in days)
 
 
 def format_notification_settings(settings: dict) -> str:
@@ -945,10 +936,10 @@ def format_notification_settings(settings: dict) -> str:
 
     lines = [
         NOTIFICATION_SETTINGS_HEADER,
-        f"Статус: {'✅ включены' if enabled else '🔕 выключены'}",
+        f"Статус: {'✅ Включены' if enabled else '🔕 Выключены'}",
         f"Время отправки: ⏰ {notify_time}",
         f"Напоминания: {_notification_days_text(settings.get('days_before') or [])}",
-        f"Просроченные: {'✅ показывать' if overdue else '❌ скрыты'}",
+        f"Просроченные: {'✅ Включены' if overdue else '❌ Скрыты'}",
         f"Часовой пояс: {format_timezone_label(offset)} ({tz_mode})",
     ]
     return "\n".join(lines)
@@ -1063,7 +1054,6 @@ __all__ = [
     "member_role",
     "parse_deadline_input",
     "posting_policy_text",
-    "section_stub",
     "split_text",
     "subject_label",
 ]

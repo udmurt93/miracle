@@ -106,6 +106,15 @@ SCHEDULE_ENTRIES = [
     }
 ]
 
+NOTIFICATION_SETTINGS = {
+    "enabled": True,
+    "notify_time": "19:00",
+    "days_before": [1],
+    "include_overdue": True,
+    "timezone_offset_minutes": 180,
+    "timezone_is_manual": False,
+}
+
 
 # ---------------------------------------------------------------------------
 # Логический экран
@@ -203,6 +212,16 @@ _TG_CALLBACK_ACTIONS = (
     ("sched_imp:save:", "schedule.import.save"),
     ("sched_imp:cancel", "schedule.import.cancel"),
     ("search:cancel", "search.cancel"),
+    ("notif:open_list", "notifications.open_list"),
+    ("notif:toggle_enabled", "notifications.toggle"),
+    ("notif:toggle_overdue", "notifications.overdue"),
+    ("notif:time_custom", "notifications.time.custom"),
+    ("notif:set_time:", "notifications.time.set"),
+    ("notif:set_tz:", "notifications.timezone.set"),
+    ("notif:time", "notifications.time"),
+    ("notif:tz", "notifications.timezone"),
+    ("notif:day:", "notifications.days"),
+    ("notif:open", "notifications.open"),
     ("grp:qr", "group.qr"),
     ("grp:settings", "group.settings"),
     ("grp:leave", "group.leave"),
@@ -265,6 +284,16 @@ _VK_COMMAND_ACTIONS = {
     "members:policy": "members.policy",
     "settings:perm": "members.permission",
     "settings:policy": "members.policy",
+    "notif:open": "notifications.open",
+    "notif:toggle": "notifications.toggle",
+    "notif:overdue": "notifications.overdue",
+    "notif:day": "notifications.days",
+    "notif:time": "notifications.time",
+    "notif:time_custom": "notifications.time.custom",
+    "notif:time_set": "notifications.time.set",
+    "notif:tz": "notifications.timezone",
+    "notif:tz_page": "notifications.timezone",
+    "notif:tz_set": "notifications.timezone.set",
 }
 
 
@@ -379,6 +408,7 @@ class FakeBackend:
         self.members = [dict(member) for member in MEMBERS]
         self.items = [_copy_item(item) for item in HOMEWORK_ITEMS]
         self.entries = [dict(entry) for entry in SCHEDULE_ENTRIES]
+        self.notifications = dict(NOTIFICATION_SETTINGS)
         self.saved: list[dict] = []
         self.failures: dict[str, ApiError] = {}
         self.calls: list[tuple[str, dict]] = []
@@ -733,6 +763,25 @@ class FakeBackend:
             )
         return [dict(entry) for entry in self.entries]
 
+    async def get_notification_settings(self, user_id, *, platform="telegram", **kwargs):
+        self._enter("get_notification_settings", platform=platform)
+        return dict(self.notifications)
+
+    async def update_notification_settings(
+        self, user_id, fields, *, platform="telegram", **kwargs
+    ):
+        fields = dict(fields)
+        self._enter(
+            "update_notification_settings",
+            platform=platform,
+            fields=fields,
+        )
+        self.notifications.update(fields)
+        if "timezone_offset_minutes" in fields:
+            # Как бэкенд: ручной пояс включает ручной режим, флаг не нужен.
+            self.notifications["timezone_is_manual"] = True
+        return dict(self.notifications)
+
     def install(self, monkeypatch) -> None:
         for name in (
             "register_user",
@@ -755,6 +804,8 @@ class FakeBackend:
             "clear_personal_schedule",
             "draft_schedule",
             "bulk_save_schedule",
+            "get_notification_settings",
+            "update_notification_settings",
         ):
             monkeypatch.setattr(api_client, name, getattr(self, name))
 

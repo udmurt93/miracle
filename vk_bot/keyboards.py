@@ -11,7 +11,6 @@ import json
 
 # Тексты нижней клавиатуры — контракт с диспетчером сообщений.
 BTN_HOMEWORK = "📋 Задания"
-BTN_ADD_HOMEWORK = "➕ Добавить ДЗ"
 BTN_SCHEDULE = "📅 Расписание"
 BTN_SEARCH = "🔍 Поиск"
 BTN_GROUP = "👥 Группа"
@@ -264,7 +263,7 @@ def vk_invite_link(vk_app_id: int | None, invite_code: str) -> str:
 HOMEWORK_PAGE_SIZE = 2
 SCHEDULE_PAGE_SIZE = 8
 SUBJECT_PAGE_SIZE = 6
-TIMEZONE_PAGE_SIZE = 6
+TIMEZONE_PAGE_SIZE = 7
 
 HOMEWORK_SCOPE_GROUP = "group"
 HOMEWORK_SCOPE_PERSONAL = "personal"
@@ -427,8 +426,7 @@ def homework_list_keyboard(
             ),
         ]
         # «Добавить» остаётся в списке, пока хватает лимита кнопок: на
-        # многостраничном списке его место занимает навигация, а команда
-        # /add продолжает работать.
+        # многостраничном списке его место занимает навигация.
         if show_add and pages == 1:
             controls.append(callback_button("➕ Добавить", "add:start"))
         rows.append(controls)
@@ -1091,7 +1089,6 @@ def notification_settings_keyboard(settings: dict) -> dict:
                 callback_button(
                     f"🌍 Пояс: {format_timezone_label(offset)}",
                     "notif:tz",
-                    page=0,
                 )
             ],
         ],
@@ -1141,7 +1138,11 @@ def notification_time_cancel_keyboard() -> dict:
 
 
 def notification_timezone_keyboard(page: int = 0) -> dict:
-    """Часовые пояса по 6 на страницу: 9 кнопок, 5 рядов."""
+    """Часовые пояса по 7 на страницу: 9 кнопок, 6 рядов.
+
+    VK принимает не больше 10 кнопок и 6 рядов, поэтому 13 поясов TG
+    укладываются в две страницы: это единственное отличие от TG.
+    """
     values, page, pages = _page_slice(
         list(NOTIFICATION_TIMEZONE_OFFSETS), page, TIMEZONE_PAGE_SIZE
     )
@@ -1157,7 +1158,7 @@ def notification_timezone_keyboard(page: int = 0) -> dict:
         for index in range(0, len(values), 2)
     ]
     if pages > 1:
-        rows.append(_nav_row("notif:tz_page", page, pages))
+        rows.append(_nav_row("notif:tz", page, pages))
     rows.append([callback_button("◀ Назад", "notif:open")])
     return keyboard(rows, inline=True)
 
@@ -1176,7 +1177,6 @@ def notification_digest_keyboard() -> dict:
 
 
 __all__ = [
-    "BTN_ADD_HOMEWORK",
     "BTN_APP",
     "BTN_GROUP",
     "BTN_HOMEWORK",

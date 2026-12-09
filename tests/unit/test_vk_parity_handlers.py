@@ -367,7 +367,7 @@ async def test_notifications_time_preset_and_custom(
     assert "формат" in fake_bot.sent[-1]["text"].casefold()
     assert fake_bot.fsm.get_state(USER) == notifications_module.STATE_TIME_INPUT
 
-    await dispatch_message(fake_bot, message("7:5"))
+    await dispatch_message(fake_bot, message("7:05"))
     assert calls["update"][-1] == (USER, {"notify_time": "07:05"}, "vk")
     assert fake_bot.fsm.get_state(USER) is None
 
@@ -380,8 +380,4 @@ async def test_notifications_timezone_button(fake_bot, notifications_backend):
         fake_bot, callback("notif:tz_set", {"minutes": 300})
     )
 
-    assert calls["update"][-1] == (
-        USER,
-        {"timezone_offset_minutes": 300, "timezone_is_manual": True},
-        "vk",
-    )
+    assert calls["update"][-1] == (USER, {"timezone_offset_minutes": 300}, "vk")

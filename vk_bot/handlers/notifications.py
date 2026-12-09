@@ -1,11 +1,14 @@
-"""Раздел «Уведомления» VK-бота (Шаг 27.4).
+"""Раздел «Уведомления» VK-бота (Шаг 27.4, паритет — Шаг 28.6).
 
-Настройки напоминаний о дедлайнах: включение, список дней «за сколько»,
-время отправки, показ просроченных и часовой пояс. Значения совпадают с
-Telegram-ботом и Mini App — это один и тот же контракт бэкенда.
+Экран и поток совпадают с Telegram-ботом (`bot/handlers/notifications.py`):
+единый экран настроек, подменю времени и часового пояса, ручной ввод времени.
+Значения — один контракт бэкенда, поэтому тексты собирает
+`vk_bot.formatting.format_notification_settings`.
 
-Клавиатура укладывается в лимит VK (10 кнопок, 6 рядов), поэтому часовые
-пояса разбиты на страницы.
+VK ограничивает inline-клавиатуру 10 кнопками и 6 рядами, поэтому часовые
+пояса разбиты на две страницы — это единственное транспортное отличие.
+Ошибки типизированы как в TG: 5xx и сеть — «сервис недоступен», остальное —
+общий текст; «вы не в группе» здесь не используется, настройки личные.
 """
 
 from __future__ import annotations
@@ -17,6 +20,7 @@ import httpx
 
 from bot import api_client
 from bot.api_client import ApiError
+from bot.formatting import TEXT_EXPECTED_HINT
 from vk_bot import formatting
 from vk_bot.keyboards import (
     NOTIF_DAYS_BEFORE,
@@ -31,20 +35,19 @@ logger = logging.getLogger("miracle.vk_bot.notifications")
 STATE_TIME_INPUT = "notif_time_input"
 NOTIFICATION_STATES = frozenset({STATE_TIME_INPUT})
 
-SERVICE_UNAVAILABLE_TEXT = "Сервис временно недоступен, попробуйте через минуту."
-GENERIC_ERROR_TEXT = "Что-то пошло не так. Попробуйте позже."
-NOT_IN_GROUP_TEXT = "Вы не в группе."
-NO_GROUP_HINT = (
-    "Настройки уведомлений доступны участникам группы. Создайте группу или "
-    "войдите по коду приглашения."
-)
-TIME_PROMPT = (
-    "⏰ Пришлите время в формате ЧЧ:ММ (например, 19:00).\n"
-    "Часы и минуты — через двоеточие."
-)
-TIME_INVALID_TEXT = "Не понял время. Нужен формат ЧЧ:ММ, например 19:00."
+SERVICE_UNAVAILABLE_TEXT = formatting.SERVICE_UNAVAILABLE_TEXT
+GENERIC_ERROR_TEXT = formatting.GENERIC_ERROR_TEXT
 
-_TIME_PATTERN = re.compile(r"^(?P<hour>[01]?\d|2[0-3]):(?P<minute>[0-5]?\d)$")
+TIME_PROMPT = (
+    "⏰ Во сколько присылать сводку?\n"
+    "Напишите время в формате HH:MM, например 19:30."
+)
+TIME_INVALID_TEXT = "Не понял время. Напишите в формате HH:MM, например 19:30."
+TIME_MENU_TEXT = "⏰ Время отправки\nВыберите время:"
+TIMEZONE_PROMPT_TEXT = "🌍 Часовой пояс\nВыберите свой пояс:"
+
+# «19:30» или «9:30», ровно как `parse_time_input` Telegram-бота.
+_TIME_PATTERN = re.compile(r"^\s*(\d{1,2}):(\d{2})\s*$")
 
 
 def _is_callback(event) -> bool:
@@ -78,8 +81,7 @@ def _log_error(error: Exception, context: str) -> None:
 
 
 def _api_error_text(error: ApiError) -> str:
-    if error.status_code == 404:
-        return NOT_IN_GROUP_TEXT
+    """Тот же выбор текста, что в TG: 5xx — сервис, остальное — общий."""
     if error.status_code >= 500:
         return SERVICE_UNAVAILABLE_TEXT
     return GENERIC_ERROR_TEXT
@@ -87,21 +89,18 @@ def _api_error_text(error: ApiError) -> str:
 
 def parse_time_input(text: str) -> str | None:
     """Проверить и нормализовать «ЧЧ:ММ»; None — формат неверный."""
-    match = _TIME_PATTERN.match((text or "").strip())
+    match = _TIME_PATTERN.match(text or "")
     if match is None:
         return None
-    return f"{int(match.group('hour')):02d}:{int(match.group('minute')):02d}"
+    hours, minutes = int(match.group(1)), int(match.group(2))
+    if not (0 <= hours <= 23 and 0 <= minutes <= 59):
+        return None
+    return f"{hours:02d}:{minutes:02d}"
 
 
-async def _load_settings(user_id: int) -> dict | None:
-    try:
-        return await api_client.get_notification_settings(user_id, platform="vk")
-    except ApiError as error:
-        logger.warning("Cannot load VK notification settings: %s", error)
-        return None
-    except httpx.HTTPError as error:
-        logger.warning("Cannot load VK notification settings: %s", error)
-        return None
+async def _load_settings(user_id: int) -> dict:
+    """Прочитать настройки; ошибка поднимается вызывающему для текста."""
+    return await api_client.get_notification_settings(user_id, platform="vk")
 
 
 async def _show_settings(bot, event, settings: dict) -> None:
@@ -113,21 +112,31 @@ async def _show_settings(bot, event, settings: dict) -> None:
     )
 
 
+async def _open_settings(bot, event) -> None:
+    """Открыть экран настроек — общий вход для команды и callback."""
+    try:
+        settings = await _load_settings(_user_id(event))
+    except ApiError as error:
+        _log_error(error, "get_notification_settings")
+        await _show(bot, event, _api_error_text(error))
+        return
+    except httpx.HTTPError as error:
+        _log_error(error, "get_notification_settings")
+        await _show(bot, event, SERVICE_UNAVAILABLE_TEXT)
+        return
+    await _show_settings(bot, event, settings)
+
+
 async def handle_notifications(bot, message) -> None:
     """Открыть экран настроек уведомлений."""
-    user_id = _user_id(message)
-    settings = await _load_settings(user_id)
-    if settings is None:
-        await _show(bot, message, NO_GROUP_HINT)
-        return
-    await _show_settings(bot, message, settings)
+    await _open_settings(bot, message)
 
 
-async def _patch(bot, event, fields: dict) -> dict | None:
-    user_id = _user_id(event)
+async def _patch(bot, event, fields: dict, toast: str) -> dict | None:
+    """PATCH настроек и перерисовка; ответ бэкенда уже содержит состояние."""
     try:
         settings = await api_client.update_notification_settings(
-            user_id, fields, platform="vk"
+            _user_id(event), fields, platform="vk"
         )
     except ApiError as error:
         _log_error(error, "update_notification_settings")
@@ -136,7 +145,20 @@ async def _patch(bot, event, fields: dict) -> dict | None:
         _log_error(error, "update_notification_settings")
         return {"type": "show_snackbar", "text": SERVICE_UNAVAILABLE_TEXT}
     await _show_settings(bot, event, settings)
-    return {"type": "show_snackbar", "text": "Сохранено"}
+    return {"type": "show_snackbar", "text": toast}
+
+
+async def _read_for_toggle(bot, event) -> dict | None:
+    """Прочитать настройки перед переключением; ошибку показывает snackbar."""
+    try:
+        return await _load_settings(_user_id(event))
+    except (ApiError, httpx.HTTPError) as error:
+        _log_error(error, "get_notification_settings")
+        return None
+
+
+def _toggle_failed() -> dict:
+    return {"type": "show_snackbar", "text": GENERIC_ERROR_TEXT}
 
 
 async def handle_callback(bot, callback) -> dict | None:
@@ -145,61 +167,68 @@ async def handle_callback(bot, callback) -> dict | None:
     user_id = _user_id(callback)
 
     if command == "notif:open":
-        settings = await _load_settings(user_id)
-        if settings is None:
-            await _show(bot, callback, NO_GROUP_HINT)
-            return None
-        await _show_settings(bot, callback, settings)
+        await _open_settings(bot, callback)
         return None
 
     if command == "notif:toggle":
-        settings = await _load_settings(user_id)
+        settings = await _read_for_toggle(bot, callback)
         if settings is None:
-            return {"type": "show_snackbar", "text": NOT_IN_GROUP_TEXT}
-        return await _patch(bot, callback, {"enabled": not settings.get("enabled")})
-
-    if command == "notif:overdue":
-        settings = await _load_settings(user_id)
-        if settings is None:
-            return {"type": "show_snackbar", "text": NOT_IN_GROUP_TEXT}
+            return _toggle_failed()
+        enabled = not settings.get("enabled")
         return await _patch(
             bot,
             callback,
-            {"include_overdue": not settings.get("include_overdue")},
+            {"enabled": enabled},
+            "Уведомления включены" if enabled else "Уведомления выключены",
+        )
+
+    if command == "notif:overdue":
+        settings = await _read_for_toggle(bot, callback)
+        if settings is None:
+            return _toggle_failed()
+        include_overdue = not settings.get("include_overdue")
+        return await _patch(
+            bot,
+            callback,
+            {"include_overdue": include_overdue},
+            (
+                "Просроченные показываются"
+                if include_overdue
+                else "Просроченные скрыты"
+            ),
         )
 
     if command == "notif:day":
-        settings = await _load_settings(user_id)
+        settings = await _read_for_toggle(bot, callback)
         if settings is None:
-            return {"type": "show_snackbar", "text": NOT_IN_GROUP_TEXT}
+            return _toggle_failed()
         try:
             day = int(payload.get("day"))
         except (TypeError, ValueError):
-            return None
+            return _toggle_failed()
         if day not in NOTIF_DAYS_BEFORE:
-            return None
-        days = list(settings.get("days_before") or [])
+            return _toggle_failed()
+        days = set(settings.get("days_before") or [])
         if day in days:
-            days.remove(day)
+            days.discard(day)
         else:
-            days.append(day)
-        return await _patch(bot, callback, {"days_before": sorted(days)})
-
-    if command == "notif:time":
-        await _show(
+            days.add(day)
+        return await _patch(
             bot,
             callback,
-            "⏰ Выберите время отправки сводки.",
-            notification_time_keyboard(),
+            {"days_before": sorted(days)},
+            "Напоминание добавлено" if day in days else "Напоминание убрано",
         )
+
+    if command == "notif:time":
+        await _show(bot, callback, TIME_MENU_TEXT, notification_time_keyboard())
         return None
 
     if command == "notif:time_set":
-        time_value = str(payload.get("time") or "")
-        parsed = parse_time_input(time_value)
+        parsed = parse_time_input(str(payload.get("time") or ""))
         if parsed is None:
-            return {"type": "show_snackbar", "text": TIME_INVALID_TEXT}
-        return await _patch(bot, callback, {"notify_time": parsed})
+            return {"type": "show_snackbar", "text": GENERIC_ERROR_TEXT}
+        return await _patch(bot, callback, {"notify_time": parsed}, "Время сохранено")
 
     if command == "notif:time_custom":
         bot.fsm.clear(user_id)
@@ -208,20 +237,15 @@ async def handle_callback(bot, callback) -> dict | None:
         return None
 
     if command == "notif:tz":
+        try:
+            page = int(payload.get("page") or 0)
+        except (TypeError, ValueError):
+            page = 0
         await _show(
             bot,
             callback,
-            "🌍 Выберите часовой пояс.",
-            notification_timezone_keyboard(int(payload.get("page") or 0)),
-        )
-        return None
-
-    if command == "notif:tz_page":
-        await _show(
-            bot,
-            callback,
-            "🌍 Выберите часовой пояс.",
-            notification_timezone_keyboard(int(payload.get("page") or 0)),
+            TIMEZONE_PROMPT_TEXT,
+            notification_timezone_keyboard(page),
         )
         return None
 
@@ -229,11 +253,13 @@ async def handle_callback(bot, callback) -> dict | None:
         try:
             minutes = int(payload.get("minutes"))
         except (TypeError, ValueError):
-            return None
+            return {"type": "show_snackbar", "text": GENERIC_ERROR_TEXT}
+        # Ручной режим включает сам бэкенд: отдельный флаг не нужен.
         return await _patch(
             bot,
             callback,
-            {"timezone_offset_minutes": minutes, "timezone_is_manual": True},
+            {"timezone_offset_minutes": minutes},
+            "Часовой пояс сохранён",
         )
 
     logger.info("Unknown VK notifications callback: %s", command)
@@ -271,11 +297,24 @@ async def handle_state_text(bot, message) -> bool:
     return True
 
 
+async def handle_state_media(bot, message) -> bool:
+    """Медиа вместо времени: просим текст, состояние сохраняем (как в TG)."""
+    if bot.fsm.get_state(_user_id(message)) != STATE_TIME_INPUT:
+        return False
+    await _show(bot, message, TEXT_EXPECTED_HINT, notification_time_cancel_keyboard())
+    return True
+
+
 __all__ = [
+    "GENERIC_ERROR_TEXT",
     "NOTIFICATION_STATES",
+    "SERVICE_UNAVAILABLE_TEXT",
     "STATE_TIME_INPUT",
+    "TIME_INVALID_TEXT",
+    "TIME_PROMPT",
     "handle_callback",
     "handle_notifications",
+    "handle_state_media",
     "handle_state_text",
     "parse_time_input",
 ]

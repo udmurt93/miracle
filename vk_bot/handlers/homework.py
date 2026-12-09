@@ -164,12 +164,13 @@ def keyboards_onboarding() -> dict:
     return onboarding_keyboard()
 
 
-async def _ensure_group(user_id: int) -> dict | None:
-    try:
-        return await api_client.get_my_group(user_id, platform="vk")
-    except (ApiError, httpx.HTTPError) as error:
-        _log_error(error, "get_my_group")
-        return None
+async def _ensure_group(user_id: int) -> dict:
+    """Текущая группа; ошибки бэкенда поднимаются вызывающему.
+
+    Возвращать None на любую ошибку нельзя: 5xx иначе выглядел бы как
+    «вы не в группе» и уводил в онбординг.
+    """
+    return await api_client.get_my_group(user_id, platform="vk")
 
 
 # --- свободный текст: черновик ДЗ (Шаг 28.2) ---
@@ -719,7 +720,16 @@ async def handle_add_homework(bot, event) -> None:
     """Начать добавление: сначала выбираем область."""
     user_id = _user_id(event)
     bot.fsm.clear(user_id)
-    group = await _ensure_group(user_id)
+    try:
+        group = await _ensure_group(user_id)
+    except ApiError as error:
+        _log_error(error, "get_my_group")
+        await _show(bot, event, _api_error_text(error))
+        return
+    except httpx.HTTPError as error:
+        _log_error(error, "get_my_group")
+        await _show(bot, event, SERVICE_UNAVAILABLE_TEXT)
+        return
     if group is None:
         await _onboarding(bot, event)
         return

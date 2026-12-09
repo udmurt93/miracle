@@ -410,7 +410,7 @@ async def test_vk_homework_full_lifecycle_with_photo(session_factory, monkeypatc
     async with backend_client(session_factory, monkeypatch) as client:
         await _create_vk_group(client)
 
-        await bot.handle_message(user_message("/add"))
+        await bot.handle_callback(user_callback("add:start"))
         await bot.handle_callback(
             user_callback("add:scope", payload={"scope": "group"})
         )
@@ -513,13 +513,13 @@ async def test_vk_member_adds_personal_homework_with_document(
         )
         assert joined.status_code == 200
 
-        await bot.handle_message(user_message("/add"))
+        await bot.handle_callback(user_callback("add:start"))
         # Участник без права публикации видит только личный вариант.
-        commands = [payload["command"] for payload in _payloads(vk.sent[-1])]
+        commands = [payload["command"] for payload in _payloads(vk.edits[-1])]
         assert "add:scope" in commands
         assert all(
             payload.get("scope") != "group"
-            for payload in _payloads(vk.sent[-1])
+            for payload in _payloads(vk.edits[-1])
             if payload["command"] == "add:scope"
         )
 
