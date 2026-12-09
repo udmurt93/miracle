@@ -207,6 +207,14 @@ _VK_COMMAND_ACTIONS = {
     "hw:delete_yes": "homework.delete.confirm",
     "hw:delete_no": "homework.delete.cancel",
     "hw:list": "homework.list",
+    "hw:sort": "homework.sort",
+    "hw:archive": "homework.archive",
+    "hw:edit_subject": "homework.edit.subject",
+    "hw:edit_description": "homework.edit.description",
+    "hw:edit_deadline": "homework.edit.deadline",
+    "hw:edit_attachments": "homework.files",
+    "hw:edit_back": "homework.back",
+    "hw:edit_cancel": "homework.edit.cancel",
     "hw:search_cancel": "search.cancel",
     "hw:draft_confirm": "homework.draft.confirm",
     "hw:draft_clarify": "homework.draft.clarify",
@@ -258,16 +266,15 @@ def _vk_action(label: str, action: dict) -> str | None:
     command = str(payload.get("command") or "")
 
     if command == "hw:list":
-        # Одна команда на архив, область, пагинацию и «К списку»: различаем
-        # по подписи, иначе кнопка «◀ К списку» станет фильтром архива.
+        # Одна команда на пагинацию и «К списку»: различаем по подписи.
         value = label.strip()
         low = _normalize(value)
-        if value.startswith(("◀", "▶")):
+        if "списк" in low:
+            return "homework.back"
+        if value in ("◀", "▶"):
             return "homework.page"
         if value.startswith("🗄") or low.startswith("📋 актуальные"):
             return "homework.archive"
-        if value.startswith("📚") or value.startswith("👥"):
-            return "homework.scope"
         return "homework.list"
 
     mapped = _VK_COMMAND_ACTIONS.get(command)

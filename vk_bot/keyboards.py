@@ -257,32 +257,17 @@ def vk_invite_link(vk_app_id: int | None, invite_code: str) -> str:
 # --- Шаг 27.4: задания, расписание и уведомления ---
 #
 # VK разрешает не больше 10 кнопок и 6 рядов. Поэтому длинные списки режем
-# на страницы, а действия задания живут в его карточке, а не в каждой строке
-# списка: иначе уже четыре задания упираются в лимит.
+# на страницы по два задания: в каждой строке — inline-отметка, файлы и вход
+# в карточку. Карточка добавляет правку/удаление и остаётся VK-only экраном,
+# потому что в TG этих действий в отдельной карточке нет.
 
-HOMEWORK_PAGE_SIZE = 4
+HOMEWORK_PAGE_SIZE = 2
 SCHEDULE_PAGE_SIZE = 8
 SUBJECT_PAGE_SIZE = 6
 TIMEZONE_PAGE_SIZE = 6
 
-HOMEWORK_SCOPE_ALL = "all"
 HOMEWORK_SCOPE_GROUP = "group"
 HOMEWORK_SCOPE_PERSONAL = "personal"
-HOMEWORK_SCOPES = (
-    HOMEWORK_SCOPE_ALL,
-    HOMEWORK_SCOPE_GROUP,
-    HOMEWORK_SCOPE_PERSONAL,
-)
-HOMEWORK_SCOPE_LABELS = {
-    HOMEWORK_SCOPE_ALL: "📚 Все",
-    HOMEWORK_SCOPE_GROUP: "👥 Групповые",
-    HOMEWORK_SCOPE_PERSONAL: "👤 Личные",
-}
-HOMEWORK_SCOPE_NEXT = {
-    HOMEWORK_SCOPE_ALL: HOMEWORK_SCOPE_GROUP,
-    HOMEWORK_SCOPE_GROUP: HOMEWORK_SCOPE_PERSONAL,
-    HOMEWORK_SCOPE_PERSONAL: HOMEWORK_SCOPE_ALL,
-}
 
 SCHEDULE_SCOPE_EFFECTIVE = "effective"
 SCHEDULE_SCOPE_GROUP = "group"
@@ -366,11 +351,19 @@ def homework_list_keyboard(
     user_id: int,
     page: int = 0,
     include_archived: bool = False,
-    scope: str = HOMEWORK_SCOPE_ALL,
+    sort_by: str = "deadline",
+    show_controls: bool = True,
+    show_add: bool = True,
 ) -> dict:
-    """Список заданий: 4 строки-задания + фильтры + навигация (6 рядов)."""
-    if scope not in HOMEWORK_SCOPES:
-        scope = HOMEWORK_SCOPE_ALL
+    """Список заданий: 2 строки-задания + фильтры + навигация.
+
+    В строке задания — те же действия, что в первой строке TG-списка:
+    inline-отметка выполнения, вложения и вход в карточку (в карточке —
+    правка и удаление). Сортировка и архив переключаются отдельными
+    кнопками, как в TG; пагинация — вынужденное различие VK.
+    """
+    if sort_by not in ("subject", "deadline"):
+        sort_by = "deadline"
     visible, page, pages = _page_slice(items, page, HOMEWORK_PAGE_SIZE)
     archive_flag = 1 if include_archived else 0
     rows: list[list[dict]] = []
@@ -378,60 +371,87 @@ def homework_list_keyboard(
     start = page * HOMEWORK_PAGE_SIZE
     for offset, item in enumerate(visible, start=1):
         completed = _is_completed(item, user_id)
-        marker = "✅" if completed else "📋"
+        marker = "↩️" if completed else "✅"
         label = _short(item.get("description") or "Без описания", 30)
-        rows.append(
-            [
+        row = [
+            callback_button(
+                f"{marker} {start + offset}. {label}",
+                "hw:toggle",
+                id=int(item["id"]),
+                archive=archive_flag,
+                sort=sort_by,
+                page=page,
+                view="list",
+            )
+        ]
+        attachments = item.get("attachments") or []
+        if attachments:
+            row.append(
                 callback_button(
-                    f"{marker} {start + offset}. {label}",
-                    "hw:card",
+                    f"📎 Файлы ({len(attachments)})",
+                    "hw:files",
                     id=int(item["id"]),
                     archive=archive_flag,
-                    scope=scope,
+                    sort=sort_by,
                     page=page,
+                    view="list",
                 )
-            ]
-        )
-
-    rows.append(
-        [
+            )
+        row.append(
             callback_button(
-                "📋 Актуальные" if include_archived else "🗄 Архив",
-                "hw:list",
-                archive=0 if include_archived else 1,
-                scope=scope,
-                page=0,
+                "📋 Открыть",
+                "hw:card",
+                id=int(item["id"]),
+                archive=archive_flag,
+                sort=sort_by,
+                page=page,
+            )
+        )
+        rows.append(row)
+
+    if show_controls:
+        target = "subject" if sort_by == "deadline" else "deadline"
+        sort_label = (
+            "📚 По предметам" if sort_by == "deadline" else "🔥 По срочности"
+        )
+        controls = [
+            callback_button(
+                sort_label, "hw:sort", sort=target, archive=archive_flag, page=0
             ),
             callback_button(
-                HOMEWORK_SCOPE_LABELS[scope],
-                "hw:list",
-                archive=archive_flag,
-                scope=HOMEWORK_SCOPE_NEXT[scope],
+                "📋 Актуальные" if include_archived else "🗄 Архив",
+                "hw:archive",
+                archive=0 if include_archived else 1,
+                sort=sort_by,
                 page=0,
             ),
         ]
-    )
-    last_row = [callback_button("➕ Добавить", "add:start")]
+        # «Добавить» остаётся в списке, пока хватает лимита кнопок: на
+        # многостраничном списке его место занимает навигация, а команда
+        # /add продолжает работать.
+        if show_add and pages == 1:
+            controls.append(callback_button("➕ Добавить", "add:start"))
+        rows.append(controls)
+
     if pages > 1:
-        last_row.extend(
+        rows.append(
             [
                 callback_button(
                     "◀",
                     "hw:list",
                     archive=archive_flag,
-                    scope=scope,
+                    sort=sort_by,
                     page=max(0, page - 1),
                 ),
                 callback_button(
                     "▶",
                     "hw:list",
                     archive=archive_flag,
-                    scope=scope,
+                    sort=sort_by,
                     page=min(pages - 1, page + 1),
                 ),
             ]
         )
-    rows.append(last_row)
     return keyboard(rows, inline=True)
 
 
@@ -440,7 +460,7 @@ def homework_card_keyboard(
     *,
     user_id: int,
     archive: int = 0,
-    scope: str = HOMEWORK_SCOPE_ALL,
+    sort_by: str = "deadline",
     page: int = 0,
 ) -> dict:
     """Карточка задания: отметка, файлы, правка/удаление, назад."""
@@ -453,8 +473,9 @@ def homework_card_keyboard(
                 "hw:toggle",
                 id=item_id,
                 archive=archive,
-                scope=scope,
+                sort=sort_by,
                 page=page,
+                view="card",
             )
         ]
     ]
@@ -482,7 +503,7 @@ def homework_card_keyboard(
                 "◀ К списку",
                 "hw:list",
                 archive=archive,
-                scope=scope,
+                sort=sort_by,
                 page=page,
             )
         ]
@@ -491,8 +512,12 @@ def homework_card_keyboard(
 
 
 def homework_edit_keyboard(item: dict) -> dict:
-    """Меню правки задания: предмет, описание, срок, вложения, назад."""
+    """Меню правки задания: предмет, описание, срок, вложения, назад.
+
+    Набор повторяет TG: удаление живёт в карточке/списке, а не в меню правки.
+    """
     item_id = int(item["id"])
+    attachments_count = len(item.get("attachments") or [])
     return keyboard(
         [
             [
@@ -501,15 +526,16 @@ def homework_edit_keyboard(item: dict) -> dict:
             ],
             [
                 callback_button("📅 Срок", "hw:edit_deadline", id=item_id),
-                callback_button(
-                    f"📎 Вложения ({len(item.get('attachments') or [])})",
-                    "hw:edit_attachments",
-                    id=item_id,
-                ),
             ],
             [
-                callback_button("🗑 Удалить", "hw:delete", id=item_id),
-                callback_button("◀ Назад", "hw:edit_back", id=item_id),
+                callback_button(
+                    f"📎 Вложения ({attachments_count}/5)",
+                    "hw:edit_attachments",
+                    id=item_id,
+                )
+            ],
+            [
+                callback_button("◀️ Назад", "hw:edit_back", id=item_id),
             ],
         ],
         inline=True,
@@ -939,7 +965,7 @@ def notification_digest_keyboard() -> dict:
     return keyboard(
         [
             [
-                callback_button("📋 Открыть задания", "hw:list", archive=0, scope="all", page=0),
+                callback_button("📋 Открыть задания", "hw:list", archive=0, page=0),
                 callback_button("🔔 Настройки", "notif:open"),
             ]
         ],
@@ -956,11 +982,7 @@ __all__ = [
     "BTN_SCHEDULE",
     "BTN_SEARCH",
     "HOMEWORK_PAGE_SIZE",
-    "HOMEWORK_SCOPES",
-    "HOMEWORK_SCOPE_ALL",
     "HOMEWORK_SCOPE_GROUP",
-    "HOMEWORK_SCOPE_LABELS",
-    "HOMEWORK_SCOPE_NEXT",
     "HOMEWORK_SCOPE_PERSONAL",
     "MAIN_MENU_BUTTONS",
     "MAX_INLINE_BUTTONS",

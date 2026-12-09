@@ -486,14 +486,16 @@ async def _show_list(
     *,
     page: int = 0,
     include_archived: bool = False,
-    scope: str = "all",
+    sort_by: str = "deadline",
 ) -> None:
+    if sort_by not in ("subject", "deadline"):
+        sort_by = "deadline"
     user_id = _user_id(event)
     try:
         items = await api_client.list_homework(
             user_id,
             include_archived,
-            scope=scope,
+            sort_by=sort_by,
             platform="vk",
         )
     except ApiError as error:
@@ -514,7 +516,7 @@ async def _show_list(
         user_id,
         page=page,
         include_archived=include_archived,
-        scope=scope,
+        sort_by=sort_by,
     )
     from vk_bot.keyboards import homework_list_keyboard
 
@@ -523,7 +525,7 @@ async def _show_list(
         user_id=user_id,
         page=page,
         include_archived=include_archived,
-        scope=scope,
+        sort_by=sort_by,
     )
     await _show(bot, event, text, keyboard)
 
@@ -565,21 +567,20 @@ async def _send_search_results(bot, event, query: str) -> None:
     if items is None:
         await _onboarding(bot, event)
         return
-    from vk_bot.keyboards import keyboard, callback_button
+    from vk_bot.keyboards import homework_list_keyboard
 
     await _show(
         bot,
         event,
         formatting.format_search_results(items, user_id, text),
-        keyboard(
-            [
-                [
-                    callback_button(
-                        "📋 К заданиям", "hw:list", archive=0, scope="all", page=0
-                    )
-                ]
-            ],
-            inline=True,
+        homework_list_keyboard(
+            items,
+            user_id=user_id,
+            page=0,
+            include_archived=False,
+            sort_by="subject",
+            show_controls=False,
+            show_add=False,
         ),
     )
 
@@ -603,7 +604,7 @@ async def _show_card(
     item: dict,
     *,
     archive: int = 0,
-    scope: str = "all",
+    sort_by: str = "deadline",
     page: int = 0,
 ) -> None:
     from vk_bot.keyboards import homework_card_keyboard
@@ -616,7 +617,7 @@ async def _show_card(
             item,
             user_id=_user_id(event),
             archive=archive,
-            scope=scope,
+            sort_by=sort_by,
             page=page,
         ),
     )
@@ -633,7 +634,7 @@ async def _card_from_payload(bot, event, payload: dict) -> None:
         event,
         item,
         archive=int(payload.get("archive") or 0),
-        scope=str(payload.get("scope") or "all"),
+        sort_by=str(payload.get("sort") or "deadline"),
         page=int(payload.get("page") or 0),
     )
 
@@ -651,7 +652,16 @@ async def _toggle(bot, event, payload: dict) -> dict | None:
         _log_error(error, "toggle_completion")
         return {"type": "show_snackbar", "text": SERVICE_UNAVAILABLE_TEXT}
     completed = bool(result.get("completed"))
-    await _card_from_payload(bot, event, payload)
+    if str(payload.get("view") or "list") == "card":
+        await _card_from_payload(bot, event, payload)
+    else:
+        await _show_list(
+            bot,
+            event,
+            page=int(payload.get("page") or 0),
+            include_archived=bool(int(payload.get("archive") or 0)),
+            sort_by=str(payload.get("sort") or "deadline"),
+        )
     return {
         "type": "show_snackbar",
         "text": "Отмечено ✅" if completed else "Отметка снята",
@@ -915,7 +925,7 @@ async def _save_homework(bot, event) -> dict | None:
             [
                 [
                     callback_button(
-                        "📋 К заданиям", "hw:list", archive=0, scope="all", page=0
+                        "📋 К заданиям", "hw:list", archive=0, page=0
                     ),
                     callback_button("➕ Ещё", "add:start"),
                 ]
@@ -1079,7 +1089,25 @@ async def handle_callback(bot, callback) -> dict | None:
             callback,
             page=int(payload.get("page") or 0),
             include_archived=bool(int(payload.get("archive") or 0)),
-            scope=str(payload.get("scope") or "all"),
+            sort_by=str(payload.get("sort") or "deadline"),
+        )
+        return None
+
+    if command == "hw:archive":
+        await _show_list(
+            bot,
+            callback,
+            include_archived=bool(int(payload.get("archive") or 0)),
+            sort_by=str(payload.get("sort") or "deadline"),
+        )
+        return None
+
+    if command == "hw:sort":
+        await _show_list(
+            bot,
+            callback,
+            include_archived=bool(int(payload.get("archive") or 0)),
+            sort_by=str(payload.get("sort") or "subject"),
         )
         return None
 
@@ -1241,7 +1269,12 @@ async def handle_callback(bot, callback) -> dict | None:
             _log_error(error, "delete_homework")
             return {"type": "show_snackbar", "text": SERVICE_UNAVAILABLE_TEXT}
         bot.fsm.clear(user_id)
-        await _show_list(bot, callback)
+        await _show_list(
+            bot,
+            callback,
+            include_archived=bool(int(payload.get("archive") or 0)),
+            sort_by=str(payload.get("sort") or "deadline"),
+        )
         return {"type": "show_snackbar", "text": "Задание удалено"}
 
     if command == "hw:delete_no":

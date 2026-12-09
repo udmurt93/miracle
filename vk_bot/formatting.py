@@ -11,8 +11,6 @@ from datetime import date, datetime, timedelta
 
 from vk_bot.keyboards import (
     HOMEWORK_PAGE_SIZE,
-    HOMEWORK_SCOPE_ALL,
-    HOMEWORK_SCOPE_LABELS,
     MAX_MEMBER_BUTTONS,
     NOTIF_DAY_LABELS,
     NOTIF_DAYS_BEFORE,
@@ -223,13 +221,25 @@ def section_stub(title: str) -> str:
 # --- Шаг 27.4: задания, расписание и уведомления ---
 
 NO_SUBJECT_TEXT = "Без предмета"
-HOMEWORK_HEADER = "📋 Задания"
-HOMEWORK_ARCHIVE_HEADER = "🗄 Архив заданий"
-HOMEWORK_EMPTY_TEXT = "Заданий нет."
+HOMEWORK_EMPTY_TEXT = "Заданий пока нет."
+HOMEWORK_EMPTY_ACTUAL_TEXT = "Актуальных заданий нет."
+HOMEWORK_OVERDUE_MARK = " ⚠️ (просрочено)"
+HOMEWORK_OVERDUE_URGENT_MARK = " 🔴 просрочено"
+HOMEWORK_ATTACHMENT_MARK_TEMPLATE = " 📎{count}"
+HOMEWORK_PERSONAL_MARK = "🔒 Личное"
+HOMEWORK_DESCRIPTION_TEXT_LIMIT = 100
+HOMEWORK_DESCRIPTION_BUTTON_LIMIT = 30
+HOMEWORK_SORT_DEADLINE = "deadline"
+HOMEWORK_SORT_SUBJECT = "subject"
+HOMEWORK_SORT_TO_SUBJECT_TEXT = "📚 По предметам"
+HOMEWORK_SORT_TO_DEADLINE_TEXT = "🔥 По срочности"
+MAX_HOMEWORK_ATTACHMENTS = 5
 HOMEWORK_CARD_HEADER = "📋 Задание"
-HOMEWORK_DELETE_CONFIRM_TEXT = (
-    "🗑 Удалить задание? Действие необратимо: файлы тоже удалятся."
-)
+HOMEWORK_DELETE_CONFIRM_HEADER = "🗑 Удалить задание?"
+HOMEWORK_DELETE_CONFIRM_HINT = "Прикреплённые файлы также будут удалены."
+HOMEWORK_EDIT_MENU_HEADER = "✏️ Изменить задание"
+HOMEWORK_EDIT_SCOPE_GROUP = "👥 Групповое"
+HOMEWORK_EDIT_SCOPE_PERSONAL = "🔒 Личное"
 HOMEWORK_ATTACHMENTS_EMPTY_TEXT = "Вложений нет."
 
 # Черновик ДЗ свободным текстом (Шаг 28.2): те же подписи, что в TG, но без
@@ -355,32 +365,57 @@ def subject_label(item: dict) -> str:
     return (item.get("subject") or "").strip() or NO_SUBJECT_TEXT
 
 
-def _homework_line(
+def _deadline_suffix(item: dict) -> str:
+    deadline = format_deadline(item.get("deadline"))
+    return "" if deadline is None else f" до {deadline}"
+
+
+def _homework_item_line(
     item: dict,
     number: int,
     user_id: int,
     *,
     today: date,
+    urgent: bool,
 ) -> str:
-    line = (
-        f"{number}. {subject_label(item)}: "
-        f"{_short_text(item.get('description'), 90)}"
-    )
+    """Строка задания как в TG: срочность — с предметом, иначе по предметам."""
+    description = _truncate_plain(item.get("description"), HOMEWORK_DESCRIPTION_TEXT_LIMIT)
+    subject = (item.get("subject") or "").strip()
+    if urgent and subject:
+        line = f"{number}. {subject} — {description}"
+    else:
+        line = f"{number}. {description}"
+
     deadline = _deadline_as_date(item.get("deadline"))
     if deadline is not None:
-        line += f" — до {format_deadline(deadline)}"
-        if is_homework_completed(item, user_id):
-            line += " ✅"
-        elif deadline < today:
-            line += " ⏰"
-    elif is_homework_completed(item, user_id):
+        line += f" до {format_deadline(deadline)}"
+    completed = is_homework_completed(item, user_id)
+    if completed:
         line += " ✅"
+    elif deadline is not None and deadline < today:
+        line += HOMEWORK_OVERDUE_URGENT_MARK if urgent else HOMEWORK_OVERDUE_MARK
     attachments_count = len(item.get("attachments") or [])
     if attachments_count:
-        line += f" 📎{attachments_count}"
+        line += HOMEWORK_ATTACHMENT_MARK_TEMPLATE.format(count=attachments_count)
     if item.get("is_personal"):
-        line += " 👤"
+        line += f" {HOMEWORK_PERSONAL_MARK}"
     return line
+
+
+def _group_by_subject(items: list[dict]) -> list[tuple[str | None, list[dict]]]:
+    """Сгруппировать задания по предмету в порядке появления; None — последним."""
+    groups: dict[str | None, list[dict]] = {}
+    order: list[str | None] = []
+    for item in items:
+        subject = (item.get("subject") or "").strip() or None
+        if subject not in groups:
+            groups[subject] = []
+            order.append(subject)
+        groups[subject].append(item)
+    order = [subject for subject in order if subject is not None]
+    if None in groups:
+        order.append(None)
+    return [(subject, groups[subject]) for subject in order]
 
 
 def format_homework_list(
@@ -389,27 +424,46 @@ def format_homework_list(
     *,
     page: int = 0,
     include_archived: bool = False,
-    scope: str = HOMEWORK_SCOPE_ALL,
+    sort_by: str = HOMEWORK_SORT_DEADLINE,
     today: date | None = None,
 ) -> str:
-    """Текст страницы списка заданий; клавиатура собирается отдельно."""
+    """Текст страницы списка заданий; клавиатура собирается отдельно.
+
+    Текст повторяет TG-список байт-в-байт (без HTML): по срочности — плоский
+    список с предметом в строке, по предметам — группы. VK листает список
+    страницами, поэтому внизу добавляется только подпись страницы.
+    """
     today = today or date.today()
+    if sort_by not in (HOMEWORK_SORT_SUBJECT, HOMEWORK_SORT_DEADLINE):
+        sort_by = HOMEWORK_SORT_DEADLINE
     total = len(items)
+    if not items:
+        return HOMEWORK_EMPTY_TEXT if include_archived else HOMEWORK_EMPTY_ACTUAL_TEXT
+
     pages = max(1, (total + HOMEWORK_PAGE_SIZE - 1) // HOMEWORK_PAGE_SIZE)
     page = max(0, min(page, pages - 1))
     start = page * HOMEWORK_PAGE_SIZE
     visible = items[start : start + HOMEWORK_PAGE_SIZE]
 
-    lines = [HOMEWORK_ARCHIVE_HEADER if include_archived else HOMEWORK_HEADER]
-    lines.append(f"Область: {HOMEWORK_SCOPE_LABELS.get(scope, scope)}")
-    lines.append("")
-    if not visible:
-        lines.append(HOMEWORK_EMPTY_TEXT)
-    else:
-        for offset, item in enumerate(visible, start=1):
+    lines: list[str] = []
+    number = start
+    if sort_by == HOMEWORK_SORT_DEADLINE:
+        for item in visible:
+            number += 1
             lines.append(
-                _homework_line(item, start + offset, user_id, today=today)
+                _homework_item_line(item, number, user_id, today=today, urgent=True)
             )
+    else:
+        for subject, group_items in _group_by_subject(visible):
+            lines.append(subject if subject is not None else NO_SUBJECT_TEXT)
+            for item in group_items:
+                number += 1
+                lines.append(
+                    _homework_item_line(
+                        item, number, user_id, today=today, urgent=False
+                    )
+                )
+
     if pages > 1:
         lines.append("")
         lines.append(f"Страница {page + 1} из {pages}")
@@ -466,13 +520,39 @@ def format_homework_card(
 
 
 def format_homework_edit_menu(item: dict, user_id: int) -> str:
-    return f"{format_homework_card(item, user_id)}\n\nЧто изменить?"
+    """Экран правки как в TG: текущие поля и область задания."""
+    subject = (item.get("subject") or "").strip()
+    description = item.get("description") or ""
+    deadline = format_deadline(item.get("deadline"))
+    if deadline is not None and item.get("deadline_from_schedule"):
+        deadline_text = deadline + DRAFT_DEADLINE_FROM_SCHEDULE_SUFFIX
+    elif deadline is not None:
+        deadline_text = deadline
+    else:
+        deadline_text = DRAFT_NO_DEADLINE
+
+    lines = [
+        HOMEWORK_EDIT_MENU_HEADER,
+        (
+            HOMEWORK_EDIT_SCOPE_PERSONAL
+            if item.get("is_personal")
+            else HOMEWORK_EDIT_SCOPE_GROUP
+        ),
+        f"Предмет: {subject or DRAFT_NO_SUBJECT}",
+        f"Задание: {_truncate_plain(description, HOMEWORK_DESCRIPTION_TEXT_LIMIT)}",
+        f"Срок: {deadline_text}",
+        (
+            f"Вложения: {len(item.get('attachments') or [])}/"
+            f"{MAX_HOMEWORK_ATTACHMENTS}"
+        ),
+    ]
+    return "\n".join(lines)
 
 
 def format_homework_deadline_menu(item: dict) -> str:
-    deadline = format_deadline(item.get("deadline"), with_year=True)
+    deadline = format_deadline(item.get("deadline"))
     if deadline is None:
-        current = "не указан"
+        current = DRAFT_NO_DEADLINE
     elif item.get("deadline_from_schedule"):
         current = f"{deadline} (по расписанию)"
     else:
@@ -494,10 +574,14 @@ def format_homework_attachments_screen(item: dict) -> str:
 
 
 def format_homework_delete_confirm(item: dict) -> str:
-    return (
-        f"{HOMEWORK_DELETE_CONFIRM_TEXT}\n\n"
-        f"{subject_label(item)}: {_short_text(item.get('description'), 120)}"
-    )
+    """Подтверждение удаления слово в слово как в TG."""
+    description = item.get("description") or ""
+    lines = [
+        HOMEWORK_DELETE_CONFIRM_HEADER,
+        f"«{_truncate_plain(description, HOMEWORK_DESCRIPTION_TEXT_LIMIT)}»",
+        HOMEWORK_DELETE_CONFIRM_HINT,
+    ]
+    return "\n".join(lines)
 
 
 def format_saved_homework(result: dict) -> str:
@@ -589,18 +673,20 @@ def format_search_prompt() -> str:
     return "🔍 Введите слово или фразу для поиска по заданиям:"
 
 
-def format_search_results(items: list[dict], user_id: int, query: str) -> str:
-    lines = [f"🔍 Поиск: {query}", ""]
+def format_search_results(
+    items: list[dict], user_id: int, query: str, *, page: int = 0
+) -> str:
+    """Результаты поиска: заголовок TG + тот же список заданий."""
     if not items:
-        lines.append("Ничего не найдено.")
-        return "\n".join(lines)
-    today = date.today()
-    for number, item in enumerate(items[:20], start=1):
-        lines.append(_homework_line(item, number, user_id, today=today))
-    if len(items) > 20:
-        lines.append("")
-        lines.append(f"Показаны первые 20 из {len(items)}.")
-    return "\n".join(lines)
+        return f"По запросу «{query}» ничего не найдено."
+    body = format_homework_list(
+        items,
+        user_id,
+        page=page,
+        include_archived=False,
+        sort_by=HOMEWORK_SORT_SUBJECT,
+    )
+    return f"🔍 Найдено по запросу «{query}»:\n\n{body}"
 
 
 # --- Расписание ---
