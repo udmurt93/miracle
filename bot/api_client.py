@@ -376,6 +376,32 @@ async def draft_homework(
     return response.json()
 
 
+async def draft_homework_edit(
+    telegram_user_id: int,
+    homework_id: int,
+    raw_text: str,
+    clarifications: list[str] | None = None,
+    *,
+    platform: Platform = "telegram",
+) -> dict:
+    """POST /homework/{id}/edit-draft — разобрать правку, НЕ записывая в БД.
+
+    Ответ содержит только изменённые поля (`fields`), признаки `has_changes`
+    и `needs_clarification`, а также один уточняющий вопрос. Применение —
+    существующим `update_homework`: бот сам собирает PATCH из `fields`.
+    """
+    response = await _request(
+        "POST",
+        f"/homework/{homework_id}/edit-draft",
+        json={
+            **_identity_body("", telegram_user_id, platform),
+            "raw_text": raw_text,
+            "clarifications": clarifications or [],
+        },
+    )
+    return response.json()
+
+
 async def save_homework(
     telegram_user_id: int,
     raw_text: str,

@@ -21,11 +21,14 @@ from bot import api_client
 from bot.api_client import ApiError
 from bot_shared.texts import (
     HOMEWORK_ADD_PROMPT_TEXT,
+    HOMEWORK_EDIT_APPLIED_TEXT,
+    HOMEWORK_EDIT_STALE_PREVIEW_TEXT,
     HOMEWORK_MANUAL_DEADLINE_INVALID_TEXT,
     HOMEWORK_MANUAL_DEADLINE_PROMPT,
     HOMEWORK_MANUAL_DESCRIPTION_PROMPT,
     HOMEWORK_MANUAL_DESCRIPTION_REQUIRED_TEXT,
     HOMEWORK_MANUAL_SUBJECT_PROMPT,
+    MAX_EDIT_CLARIFICATION_ROUNDS,
     SEARCH_EMPTY_QUERY_TEXT,
 )
 from vk_bot import formatting, media
@@ -38,6 +41,10 @@ STATE_EDIT_SUBJECT = "hw_edit_subject"
 STATE_EDIT_DESCRIPTION = "hw_edit_description"
 STATE_EDIT_DEADLINE = "hw_edit_deadline"
 STATE_EDIT_ATTACHMENT = "hw_edit_attachment"
+STATE_EDIT_TEXT = "hw_edit_text"
+STATE_EDIT_CLARIFY = "hw_edit_clarify"
+STATE_EDIT_PREVIEW = "hw_edit_preview"
+STATE_EDIT_MANUAL = "hw_edit_manual"
 STATE_SEARCH = "hw_search"
 STATE_DRAFT_CONFIRM = "hw_draft_confirm"
 STATE_DRAFT_CLARIFY = "hw_draft_clarify"
@@ -51,6 +58,10 @@ HOMEWORK_STATES = frozenset(
         STATE_EDIT_DESCRIPTION,
         STATE_EDIT_DEADLINE,
         STATE_EDIT_ATTACHMENT,
+        STATE_EDIT_TEXT,
+        STATE_EDIT_CLARIFY,
+        STATE_EDIT_PREVIEW,
+        STATE_EDIT_MANUAL,
         STATE_SEARCH,
         STATE_DRAFT_CONFIRM,
         STATE_DRAFT_CLARIFY,
@@ -897,21 +908,316 @@ async def _fetch_editable(bot, event, homework_id: int) -> dict | None:
 
 
 async def _patch_and_show(bot, event, homework_id: int, fields: dict) -> dict | None:
+    user_id = _user_id(event)
+    data = bot.fsm.get_data(user_id)
+    context = data.get("edit_context")
     try:
         item = await api_client.update_homework(
-            _user_id(event), homework_id, fields, platform="vk"
+            user_id, homework_id, fields, platform="vk"
         )
     except ApiError as error:
         _log_error(error, "update_homework")
         if error.status_code in (403, 404):
-            bot.fsm.clear(_user_id(event))
+            bot.fsm.clear(user_id)
         return {"type": "show_snackbar", "text": _api_error_text(error)}
     except httpx.HTTPError as error:
         _log_error(error, "update_homework")
         return {"type": "show_snackbar", "text": SERVICE_UNAVAILABLE_TEXT}
-    bot.fsm.clear(_user_id(event))
-    await _show_edit(bot, event, item)
+    bot.fsm.clear(user_id)
+    if context is not None:
+        await _show_card(
+            bot,
+            event,
+            item,
+            archive=int(context.get("archive") or 0),
+            sort_by=str(context.get("sort_by") or "deadline"),
+            page=int(context.get("page") or 0),
+            source=str(context.get("source") or "list"),
+        )
+    else:
+        await _show_edit(bot, event, item)
     return {"type": "show_snackbar", "text": "Сохранено"}
+
+
+def _edit_context(payload: dict) -> dict:
+    return {
+        "archive": int(payload.get("archive") or 0),
+        "sort_by": str(payload.get("sort") or "deadline"),
+        "page": int(payload.get("page") or 0),
+        "source": str(payload.get("source") or "list"),
+    }
+
+
+def _edit_token() -> str:
+    return uuid.uuid4().hex[:8]
+
+
+async def _show_edit_prompt(bot, event, item: dict, data: dict) -> None:
+    from vk_bot.keyboards import homework_edit_prompt_keyboard
+
+    token = data.get("edit_token") or _edit_token()
+    await _show(
+        bot,
+        event,
+        formatting.format_homework_edit_prompt(),
+        homework_edit_prompt_keyboard(int(item["id"]), token),
+    )
+    bot.fsm.update_data(_user_id(event), edit_token=token)
+
+
+async def _start_edit(bot, event, item: dict, payload: dict) -> None:
+    user_id = _user_id(event)
+    bot.fsm.clear(user_id)
+    data = {
+        "edit_homework_id": int(item["id"]),
+        "edit_context": _edit_context(payload),
+        "edit_token": _edit_token(),
+        "edit_raw_text": None,
+        "edit_clarifications": [],
+        "edit_draft": None,
+    }
+    bot.fsm.set_state(user_id, STATE_EDIT_TEXT)
+    bot.fsm.update_data(user_id, **data)
+    await _show_edit_prompt(bot, event, item, data)
+
+
+def _is_stale_edit(data: dict, payload: dict) -> bool:
+    token = payload.get("token")
+    expected = data.get("edit_token")
+    return bool(token and expected and token != expected)
+
+
+def _edit_patch_from_fields(fields: list[dict]) -> dict:
+    after = {entry.get("field"): entry.get("after") for entry in fields}
+    patch: dict = {}
+    if "subject" in after:
+        patch["subject"] = after["subject"]
+    if "description" in after:
+        patch["description"] = after["description"]
+    from_schedule = after.get("deadline_from_schedule")
+    if from_schedule is True:
+        patch["deadline_from_schedule"] = True
+        return patch
+    if "deadline" in after:
+        patch["deadline"] = after["deadline"]
+    if "deadline_from_schedule" in after:
+        patch["deadline_from_schedule"] = bool(from_schedule)
+    return patch
+
+
+async def _show_edit_manual_fallback(bot, event, item: dict) -> None:
+    from vk_bot.keyboards import homework_edit_manual_keyboard
+
+    user_id = _user_id(event)
+    data = bot.fsm.get_data(user_id)
+    token = data.get("edit_token") or _edit_token()
+    bot.fsm.set_state(user_id, STATE_EDIT_MANUAL)
+    bot.fsm.update_data(
+        user_id,
+        edit_homework_id=int(item["id"]),
+        edit_token=token,
+        edit_draft=None,
+    )
+    await _show(
+        bot,
+        event,
+        formatting.format_homework_edit_manual_fallback(item),
+        homework_edit_manual_keyboard(int(item["id"]), token),
+    )
+
+
+def _stale_edit_screen() -> dict:
+    from vk_bot.keyboards import empty_inline_keyboard
+
+    return empty_inline_keyboard()
+
+
+async def _handle_stale_edit(bot, event) -> dict | None:
+    return {"type": "show_snackbar", "text": HOMEWORK_EDIT_STALE_PREVIEW_TEXT}
+
+
+async def _start_edit_draft(
+    bot, event, raw_text: str, clarifications: list[str]
+) -> None:
+    user_id = _user_id(event)
+    data = bot.fsm.get_data(user_id)
+    homework_id = int(data.get("edit_homework_id") or 0)
+    if not homework_id:
+        bot.fsm.clear(user_id)
+        return
+    try:
+        draft = await api_client.draft_homework_edit(
+            user_id, homework_id, raw_text, clarifications, platform="vk"
+        )
+    except ApiError as error:
+        if error.status_code >= 500:
+            _log_error(error, "draft_homework_edit")
+            item = await _load_item(user_id, homework_id)
+            if item is not None:
+                await _show_edit_manual_fallback(bot, event, item)
+            return
+        bot.fsm.clear(user_id)
+        await _show(bot, event, _api_error_text(error))
+        return
+    except httpx.HTTPError as error:
+        _log_error(error, "draft_homework_edit")
+        item = await _load_item(user_id, homework_id)
+        if item is not None:
+            await _show_edit_manual_fallback(bot, event, item)
+        return
+
+    from vk_bot.keyboards import (
+        homework_edit_clarification_keyboard,
+        homework_edit_preview_keyboard,
+    )
+
+    token = data.get("edit_token") or _edit_token()
+    if draft.get("needs_clarification"):
+        if len(clarifications) >= MAX_EDIT_CLARIFICATION_ROUNDS:
+            item = await _load_item(user_id, homework_id)
+            if item is not None:
+                await _show_edit_manual_fallback(bot, event, item)
+            return
+        bot.fsm.set_state(user_id, STATE_EDIT_CLARIFY)
+        bot.fsm.update_data(
+            user_id,
+            edit_raw_text=raw_text,
+            edit_clarifications=list(clarifications),
+            edit_draft=draft,
+            edit_token=token,
+        )
+        await _show(
+            bot,
+            event,
+            formatting.format_homework_edit_clarification(draft),
+            homework_edit_clarification_keyboard(homework_id, token),
+        )
+        return
+
+    bot.fsm.set_state(user_id, STATE_EDIT_PREVIEW)
+    bot.fsm.update_data(
+        user_id,
+        edit_raw_text=raw_text,
+        edit_clarifications=list(clarifications),
+        edit_draft=draft,
+        edit_token=token,
+    )
+    await _show(
+        bot,
+        event,
+        formatting.format_homework_edit_preview(draft),
+        homework_edit_preview_keyboard(
+            homework_id, token, has_changes=bool(draft.get("has_changes"))
+        ),
+    )
+
+
+async def _apply_edit_draft(bot, event, payload: dict) -> dict | None:
+    user_id = _user_id(event)
+    data = bot.fsm.get_data(user_id)
+    draft = data.get("edit_draft")
+    if draft is None or _is_stale_edit(data, payload):
+        return await _handle_stale_edit(bot, event)
+    patch = _edit_patch_from_fields(list(draft.get("fields") or []))
+    if not patch:
+        return await _handle_stale_edit(bot, event)
+    homework_id = int(data.get("edit_homework_id") or 0)
+    try:
+        item = await api_client.update_homework(
+            user_id, homework_id, patch, platform="vk"
+        )
+    except ApiError as error:
+        _log_error(error, "update_homework")
+        if error.status_code in (403, 404):
+            bot.fsm.clear(user_id)
+        return {"type": "show_snackbar", "text": _api_error_text(error)}
+    except httpx.HTTPError as error:
+        _log_error(error, "update_homework")
+        return {"type": "show_snackbar", "text": SERVICE_UNAVAILABLE_TEXT}
+
+    context = data.get("edit_context") or {}
+    bot.fsm.clear(user_id)
+    await _show_card(
+        bot,
+        event,
+        item,
+        archive=int(context.get("archive") or 0),
+        sort_by=str(context.get("sort_by") or "deadline"),
+        page=int(context.get("page") or 0),
+        source=str(context.get("source") or "list"),
+    )
+    return {"type": "show_snackbar", "text": HOMEWORK_EDIT_APPLIED_TEXT}
+
+
+async def _clarify_edit_draft(bot, event, payload: dict) -> dict | None:
+    user_id = _user_id(event)
+    data = bot.fsm.get_data(user_id)
+    if data.get("edit_draft") is None or _is_stale_edit(data, payload):
+        return await _handle_stale_edit(bot, event)
+    clarifications = list(data.get("edit_clarifications") or [])
+    if len(clarifications) >= MAX_EDIT_CLARIFICATION_ROUNDS:
+        item = await _load_item(user_id, int(data.get("edit_homework_id") or 0))
+        if item is not None:
+            await _show_edit_manual_fallback(bot, event, item)
+        return None
+    from vk_bot.keyboards import homework_edit_clarification_keyboard
+
+    bot.fsm.set_state(user_id, STATE_EDIT_CLARIFY)
+    await _show(
+        bot,
+        event,
+        formatting.format_homework_edit_clarification(
+            data.get("edit_draft") or {}
+        ),
+        homework_edit_clarification_keyboard(
+            int(data.get("edit_homework_id") or 0), str(data.get("edit_token"))
+        ),
+    )
+    return None
+
+
+async def _back_to_edit_prompt(bot, event, payload: dict) -> dict | None:
+    user_id = _user_id(event)
+    data = bot.fsm.get_data(user_id)
+    homework_id = int(data.get("edit_homework_id") or 0)
+    if not homework_id:
+        bot.fsm.clear(user_id)
+        await _show_list(bot, event)
+        return None
+    bot.fsm.set_state(user_id, STATE_EDIT_TEXT)
+    bot.fsm.update_data(
+        user_id,
+        edit_raw_text=None,
+        edit_clarifications=[],
+        edit_draft=None,
+    )
+    item = await _load_item(user_id, homework_id)
+    if item is not None:
+        await _show_edit_prompt(bot, event, item, bot.fsm.get_data(user_id))
+    return None
+
+
+async def _cancel_edit(bot, event, payload: dict) -> dict | None:
+    user_id = _user_id(event)
+    data = bot.fsm.get_data(user_id)
+    context = data.get("edit_context") or {}
+    homework_id = int(data.get("edit_homework_id") or 0)
+    bot.fsm.clear(user_id)
+    if not homework_id:
+        await _show_list(bot, event)
+        return None
+    item = await _load_item(user_id, homework_id)
+    if item is not None:
+        await _show_card(
+            bot,
+            event,
+            item,
+            archive=int(context.get("archive") or 0),
+            sort_by=str(context.get("sort_by") or "deadline"),
+            page=int(context.get("page") or 0),
+            source=str(context.get("source") or "list"),
+        )
+    return None
 
 
 async def _show_deadline_menu(bot, event, item: dict) -> None:
@@ -1218,12 +1524,65 @@ async def handle_callback(bot, callback) -> dict | None:
 
     homework_id = int(payload.get("id") or 0)
 
-    if command == "hw:edit":
+    if command in ("hw:edit", "homework.edit.start"):
         item = await _fetch_editable(bot, callback, homework_id)
         if item is not None:
-            bot.fsm.clear(user_id)
-            await _show_edit(bot, callback, item)
+            await _start_edit(bot, callback, item, payload)
         return None
+
+    if command == "homework.edit.preview.apply":
+        return await _apply_edit_draft(bot, callback, payload)
+
+    if command == "homework.edit.preview.clarify":
+        return await _clarify_edit_draft(bot, callback, payload)
+
+    if command in ("homework.edit.preview.back", "hw:edit_back"):
+        return await _back_to_edit_prompt(bot, callback, payload)
+
+    if command == "homework.edit.preview.cancel":
+        return await _cancel_edit(bot, callback, payload)
+
+    if command == "homework.edit.manual":
+        item = await _fetch_editable(bot, callback, homework_id)
+        if item is not None:
+            await _show_edit_manual_fallback(bot, callback, item)
+        return None
+
+    if command in ("homework.edit.manual.subject", "hw:edit_subject"):
+        if await _fetch_editable(bot, callback, homework_id) is None:
+            return None
+        bot.fsm.set_state(user_id, STATE_EDIT_SUBJECT)
+        bot.fsm.update_data(user_id, edit_homework_id=homework_id)
+        from vk_bot.keyboards import cancel_keyboard
+
+        await _show(bot, callback, EDIT_SUBJECT_PROMPT, cancel_keyboard())
+        return None
+
+    if command in ("homework.edit.manual.description", "hw:edit_description"):
+        if await _fetch_editable(bot, callback, homework_id) is None:
+            return None
+        bot.fsm.set_state(user_id, STATE_EDIT_DESCRIPTION)
+        bot.fsm.update_data(user_id, edit_homework_id=homework_id)
+        from vk_bot.keyboards import cancel_keyboard
+
+        await _show(bot, callback, EDIT_DESCRIPTION_PROMPT, cancel_keyboard())
+        return None
+
+    if command in ("homework.edit.manual.deadline", "hw:edit_deadline"):
+        item = await _fetch_editable(bot, callback, homework_id)
+        if item is not None:
+            await _show_deadline_menu(bot, callback, item)
+        return None
+
+    if command in ("homework.edit.manual.deadline.none", "hw:edit_deadline_none"):
+        if await _fetch_editable(bot, callback, homework_id) is None:
+            return None
+        return await _patch_and_show(
+            bot,
+            callback,
+            homework_id,
+            {"deadline": None, "deadline_from_schedule": False},
+        )
 
     if command == "hw:edit_back":
         bot.fsm.clear(user_id)
@@ -1485,6 +1844,25 @@ async def handle_state_text(bot, message) -> bool:
     if state == STATE_DRAFT_CONFIRM:
         # В TG текст в этом состоянии игнорируется (кроме медиа): черновик
         # подтверждают кнопкой. Повторный разбор молча не заменяем.
+        return True
+    if state in (STATE_EDIT_PREVIEW, STATE_EDIT_MANUAL):
+        await _show(bot, message, "Выберите действие кнопкой ниже.")
+        return True
+    if state == STATE_EDIT_TEXT:
+        if not text:
+            return True
+        await _start_edit_draft(bot, message, text, [])
+        return True
+    if state == STATE_EDIT_CLARIFY:
+        if not text:
+            return True
+        data = bot.fsm.get_data(user_id)
+        raw_text = data.get("edit_raw_text")
+        if raw_text is None:
+            bot.fsm.clear(user_id)
+            return True
+        clarifications = [*(data.get("edit_clarifications") or []), text]
+        await _start_edit_draft(bot, message, str(raw_text), clarifications)
         return True
     if state == STATE_EDIT_SUBJECT:
         data = bot.fsm.get_data(user_id)

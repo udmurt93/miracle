@@ -184,7 +184,18 @@ _TG_CALLBACK_ACTIONS = (
     ("hw_ed_att_del", "homework.files"),
     ("hw_ed_att", "homework.files"),
     ("hw_ed_cancel", "homework.edit.cancel"),
-    ("hw_edit_back", "homework.back"),
+    ("hw_edit_back", ActionID.HOMEWORK_EDIT_PREVIEW_BACK),
+    ("hw_edit_cancel", ActionID.HOMEWORK_EDIT_PREVIEW_CANCEL),
+    ("homework.edit.start:", ActionID.HOMEWORK_EDIT_START),
+    ("homework.edit.preview.apply:", ActionID.HOMEWORK_EDIT_PREVIEW_APPLY),
+    ("homework.edit.preview.clarify:", ActionID.HOMEWORK_EDIT_PREVIEW_CLARIFY),
+    ("homework.edit.preview.back:", ActionID.HOMEWORK_EDIT_PREVIEW_BACK),
+    ("homework.edit.preview.cancel:", ActionID.HOMEWORK_EDIT_PREVIEW_CANCEL),
+    ("homework.edit.manual.subject:", ActionID.HOMEWORK_EDIT_MANUAL_SUBJECT),
+    ("homework.edit.manual.description:", ActionID.HOMEWORK_EDIT_MANUAL_DESCRIPTION),
+    ("homework.edit.manual.deadline.none:", ActionID.HOMEWORK_EDIT_MANUAL_DEADLINE_NONE),
+    ("homework.edit.manual.deadline:", ActionID.HOMEWORK_EDIT_MANUAL_DEADLINE),
+    ("homework.edit.manual:", ActionID.HOMEWORK_EDIT_MANUAL),
     ("hw_edit:", "homework.edit"),
     ("hw_card:", "homework.open"),
     ("hw_back:", "homework.card.back"),
@@ -300,7 +311,17 @@ _VK_COMMAND_ACTIONS = {
     "hw:files_back": "nav.back",
     "hw:files_del": "homework.files",
     "hw:files_add": "homework.files.add",
-    "hw:edit": "homework.edit",
+    "hw:edit": ActionID.HOMEWORK_EDIT_START,
+    "homework.edit.start": ActionID.HOMEWORK_EDIT_START,
+    "homework.edit.preview.apply": ActionID.HOMEWORK_EDIT_PREVIEW_APPLY,
+    "homework.edit.preview.clarify": ActionID.HOMEWORK_EDIT_PREVIEW_CLARIFY,
+    "homework.edit.preview.back": ActionID.HOMEWORK_EDIT_PREVIEW_BACK,
+    "homework.edit.preview.cancel": ActionID.HOMEWORK_EDIT_PREVIEW_CANCEL,
+    "homework.edit.manual": ActionID.HOMEWORK_EDIT_MANUAL,
+    "homework.edit.manual.subject": ActionID.HOMEWORK_EDIT_MANUAL_SUBJECT,
+    "homework.edit.manual.description": ActionID.HOMEWORK_EDIT_MANUAL_DESCRIPTION,
+    "homework.edit.manual.deadline.none": ActionID.HOMEWORK_EDIT_MANUAL_DEADLINE_NONE,
+    "homework.edit.manual.deadline": ActionID.HOMEWORK_EDIT_MANUAL_DEADLINE,
     "hw:delete": "homework.delete",
     "hw:delete_yes": "homework.delete.confirm",
     "hw:delete_no": "homework.delete.cancel",
@@ -621,6 +642,75 @@ class FakeBackend:
             "duplicate_description": (
                 "Параграф 12, задачи 3-5" if is_duplicate else None
             ),
+        }
+
+    async def draft_homework_edit(
+        self,
+        user_id,
+        homework_id,
+        raw_text,
+        clarifications=None,
+        *,
+        platform="telegram",
+        **kwargs,
+    ):
+        """LLM-правка подменена правилами: «срок», «физика», «уточни»."""
+        clarifications = list(clarifications or [])
+        self._enter(
+            "draft_homework_edit",
+            platform=platform,
+            homework_id=homework_id,
+            raw_text=raw_text,
+            clarifications=clarifications,
+        )
+        item = next(
+            (entry for entry in self.items if entry["id"] == homework_id), None
+        )
+        if item is None:
+            raise ApiError(404, "not found")
+        lowered = (raw_text or "").casefold()
+        if "уточни" in lowered and not clarifications:
+            return {
+                "homework_id": homework_id,
+                "fields": [],
+                "has_changes": False,
+                "needs_clarification": True,
+                "clarification_question": "На какую дату перенести срок?",
+            }
+        fields: list[dict] = []
+        if "ничего" in lowered or "не меня" in lowered:
+            pass
+        else:
+            if "физика" in lowered:
+                fields.append(
+                    {
+                        "field": "subject",
+                        "before": item.get("subject"),
+                        "after": "Физика",
+                    }
+                )
+            if "срок" in lowered:
+                fields.append(
+                    {
+                        "field": "deadline",
+                        "before": item.get("deadline"),
+                        "after": (TODAY + timedelta(days=7)).isoformat(),
+                    }
+                )
+            if not fields:
+                fields.append(
+                    {
+                        "field": "description",
+                        "before": item.get("description"),
+                        "after": raw_text,
+                    }
+                )
+        return {
+            "homework_id": homework_id,
+            "fields": fields,
+            "has_changes": bool(fields),
+            "needs_clarification": False,
+            "clarification_question": None,
         }
 
     async def save_homework(
@@ -995,6 +1085,7 @@ class FakeBackend:
             "list_homework",
             "get_homework",
             "draft_homework",
+            "draft_homework_edit",
             "save_homework",
             "search_homework",
             "toggle_completion",

@@ -80,6 +80,54 @@ def test_canonical_action_maps_every_legacy_id() -> None:
         assert canonical_action(old) == mapped.value
 
 
+def test_homework_edit_action_ids_and_legacy_aliases() -> None:
+    """Канонические Action ID LLM-правки и старые callback-алиасы."""
+    assert ActionID.HOMEWORK_EDIT_START.value == "homework.edit.start"
+    assert ActionID.HOMEWORK_EDIT_PREVIEW_APPLY.value == (
+        "homework.edit.preview.apply"
+    )
+    assert ActionID.HOMEWORK_EDIT_PREVIEW_CLARIFY.value == (
+        "homework.edit.preview.clarify"
+    )
+    assert ActionID.HOMEWORK_EDIT_PREVIEW_BACK.value == (
+        "homework.edit.preview.back"
+    )
+    assert ActionID.HOMEWORK_EDIT_PREVIEW_CANCEL.value == (
+        "homework.edit.preview.cancel"
+    )
+    assert ActionID.HOMEWORK_EDIT_MANUAL.value == "homework.edit.manual"
+    assert ActionID.HOMEWORK_EDIT_MANUAL_SUBJECT.value == (
+        "homework.edit.manual.subject"
+    )
+    assert ActionID.HOMEWORK_EDIT_MANUAL_DESCRIPTION.value == (
+        "homework.edit.manual.description"
+    )
+    assert ActionID.HOMEWORK_EDIT_MANUAL_DEADLINE.value == (
+        "homework.edit.manual.deadline"
+    )
+    assert ActionID.HOMEWORK_EDIT_MANUAL_DEADLINE_NONE.value == (
+        "homework.edit.manual.deadline.none"
+    )
+
+    # Старые callback'и остаются рабочими алиасами.
+    assert canonical_action("hw_edit") == ActionID.HOMEWORK_EDIT_START.value
+    assert canonical_action("hw_edit_back") == (
+        ActionID.HOMEWORK_EDIT_PREVIEW_BACK.value
+    )
+    assert canonical_action("hw_edit_cancel") == (
+        ActionID.HOMEWORK_EDIT_PREVIEW_CANCEL.value
+    )
+    assert canonical_action("hw_ed_subj") == (
+        ActionID.HOMEWORK_EDIT_MANUAL_SUBJECT.value
+    )
+    assert canonical_action("hw_ed_desc") == (
+        ActionID.HOMEWORK_EDIT_MANUAL_DESCRIPTION.value
+    )
+    assert canonical_action("hw_ed_date") == (
+        ActionID.HOMEWORK_EDIT_MANUAL_DEADLINE.value
+    )
+
+
 def test_canonical_action_keeps_catalog_ids() -> None:
     for action in ActionID:
         assert canonical_action(action) == action.value

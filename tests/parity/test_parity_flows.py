@@ -529,6 +529,96 @@ async def test_homework_edit_menu_identical(tg, vk, backend):
 
 
 @pytest.mark.anyio
+async def test_homework_edit_free_text_flow_identical(tg, vk, backend):
+    """Карточка → текст → preview → «Применить» → карточка в обоих ботах."""
+    tg_prompt = _last(await tg.callback("hw_edit:5"))
+    vk_prompt = _last(await vk.callback("hw:edit", id=5))
+    assert tg_prompt.lines == vk_prompt.lines
+    assert tg_prompt.actions == vk_prompt.actions
+
+    tg.session.next_message_id = 1
+    tg_preview = _last(await tg.message("перенеси срок на неделю"))
+    vk_preview = _last(await vk.message("перенеси срок на неделю"))
+    assert tg_preview.lines == vk_preview.lines
+    assert tg_preview.actions == vk_preview.actions
+    assert ActionID.HOMEWORK_EDIT_PREVIEW_APPLY in tg_preview.actions
+
+    tg_card = _last(
+        await tg.callback("homework.edit.preview.apply:5", message_id=1)
+    )
+    vk_card = _last(
+        await vk.callback("homework.edit.preview.apply", id=5)
+    )
+    assert tg_card.lines == vk_card.lines
+    assert DONE_ITEM_ACTIONS <= vk_card.actions
+
+    names = [name for name, _ in backend.calls]
+    assert "draft_homework_edit" in names
+    assert "update_homework" in names
+
+
+@pytest.mark.anyio
+async def test_homework_edit_cancel_returns_to_card_both(tg, vk, backend):
+    tg_prompt = _last(await tg.callback("hw_edit:5"))
+    vk_prompt = _last(await vk.callback("hw:edit", id=5))
+    assert tg_prompt.lines == vk_prompt.lines
+
+    tg_card = _last(await tg.callback("homework.edit.preview.cancel:5"))
+    vk_card = _last(
+        await vk.callback("homework.edit.preview.cancel", id=5)
+    )
+
+    assert tg_card.lines == vk_card.lines
+    assert DONE_ITEM_ACTIONS <= vk_card.actions
+
+
+@pytest.mark.anyio
+async def test_homework_edit_no_changes_identical(tg, vk, backend):
+    tg_prompt = _last(await tg.callback("hw_edit:5"))
+    vk_prompt = _last(await vk.callback("hw:edit", id=5))
+    assert tg_prompt.lines == vk_prompt.lines
+
+    tg_preview = _last(await tg.message("ничего не меняй"))
+    vk_preview = _last(await vk.message("ничего не меняй"))
+    assert tg_preview.lines == vk_preview.lines
+    assert tg_preview.actions == vk_preview.actions
+    contains(tg_preview, "изменений нет")
+    assert ActionID.HOMEWORK_EDIT_PREVIEW_APPLY not in tg_preview.actions
+
+
+@pytest.mark.anyio
+async def test_homework_edit_llm_failure_falls_back_identically(tg, vk, backend):
+    backend.fail("draft_homework_edit", 503)
+
+    tg_prompt = _last(await tg.callback("hw_edit:5"))
+    vk_prompt = _last(await vk.callback("hw:edit", id=5))
+    assert tg_prompt.lines == vk_prompt.lines
+
+    tg_fallback = _last(await tg.message("перенеси срок"))
+    vk_fallback = _last(await vk.message("перенеси срок"))
+    assert tg_fallback.lines == vk_fallback.lines
+    assert tg_fallback.actions == vk_fallback.actions
+    contains(tg_fallback, "не удалось распознать правку", "вручную")
+    assert ActionID.HOMEWORK_EDIT_MANUAL_SUBJECT in tg_fallback.actions
+
+
+@pytest.mark.anyio
+async def test_homework_edit_clarification_identical(tg, vk, backend):
+    tg_prompt = _last(await tg.callback("hw_edit:5"))
+    vk_prompt = _last(await vk.callback("hw:edit", id=5))
+    assert tg_prompt.lines == vk_prompt.lines
+
+    tg_question = _last(await tg.message("уточни срок"))
+    vk_question = _last(await vk.message("уточни срок"))
+    assert tg_question.lines == vk_question.lines
+    assert tg_question.actions == vk_question.actions
+
+    tg_preview = _last(await tg.message("на пятницу"))
+    vk_preview = _last(await vk.message("на пятницу"))
+    assert tg_preview.lines == vk_preview.lines
+
+
+@pytest.mark.anyio
 async def test_homework_delete_confirm_identical(tg, vk, backend):
     tg_confirm = _last(await tg.callback("hw_del:5:0:deadline:0:list"))
     vk_confirm = _last(

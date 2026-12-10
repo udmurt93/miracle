@@ -24,15 +24,22 @@ from bot_shared.labels import (
     BTN_ADD,
     BTN_ADD_FILE,
     BTN_ADD_LESSON,
+    BTN_APPLY,
     BTN_ARCHIVE,
     BTN_BACK,
     BTN_CANCEL,
+    BTN_CLARIFY,
     BTN_COPY_FROM_GROUP,
     BTN_CREATE_OWN,
     BTN_DELETE,
     BTN_EDIT,
+    BTN_EDIT_MANUAL,
     BTN_FILES,
     BTN_FILL_DAY,
+    BTN_MANUAL_DEADLINE,
+    BTN_MANUAL_DESCRIPTION,
+    BTN_MANUAL_NO_DEADLINE,
+    BTN_MANUAL_SUBJECT,
     BTN_MARK_DONE,
     BTN_NEW_SEARCH,
     BTN_OPEN,
@@ -48,6 +55,11 @@ from bot_shared.texts import (
     EMPTY_FILES_TEXT,
     HOMEWORK_CARD_HEADER,
     HOMEWORK_DELETE_CONFIRM_TEXT,
+    HOMEWORK_EDIT_CLARIFICATION_PROMPT_TEXT,
+    HOMEWORK_EDIT_MANUAL_FALLBACK_TEXT,
+    HOMEWORK_EDIT_NO_CHANGES_TEXT,
+    HOMEWORK_EDIT_PREVIEW_HEADER,
+    HOMEWORK_EDIT_PROMPT_TEXT,
     HOMEWORK_FILES_HEADER,
     HOMEWORK_FILES_DELETE_HINT,
     HOMEWORK_NO_DEADLINE_TEXT,
@@ -82,6 +94,7 @@ from bot_shared.texts import (
     SCHEDULE_WEEK_ODD_HEADER,
     SEARCH_EMPTY_RESULTS_TEXT,
     format_attachment_line,
+    homework_edit_value_lines,
 )
 
 # Подпись для заданий без определённого предмета (LLM не смогла его найти).
@@ -203,6 +216,21 @@ EDIT_ATTACHMENTS_CALLBACK_PREFIX = "hw_ed_att:"
 EDIT_ATTACHMENT_DELETE_CALLBACK_PREFIX = "hw_ed_att_del:"
 EDIT_ATTACHMENT_ADD_CALLBACK_PREFIX = "hw_ed_att_add:"
 EDIT_CANCEL_CALLBACK_PREFIX = "hw_ed_cancel:"
+
+# LLM-правка существующего ДЗ (Шаг 29.6b). Старые `hw_edit:*` остаются
+# рабочими алиасами в хендлере, а новые кнопки несут канонические Action ID.
+EDIT_START_CALLBACK_PREFIX = "homework.edit.start:"
+EDIT_PREVIEW_APPLY_CALLBACK_PREFIX = "homework.edit.preview.apply:"
+EDIT_PREVIEW_CLARIFY_CALLBACK_PREFIX = "homework.edit.preview.clarify:"
+EDIT_PREVIEW_BACK_CALLBACK_PREFIX = "homework.edit.preview.back:"
+EDIT_PREVIEW_CANCEL_CALLBACK_PREFIX = "homework.edit.preview.cancel:"
+EDIT_MANUAL_CALLBACK_PREFIX = "homework.edit.manual:"
+EDIT_MANUAL_SUBJECT_CALLBACK_PREFIX = "homework.edit.manual.subject:"
+EDIT_MANUAL_DESCRIPTION_CALLBACK_PREFIX = "homework.edit.manual.description:"
+EDIT_MANUAL_DEADLINE_CALLBACK_PREFIX = "homework.edit.manual.deadline:"
+EDIT_MANUAL_DEADLINE_NONE_CALLBACK_PREFIX = (
+    "homework.edit.manual.deadline.none:"
+)
 
 # --- Карточка задания и вложения (Шаг 29.5a) ---
 # Контекст списка в callback: `<archive>:<sort>:<page>:<source>`; source — list
@@ -943,6 +971,156 @@ def format_homework_manual_draft(
     if attachments_count > 0:
         lines.append(f"{DRAFT_ATTACHMENTS_PREFIX} {attachments_count} шт.")
     return "\n".join(lines)
+
+
+# --- LLM-правка существующего ДЗ (Шаг 29.6b) ---
+
+
+def format_homework_edit_prompt() -> str:
+    """Приглашение написать свободную правку задания."""
+    return HOMEWORK_EDIT_PROMPT_TEXT
+
+
+def format_homework_edit_clarification(draft: dict) -> str:
+    """Один уточняющий вопрос по правке; ответ пользователь пишет текстом."""
+    question = draft.get("clarification_question") or "Что именно изменить?"
+    return f"❓ {_escape(question)}\n\n{HOMEWORK_EDIT_CLARIFICATION_PROMPT_TEXT}"
+
+
+def format_homework_edit_preview(draft: dict) -> tuple[str, InlineKeyboardMarkup]:
+    """Preview «было → станет» только для изменённых полей."""
+    homework_id = int(draft.get("homework_id") or 0)
+    has_changes = bool(draft.get("has_changes"))
+    lines = [HOMEWORK_EDIT_PREVIEW_HEADER]
+    if has_changes:
+        lines.extend(
+            _escape(line)
+            for line in homework_edit_value_lines(
+                list(draft.get("fields") or []),
+                format_deadline=format_deadline,
+            )
+        )
+    else:
+        lines.append(HOMEWORK_EDIT_NO_CHANGES_TEXT)
+
+    if has_changes:
+        rows = [
+            [
+                InlineKeyboardButton(
+                    text=BTN_APPLY,
+                    callback_data=(
+                        f"{EDIT_PREVIEW_APPLY_CALLBACK_PREFIX}{homework_id}"
+                    ),
+                ),
+                InlineKeyboardButton(
+                    text=BTN_CLARIFY,
+                    callback_data=(
+                        f"{EDIT_PREVIEW_CLARIFY_CALLBACK_PREFIX}{homework_id}"
+                    ),
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text=BTN_BACK,
+                    callback_data=(
+                        f"{EDIT_PREVIEW_BACK_CALLBACK_PREFIX}{homework_id}"
+                    ),
+                ),
+                InlineKeyboardButton(
+                    text=BTN_CANCEL,
+                    callback_data=(
+                        f"{EDIT_PREVIEW_CANCEL_CALLBACK_PREFIX}{homework_id}"
+                    ),
+                ),
+            ],
+        ]
+    else:
+        rows = [
+            [
+                InlineKeyboardButton(
+                    text=BTN_BACK,
+                    callback_data=(
+                        f"{EDIT_PREVIEW_BACK_CALLBACK_PREFIX}{homework_id}"
+                    ),
+                ),
+                InlineKeyboardButton(
+                    text=BTN_CANCEL,
+                    callback_data=(
+                        f"{EDIT_PREVIEW_CANCEL_CALLBACK_PREFIX}{homework_id}"
+                    ),
+                ),
+            ]
+        ]
+    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def format_homework_edit_manual_fallback(item: dict) -> tuple[str, InlineKeyboardMarkup]:
+    """Ручной fallback правки: те же поля, что в старом edit-flow."""
+    homework_id = int(item["id"])
+    rows = [
+        [
+            InlineKeyboardButton(
+                text=BTN_MANUAL_SUBJECT,
+                callback_data=f"{EDIT_MANUAL_SUBJECT_CALLBACK_PREFIX}{homework_id}",
+            ),
+            InlineKeyboardButton(
+                text=BTN_MANUAL_DESCRIPTION,
+                callback_data=(
+                    f"{EDIT_MANUAL_DESCRIPTION_CALLBACK_PREFIX}{homework_id}"
+                ),
+            ),
+        ],
+        [
+            InlineKeyboardButton(
+                text=BTN_MANUAL_DEADLINE,
+                callback_data=f"{EDIT_MANUAL_DEADLINE_CALLBACK_PREFIX}{homework_id}",
+            ),
+            InlineKeyboardButton(
+                text=BTN_MANUAL_NO_DEADLINE,
+                callback_data=(
+                    f"{EDIT_MANUAL_DEADLINE_NONE_CALLBACK_PREFIX}{homework_id}"
+                ),
+            ),
+        ],
+        [
+            InlineKeyboardButton(
+                text=BTN_BACK,
+                callback_data=f"{EDIT_PREVIEW_BACK_CALLBACK_PREFIX}{homework_id}",
+            ),
+            InlineKeyboardButton(
+                text=BTN_CANCEL,
+                callback_data=(
+                    f"{EDIT_PREVIEW_CANCEL_CALLBACK_PREFIX}{homework_id}"
+                ),
+            ),
+        ],
+    ]
+    return (
+        HOMEWORK_EDIT_MANUAL_FALLBACK_TEXT,
+        InlineKeyboardMarkup(inline_keyboard=rows),
+    )
+
+
+def edit_prompt_keyboard(homework_id: int) -> InlineKeyboardMarkup:
+    """Кнопки приглашения к правке: ручной fallback и отмена."""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=BTN_EDIT_MANUAL,
+                    callback_data=f"{EDIT_MANUAL_CALLBACK_PREFIX}{homework_id}",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text=BTN_CANCEL,
+                    callback_data=(
+                        f"{EDIT_PREVIEW_CANCEL_CALLBACK_PREFIX}{homework_id}"
+                    ),
+                )
+            ],
+        ]
+    )
 
 
 # --- Карточка редактирования и удаления задания (Шаг 23.2) ---

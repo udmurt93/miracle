@@ -48,6 +48,10 @@ class SearchStates(StatesGroup):
 
 
 class HomeworkEditStates(StatesGroup):
+    waiting_for_text = State()
+    waiting_for_clarification = State()
+    preview = State()
+    manual = State()
     waiting_for_subject = State()
     waiting_for_description = State()
     waiting_for_deadline = State()

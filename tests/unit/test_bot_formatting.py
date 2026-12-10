@@ -34,6 +34,8 @@ from bot.formatting import (
     format_homework_delete_confirm,
     format_homework_draft,
     format_homework_edit_menu,
+    format_homework_edit_manual_fallback,
+    format_homework_edit_preview,
     format_homework_list,
     format_homework_manual_draft,
     format_member_name,
@@ -2111,3 +2113,90 @@ def test_members_screen_has_only_back_button() -> None:
 
     # Управления правами на информационном экране нет — только «Назад».
     assert _buttons(keyboard) == ["grp:back"]
+
+
+# --- LLM-правка существующего ДЗ (Шаг 29.6b) ---
+
+
+def test_homework_edit_preview_shows_only_changed_fields() -> None:
+    text, keyboard = format_homework_edit_preview(
+        {
+            "homework_id": 7,
+            "has_changes": True,
+            "fields": [
+                {"field": "subject", "before": "Математика", "after": "Физика"},
+                {
+                    "field": "description",
+                    "before": "№5",
+                    "after": "№6",
+                },
+                {"field": "deadline", "before": "2026-12-15", "after": None},
+            ],
+        }
+    )
+
+    assert "✏️ Предпросмотр изменений" in text
+    assert "📚 Предмет: Математика → Физика" in text
+    assert "📝 Описание: №5 → №6" in text
+    assert "📅 Срок: 15.12 → без срока" in text
+    assert _buttons(keyboard) == [
+        "homework.edit.preview.apply:7",
+        "homework.edit.preview.clarify:7",
+        "homework.edit.preview.back:7",
+        "homework.edit.preview.cancel:7",
+    ]
+
+
+def test_homework_edit_preview_escapes_values_and_schedule_flag() -> None:
+    text, _ = format_homework_edit_preview(
+        {
+            "homework_id": 7,
+            "has_changes": True,
+            "fields": [
+                {
+                    "field": "description",
+                    "before": "<b>старое</b>",
+                    "after": "<i>новое</i>",
+                },
+                {
+                    "field": "deadline_from_schedule",
+                    "before": False,
+                    "after": True,
+                },
+            ],
+        }
+    )
+
+    assert "&lt;b&gt;старое&lt;/b&gt;" in text
+    assert "&lt;i&gt;новое&lt;/i&gt;" in text
+    assert "📅 Срок: по расписанию" in text
+
+
+def test_homework_edit_preview_no_changes_has_only_back_and_cancel() -> None:
+    text, keyboard = format_homework_edit_preview(
+        {
+            "homework_id": 7,
+            "has_changes": False,
+            "fields": [],
+        }
+    )
+
+    assert "Изменений нет." in text
+    assert _buttons(keyboard) == [
+        "homework.edit.preview.back:7",
+        "homework.edit.preview.cancel:7",
+    ]
+
+
+def test_homework_edit_manual_fallback_has_field_actions() -> None:
+    text, keyboard = format_homework_edit_manual_fallback({"id": 7})
+
+    assert text == "Не удалось распознать правку. Измените поля вручную."
+    assert _buttons(keyboard) == [
+        "homework.edit.manual.subject:7",
+        "homework.edit.manual.description:7",
+        "homework.edit.manual.deadline:7",
+        "homework.edit.manual.deadline.none:7",
+        "homework.edit.preview.back:7",
+        "homework.edit.preview.cancel:7",
+    ]

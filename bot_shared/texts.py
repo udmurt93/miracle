@@ -5,6 +5,10 @@
 пока не переезжают: это делают шаги 29.3–29.9.
 """
 
+from __future__ import annotations
+
+from collections.abc import Callable
+
 # Типизированные ошибки API (одинаковые в bot/ и vk_bot/).
 SERVICE_UNAVAILABLE_TEXT = "Сервис временно недоступен, попробуйте через минуту."
 GENERIC_ERROR_TEXT = "Что-то пошло не так. Попробуйте позже."
@@ -58,6 +62,29 @@ SEARCH_PROMPT_TEXT = "🔍 Введите слово или фразу для п
 SEARCH_EMPTY_QUERY_TEXT = "Введите слово или фразу для поиска."
 SEARCH_EMPTY_RESULTS_TEXT = "Ничего не найдено. Попробуйте другие слова."
 
+# --- LLM-правка существующего ДЗ (раздел 7.4) ---
+HOMEWORK_EDIT_PROMPT_TEXT = (
+    "Напишите, что изменить. Например: «перенеси срок на пятницу»."
+)
+HOMEWORK_EDIT_CLARIFICATION_PROMPT_TEXT = "Напишите уточнение одним сообщением."
+HOMEWORK_EDIT_PREVIEW_HEADER = "✏️ Предпросмотр изменений"
+HOMEWORK_EDIT_NO_CHANGES_TEXT = "Изменений нет."
+HOMEWORK_EDIT_STALE_PREVIEW_TEXT = (
+    "Предпросмотр устарел. Откройте карточку заново."
+)
+HOMEWORK_EDIT_MANUAL_FALLBACK_TEXT = (
+    "Не удалось распознать правку. Измените поля вручную."
+)
+HOMEWORK_EDIT_APPLIED_TEXT = "✅ Задание обновлено"
+HOMEWORK_EDIT_EMPTY_SUBJECT_TEXT = "без предмета"
+HOMEWORK_EDIT_EMPTY_DESCRIPTION_TEXT = "пусто"
+HOMEWORK_EDIT_EMPTY_DEADLINE_TEXT = "без срока"
+HOMEWORK_EDIT_FROM_SCHEDULE_TEXT = "по расписанию"
+HOMEWORK_EDIT_FROM_DATE_TEXT = "по дате"
+
+# Сколько раундов уточнения допускаем на одну LLM-правку.
+MAX_EDIT_CLARIFICATION_ROUNDS = 5
+
 
 def format_file_size(size: object) -> str | None:
     """Размер вложения по-человечески; None — размера нет."""
@@ -78,6 +105,48 @@ def format_attachment_line(number: int, attachment: dict) -> str:
     details = [part for part in (mime, format_file_size(size)) if part]
     suffix = f" ({', '.join(details)})" if details else ""
     return f"{number}. {kind}{suffix}"
+
+
+def homework_edit_value_lines(
+    fields: list[dict], *, format_deadline: Callable[[object], str | None]
+) -> list[str]:
+    """Строки preview «было → станет» для изменённых полей (общие для ботов).
+
+    `format_deadline` — функция форматирования даты конкретного бота: TG
+    экранирует HTML, VK рисует обычный текст, но сами значения и порядок
+    строк обязаны совпадать.
+    """
+    formatter = format_deadline
+
+    def _subject(value: object) -> str:
+        return str(value) if value else HOMEWORK_EDIT_EMPTY_SUBJECT_TEXT
+
+    def _description(value: object) -> str:
+        return str(value) if value else HOMEWORK_EDIT_EMPTY_DESCRIPTION_TEXT
+
+    def _deadline(value: object) -> str:
+        formatted = formatter(value)
+        return formatted if formatted is not None else HOMEWORK_EDIT_EMPTY_DEADLINE_TEXT
+
+    lines: list[str] = []
+    for field in fields:
+        name = field.get("field")
+        before = field.get("before")
+        after = field.get("after")
+        if name == "subject":
+            lines.append(f"📚 Предмет: {_subject(before)} → {_subject(after)}")
+        elif name == "description":
+            lines.append(
+                f"📝 Описание: {_description(before)} → {_description(after)}"
+            )
+        elif name == "deadline":
+            lines.append(f"📅 Срок: {_deadline(before)} → {_deadline(after)}")
+        elif name == "deadline_from_schedule":
+            if after:
+                lines.append(f"📅 Срок: {HOMEWORK_EDIT_FROM_SCHEDULE_TEXT}")
+            else:
+                lines.append(f"📅 Срок: {HOMEWORK_EDIT_FROM_DATE_TEXT}")
+    return lines
 
 # Пустые состояния расписания (`docs/BOT_UX.md`, раздел 6.4):
 # область без пар и день без пар при настроенном расписании.

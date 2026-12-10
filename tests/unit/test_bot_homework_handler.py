@@ -37,6 +37,10 @@ from bot.formatting import (
 )
 from bot.handlers.start import MENU_HINT_TEXT
 from bot_shared.texts import (
+    HOMEWORK_EDIT_MANUAL_FALLBACK_TEXT,
+    HOMEWORK_EDIT_PREVIEW_HEADER,
+    HOMEWORK_EDIT_PROMPT_TEXT,
+    HOMEWORK_EDIT_STALE_PREVIEW_TEXT,
     HOMEWORK_MANUAL_DEADLINE_INVALID_TEXT,
     HOMEWORK_MANUAL_DESCRIPTION_REQUIRED_TEXT,
     HOMEWORK_MANUAL_SUBJECT_PROMPT,
@@ -2248,6 +2252,7 @@ def editable_api(monkeypatch):
     calls = {
         "get": [],
         "update": [],
+        "draft_edit": [],
         "delete": [],
         "delete_attachment": [],
         "add_attachment": [],
@@ -2262,6 +2267,24 @@ def editable_api(monkeypatch):
     async def fake_update(user_id, homework_id, fields):
         calls["update"].append((user_id, homework_id, fields))
         return {**item, **{k: v for k, v in fields.items() if v is not None}}
+
+    async def fake_draft_edit(user_id, homework_id, raw_text, clarifications=None):
+        calls["draft_edit"].append(
+            (user_id, homework_id, raw_text, list(clarifications or []))
+        )
+        return {
+            "homework_id": homework_id,
+            "fields": [
+                {
+                    "field": "description",
+                    "before": item.get("description"),
+                    "after": raw_text,
+                }
+            ],
+            "has_changes": True,
+            "needs_clarification": False,
+            "clarification_question": None,
+        }
 
     async def fake_delete(user_id, homework_id):
         calls["delete"].append((user_id, homework_id))
@@ -2283,6 +2306,7 @@ def editable_api(monkeypatch):
         monkeypatch,
         get_homework=fake_get,
         update_homework=fake_update,
+        draft_homework_edit=fake_draft_edit,
         delete_homework=fake_delete,
         delete_attachment=fake_delete_attachment,
         add_attachment=fake_add_attachment,
@@ -2397,20 +2421,296 @@ async def test_edit_menu_refuses_without_can_edit(
 
 
 @pytest.mark.anyio
-async def test_edit_menu_renders_fields(dp, bot, session_fake, editable_api) -> None:
+async def test_edit_start_prompt_renders(dp, bot, session_fake, editable_api) -> None:
+    """`✏️ Изменить` открывает приглашение к свободной LLM-правке."""
     await feed_callback(dp, bot, "hw_edit:7", 2104)
 
     edit = session_fake.edits[-1]
-    assert "Изменить задание" in edit["text"]
-    assert "Предмет: Математика" in edit["text"]
-    assert "Вложения: 0/5" in edit["text"]
+    assert HOMEWORK_EDIT_PROMPT_TEXT in edit["text"]
     assert _buttons(edit["reply_markup"]) == [
-        "hw_ed_subj:7",
-        "hw_ed_desc:7",
-        "hw_ed_date:7",
-        "hw_ed_att:7",
-        "hw_edit_back",
+        "homework.edit.manual:7",
+        "homework.edit.preview.cancel:7",
     ]
+
+
+@pytest.mark.anyio
+async def test_edit_free_text_shows_preview_and_apply_patches(
+    dp, bot, session_fake, editable_api
+) -> None:
+    """Карточка → текст → preview → «Применить» → карточка."""
+    await feed_callback(dp, bot, "hw_edit:7", 2104, update_id=2)
+    assert await _state(dp, bot, 2104) == HomeworkEditStates.waiting_for_text
+
+    await feed_message(dp, bot, "№6, стр. 20", 2104, update_id=3)
+    preview = session_fake.sent[-1]
+    assert HOMEWORK_EDIT_PREVIEW_HEADER in preview["text"]
+    assert "📝 Описание: №5, стр. 12 → №6, стр. 20" in preview["text"]
+    assert editable_api["draft_edit"] == [(2104, 7, "№6, стр. 20", [])]
+    assert await _state(dp, bot, 2104) == HomeworkEditStates.preview
+    assert _buttons(preview["reply_markup"]) == [
+        "homework.edit.preview.apply:7",
+        "homework.edit.preview.clarify:7",
+        "homework.edit.preview.back:7",
+        "homework.edit.preview.cancel:7",
+    ]
+
+    await feed_callback(
+        dp,
+        bot,
+        "homework.edit.preview.apply:7",
+        2104,
+        message_id=preview["message_id"],
+        update_id=4,
+    )
+    assert editable_api["update"] == [
+        (2104, 7, {"description": "№6, стр. 20"})
+    ]
+    assert await _state(dp, bot, 2104) is None
+    assert "📋 Задание" in session_fake.edits[-1]["text"]
+
+
+@pytest.mark.anyio
+async def test_edit_apply_sends_deadline_null_and_schedule_flag(
+    dp, bot, session_fake, editable_api, monkeypatch
+) -> None:
+    """Снятие срока и режим «по расписанию» дают правильный PATCH."""
+    drafts = [
+        {
+            "homework_id": 7,
+            "fields": [
+                {"field": "deadline", "before": "2026-12-15", "after": None}
+            ],
+            "has_changes": True,
+            "needs_clarification": False,
+            "clarification_question": None,
+        },
+        {
+            "homework_id": 7,
+            "fields": [
+                {
+                    "field": "deadline_from_schedule",
+                    "before": False,
+                    "after": True,
+                }
+            ],
+            "has_changes": True,
+            "needs_clarification": False,
+            "clarification_question": None,
+        },
+    ]
+
+    async def fake_draft_edit(*args, **kwargs):
+        return drafts.pop(0)
+
+    _patch(monkeypatch, draft_homework_edit=fake_draft_edit)
+
+    for text in ("без срока", "по расписанию"):
+        await feed_callback(dp, bot, "hw_edit:7", 2105, update_id=2)
+        await feed_message(dp, bot, text, 2105, update_id=3)
+        preview = session_fake.sent[-1]
+        await feed_callback(
+            dp,
+            bot,
+            "homework.edit.preview.apply:7",
+            2105,
+            message_id=preview["message_id"],
+            update_id=4,
+        )
+
+    assert editable_api["update"] == [
+        (2105, 7, {"deadline": None}),
+        (2105, 7, {"deadline_from_schedule": True}),
+    ]
+
+
+@pytest.mark.anyio
+async def test_edit_no_changes_has_only_back_and_cancel(
+    dp, bot, session_fake, editable_api, monkeypatch
+) -> None:
+    async def fake_draft_edit(*args, **kwargs):
+        return {
+            "homework_id": 7,
+            "fields": [],
+            "has_changes": False,
+            "needs_clarification": False,
+            "clarification_question": None,
+        }
+
+    _patch(monkeypatch, draft_homework_edit=fake_draft_edit)
+
+    await feed_callback(dp, bot, "hw_edit:7", 2106, update_id=2)
+    await feed_message(dp, bot, "ничего не меняй", 2106, update_id=3)
+
+    preview = session_fake.sent[-1]
+    assert "Изменений нет." in preview["text"]
+    assert _buttons(preview["reply_markup"]) == [
+        "homework.edit.preview.back:7",
+        "homework.edit.preview.cancel:7",
+    ]
+
+
+@pytest.mark.anyio
+async def test_edit_stale_preview_does_not_patch(
+    dp, bot, session_fake, editable_api
+) -> None:
+    await feed_callback(dp, bot, "hw_edit:7", 2107, update_id=2)
+    await feed_message(dp, bot, "новое описание", 2107, update_id=3)
+    preview = session_fake.sent[-1]
+
+    # Кнопка нажата на другом сообщении — это старый предпросмотр.
+    await feed_callback(
+        dp,
+        bot,
+        "homework.edit.preview.apply:7",
+        2107,
+        message_id=preview["message_id"] + 100,
+        update_id=4,
+    )
+
+    assert editable_api["update"] == []
+    assert await _state(dp, bot, 2107) is None
+    assert session_fake.answered[-1]["text"] == HOMEWORK_EDIT_STALE_PREVIEW_TEXT
+
+
+@pytest.mark.anyio
+async def test_edit_clarification_round_resends_draft(
+    dp, bot, session_fake, editable_api, monkeypatch
+) -> None:
+    async def fake_draft_edit(user_id, homework_id, raw_text, clarifications=None):
+        if not clarifications:
+            return {
+                "homework_id": homework_id,
+                "fields": [],
+                "has_changes": False,
+                "needs_clarification": True,
+                "clarification_question": "На какую дату?",
+            }
+        return {
+            "homework_id": homework_id,
+            "fields": [
+                {
+                    "field": "deadline",
+                    "before": "2026-12-15",
+                    "after": "2026-12-20",
+                }
+            ],
+            "has_changes": True,
+            "needs_clarification": False,
+            "clarification_question": None,
+        }
+
+    _patch(monkeypatch, draft_homework_edit=fake_draft_edit)
+
+    await feed_callback(dp, bot, "hw_edit:7", 2108, update_id=2)
+    await feed_message(dp, bot, "перенеси срок", 2108, update_id=3)
+    clarification = session_fake.sent[-1]
+    assert "На какую дату?" in clarification["text"]
+    assert await _state(dp, bot, 2108) == HomeworkEditStates.waiting_for_clarification
+
+    await feed_message(dp, bot, "на 20 декабря", 2108, update_id=4)
+    preview = session_fake.sent[-1]
+    assert "📅 Срок: 15.12 → 20.12" in preview["text"]
+    assert await _state(dp, bot, 2108) == HomeworkEditStates.preview
+
+
+@pytest.mark.anyio
+async def test_edit_llm_503_falls_back_to_manual(
+    dp, bot, session_fake, editable_api, monkeypatch
+) -> None:
+    async def failing_draft_edit(*args, **kwargs):
+        raise ApiError(503, "unavailable")
+
+    _patch(monkeypatch, draft_homework_edit=failing_draft_edit)
+
+    await feed_callback(dp, bot, "hw_edit:7", 2109, update_id=2)
+    await feed_message(dp, bot, "перенеси срок", 2109, update_id=3)
+
+    fallback = session_fake.sent[-1]
+    assert HOMEWORK_EDIT_MANUAL_FALLBACK_TEXT in fallback["text"]
+    assert await _state(dp, bot, 2109) == HomeworkEditStates.manual
+    assert _buttons(fallback["reply_markup"]) == [
+        "homework.edit.manual.subject:7",
+        "homework.edit.manual.description:7",
+        "homework.edit.manual.deadline:7",
+        "homework.edit.manual.deadline.none:7",
+        "homework.edit.preview.back:7",
+        "homework.edit.preview.cancel:7",
+    ]
+
+
+@pytest.mark.anyio
+async def test_edit_manual_fallback_subject_patches_and_returns_to_card(
+    dp, bot, session_fake, editable_api, monkeypatch
+) -> None:
+    async def failing_draft_edit(*args, **kwargs):
+        raise ApiError(503, "unavailable")
+
+    _patch(monkeypatch, draft_homework_edit=failing_draft_edit)
+
+    await feed_callback(dp, bot, "hw_edit:7", 2113, update_id=2)
+    await feed_message(dp, bot, "перенеси срок", 2113, update_id=3)
+
+    await feed_callback(
+        dp, bot, "homework.edit.manual.subject:7", 2113, update_id=4
+    )
+    assert await _state(dp, bot, 2113) == HomeworkEditStates.waiting_for_subject
+    assert "новый предмет" in session_fake.sent[-1]["text"].casefold()
+
+    await feed_message(dp, bot, "Физика", 2113, update_id=5)
+    assert editable_api["update"] == [(2113, 7, {"subject": "Физика"})]
+    assert "📋 Задание" in session_fake.sent[-1]["text"]
+
+
+@pytest.mark.anyio
+async def test_edit_403_cancels_and_shows_error(
+    dp, bot, session_fake, editable_api, monkeypatch
+) -> None:
+    async def forbidden(*args, **kwargs):
+        raise ApiError(403, "forbidden")
+
+    _patch(monkeypatch, draft_homework_edit=forbidden)
+
+    await feed_callback(dp, bot, "hw_edit:7", 2110, update_id=2)
+    await feed_message(dp, bot, "перенеси срок", 2110, update_id=3)
+
+    assert await _state(dp, bot, 2110) is None
+    assert any(
+        "нет прав" in record["text"].casefold() for record in session_fake.sent
+    )
+
+
+@pytest.mark.anyio
+async def test_edit_cancel_returns_to_card(
+    dp, bot, session_fake, editable_api
+) -> None:
+    await feed_callback(dp, bot, "hw_edit:7", 2111, update_id=2)
+    await feed_callback(
+        dp, bot, "homework.edit.preview.cancel:7", 2111, update_id=3
+    )
+
+    assert await _state(dp, bot, 2111) is None
+    assert "📋 Задание" in session_fake.edits[-1]["text"]
+
+
+@pytest.mark.anyio
+async def test_edit_back_returns_to_prompt(
+    dp, bot, session_fake, editable_api
+) -> None:
+    await feed_callback(dp, bot, "hw_edit:7", 2112, update_id=2)
+    await feed_message(dp, bot, "новое описание", 2112, update_id=3)
+    preview = session_fake.sent[-1]
+
+    await feed_callback(
+        dp,
+        bot,
+        "homework.edit.preview.back:7",
+        2112,
+        message_id=preview["message_id"],
+        update_id=4,
+    )
+
+    assert await _state(dp, bot, 2112) == HomeworkEditStates.waiting_for_text
+    assert HOMEWORK_EDIT_PROMPT_TEXT in session_fake.edits[-1]["text"]
 
 
 @pytest.mark.anyio

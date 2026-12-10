@@ -92,9 +92,19 @@ from bot.formatting import (
     EDIT_DESCRIPTION_CALLBACK_PREFIX,
     EDIT_DESCRIPTION_EMPTY_TEXT,
     EDIT_DESCRIPTION_PROMPT,
+    EDIT_MANUAL_CALLBACK_PREFIX,
+    EDIT_MANUAL_DEADLINE_CALLBACK_PREFIX,
+    EDIT_MANUAL_DEADLINE_NONE_CALLBACK_PREFIX,
+    EDIT_MANUAL_DESCRIPTION_CALLBACK_PREFIX,
+    EDIT_MANUAL_SUBJECT_CALLBACK_PREFIX,
     EDIT_NOT_ALLOWED_TEXT,
+    EDIT_PREVIEW_APPLY_CALLBACK_PREFIX,
+    EDIT_PREVIEW_BACK_CALLBACK_PREFIX,
+    EDIT_PREVIEW_CANCEL_CALLBACK_PREFIX,
+    EDIT_PREVIEW_CLARIFY_CALLBACK_PREFIX,
     EDIT_SAVED_TEXT,
     EDIT_STALE_TEXT,
+    EDIT_START_CALLBACK_PREFIX,
     EDIT_SUBJECT_CALLBACK_PREFIX,
     EDIT_SUBJECT_CLEAR_CALLBACK_PREFIX,
     EDIT_SUBJECT_PROMPT,
@@ -110,14 +120,19 @@ from bot.formatting import (
     SORT_BY_SUBJECT,
     TEXT_EXPECTED_HINT,
     edit_cancel_keyboard,
+    edit_prompt_keyboard,
     format_homework_attachments_screen,
     format_homework_card,
     format_homework_deadline_menu,
     format_homework_delete_confirm,
     format_homework_draft,
-    format_homework_manual_draft,
+    format_homework_edit_clarification,
+    format_homework_edit_manual_fallback,
     format_homework_edit_menu,
+    format_homework_edit_preview,
+    format_homework_edit_prompt,
     format_homework_list,
+    format_homework_manual_draft,
     format_search_results,
     parse_deadline_input,
 )
@@ -135,11 +150,14 @@ from bot.keyboards import (
 from bot.states import HomeworkEditStates, HomeworkStates, SearchStates
 from bot_shared.texts import (
     HOMEWORK_ADD_PROMPT_TEXT,
+    HOMEWORK_EDIT_APPLIED_TEXT,
+    HOMEWORK_EDIT_STALE_PREVIEW_TEXT,
     HOMEWORK_MANUAL_DEADLINE_INVALID_TEXT,
     HOMEWORK_MANUAL_DEADLINE_PROMPT,
     HOMEWORK_MANUAL_DESCRIPTION_PROMPT,
     HOMEWORK_MANUAL_DESCRIPTION_REQUIRED_TEXT,
     HOMEWORK_MANUAL_SUBJECT_PROMPT,
+    MAX_EDIT_CLARIFICATION_ROUNDS,
     SEARCH_EMPTY_QUERY_TEXT,
     SEARCH_PROMPT_TEXT,
 )
@@ -1872,10 +1890,321 @@ async def _patch_from_callback(
         await callback.answer(SERVICE_UNAVAILABLE_TEXT, show_alert=True)
         return
 
+    data = await state.get_data()
+    archive, sort_by, page, source = _edit_context_from_data(data)
+    from_card = data.get("edit_context") is not None
     await state.clear()
+    if from_card:
+        await callback.answer(EDIT_SAVED_TEXT)
+        await _show_card_message(
+            callback, item, archive, sort_by, page, source, edit=True
+        )
+        return
     text, keyboard = format_homework_edit_menu(item)
     await callback.answer(EDIT_SAVED_TEXT)
     await _edit_card(callback, text, keyboard)
+
+
+def _edit_patch_from_fields(fields: list[dict]) -> dict:
+    """Собрать PATCH только из изменённых полей backend-черновика.
+
+    `deadline=null` отправляется явно: именно так бэкенд снимает срок. Если
+    включён режим «по расписанию», выдуманную дату не отправляем вовсе.
+    """
+    after = {entry.get("field"): entry.get("after") for entry in fields}
+    patch: dict = {}
+    if "subject" in after:
+        patch["subject"] = after["subject"]
+    if "description" in after:
+        patch["description"] = after["description"]
+
+    from_schedule = after.get("deadline_from_schedule")
+    if from_schedule is True:
+        patch["deadline_from_schedule"] = True
+        return patch
+    if "deadline" in after:
+        patch["deadline"] = after["deadline"]
+    if "deadline_from_schedule" in after:
+        patch["deadline_from_schedule"] = bool(from_schedule)
+    return patch
+
+
+def _edit_context_from_data(data: dict) -> tuple[bool, str, int, str]:
+    context = data.get("edit_context") or {}
+    return (
+        bool(context.get("archive")),
+        str(context.get("sort_by") or SORT_BY_DEADLINE),
+        int(context.get("page") or 0),
+        str(context.get("source") or "list"),
+    )
+
+
+async def _stale_edit_preview(
+    callback: CallbackQuery, state: FSMContext
+) -> None:
+    """Кнопка относится к другому/уже применённому предпросмотру."""
+    await state.clear()
+    await callback.answer(HOMEWORK_EDIT_STALE_PREVIEW_TEXT, show_alert=True)
+    try:
+        await callback.message.edit_text(
+            HOMEWORK_EDIT_STALE_PREVIEW_TEXT, reply_markup=empty_keyboard()
+        )
+    except TelegramBadRequest:
+        pass
+
+
+async def _show_edit_manual_fallback_message(
+    message: Message, state: FSMContext, *, edit: bool = False
+) -> None:
+    """Ручной fallback правки: карточка и текущие данные не теряются."""
+    data = await state.get_data()
+    homework_id = data.get("edit_homework_id")
+    if homework_id is None:
+        await state.clear()
+        return
+    text, keyboard = format_homework_edit_manual_fallback({"id": homework_id})
+    await state.set_state(HomeworkEditStates.manual)
+    await state.update_data(edit_draft=None, edit_preview_message_id=None)
+    if edit:
+        await _edit_card(message, text, keyboard)
+    else:
+        await message.answer(text, reply_markup=keyboard)
+
+
+async def _start_edit(
+    callback: CallbackQuery,
+    state: FSMContext,
+    homework_id: int,
+    *,
+    archive: bool = False,
+    sort_by: str = SORT_BY_DEADLINE,
+    page: int = 0,
+    source: str = "list",
+) -> None:
+    """Открыть приглашение к LLM-правке с сохранением контекста списка."""
+    item = await _fetch_editable_item(callback, homework_id)
+    if item is None:
+        return
+    await state.clear()
+    await state.set_state(HomeworkEditStates.waiting_for_text)
+    await state.update_data(
+        edit_homework_id=homework_id,
+        edit_context={
+            "archive": archive,
+            "sort_by": sort_by,
+            "page": page,
+            "source": source,
+        },
+    )
+    await callback.answer()
+    await _edit_card(
+        callback,
+        format_homework_edit_prompt(),
+        edit_prompt_keyboard(homework_id),
+    )
+
+
+async def _start_edit_draft(
+    message: Message,
+    state: FSMContext,
+    raw_text: str,
+    clarifications: list[str],
+) -> None:
+    """Разобрать свободную правку через backend и показать preview."""
+    data = await state.get_data()
+    homework_id = data.get("edit_homework_id")
+    if homework_id is None:
+        await state.clear()
+        return
+
+    await message.bot.send_chat_action(message.chat.id, ChatAction.TYPING)
+    try:
+        draft = await api_client.draft_homework_edit(
+            message.from_user.id, homework_id, raw_text, clarifications
+        )
+    except ApiError as error:
+        if error.status_code >= 500:
+            _log_api_error(error, "draft_homework_edit")
+            await _show_edit_manual_fallback_message(message, state)
+            return
+        await state.clear()
+        text = _edit_error_text(error)
+        await message.answer(text)
+        if error.status_code in (403, 404):
+            await _send_homework_list(
+                message, include_archived=False, user_id=message.from_user.id
+            )
+        return
+    except (httpx.ConnectError, httpx.TimeoutException) as error:
+        logger.warning("Backend unavailable on draft_homework_edit: %s", error)
+        await _show_edit_manual_fallback_message(message, state)
+        return
+    except Exception:  # noqa: BLE001 — не роняем polling из-за одного апдейта
+        await state.clear()
+        logger.exception("Unexpected error on draft_homework_edit")
+        await message.answer(GENERIC_ERROR_TEXT)
+        return
+
+    if draft.get("needs_clarification"):
+        if len(clarifications) >= MAX_EDIT_CLARIFICATION_ROUNDS:
+            await _show_edit_manual_fallback_message(message, state)
+            return
+        await state.set_state(HomeworkEditStates.waiting_for_clarification)
+        await state.update_data(
+            edit_raw_text=raw_text,
+            edit_clarifications=list(clarifications),
+            edit_draft=draft,
+            edit_preview_message_id=None,
+        )
+        await message.answer(
+            format_homework_edit_clarification(draft),
+            parse_mode="HTML",
+            reply_markup=edit_prompt_keyboard(homework_id),
+        )
+        return
+
+    text, keyboard = format_homework_edit_preview(draft)
+    sent = await message.answer(
+        text, parse_mode="HTML", reply_markup=keyboard
+    )
+    await state.set_state(HomeworkEditStates.preview)
+    await state.update_data(
+        edit_raw_text=raw_text,
+        edit_clarifications=list(clarifications),
+        edit_draft=draft,
+        edit_preview_message_id=sent.message_id,
+    )
+
+
+async def _is_current_edit_preview(
+    callback: CallbackQuery, state: FSMContext
+) -> tuple[bool, dict]:
+    data = await state.get_data()
+    draft = data.get("edit_draft")
+    if draft is None:
+        return False, data
+    if int(draft.get("homework_id") or 0) != int(
+        (callback.data or "").split(":", 1)[-1] or 0
+    ):
+        return False, data
+    expected = data.get("edit_preview_message_id")
+    if expected is not None and expected != callback.message.message_id:
+        return False, data
+    return True, data
+
+
+async def _apply_edit_preview(callback: CallbackQuery, state: FSMContext) -> None:
+    """Применить PATCH только из изменённых полей и открыть карточку."""
+    current, data = await _is_current_edit_preview(callback, state)
+    if not current:
+        await _stale_edit_preview(callback, state)
+        return
+    draft = data.get("edit_draft") or {}
+    patch = _edit_patch_from_fields(list(draft.get("fields") or []))
+    if not patch:
+        await _stale_edit_preview(callback, state)
+        return
+    homework_id = int(data.get("edit_homework_id") or 0)
+    try:
+        item = await api_client.update_homework(
+            callback.from_user.id, homework_id, patch
+        )
+    except ApiError as error:
+        _log_api_error(error, "update_homework")
+        if error.status_code in (403, 404):
+            await state.clear()
+        await callback.answer(_edit_error_text(error), show_alert=True)
+        return
+    except (httpx.ConnectError, httpx.TimeoutException) as error:
+        logger.warning("Backend unavailable on update_homework: %s", error)
+        await callback.answer(SERVICE_UNAVAILABLE_TEXT, show_alert=True)
+        return
+
+    archive, sort_by, page, source = _edit_context_from_data(data)
+    await state.clear()
+    await callback.answer(HOMEWORK_EDIT_APPLIED_TEXT)
+    await _show_card_message(
+        callback,
+        item,
+        archive,
+        sort_by,
+        page,
+        source,
+        edit=True,
+    )
+
+
+async def _clarify_edit_preview(
+    callback: CallbackQuery, state: FSMContext
+) -> None:
+    current, data = await _is_current_edit_preview(callback, state)
+    if not current:
+        await _stale_edit_preview(callback, state)
+        return
+    clarifications = list(data.get("edit_clarifications") or [])
+    if len(clarifications) >= MAX_EDIT_CLARIFICATION_ROUNDS:
+        await callback.answer()
+        await _show_edit_manual_fallback_message(
+            callback.message, state, edit=True
+        )
+        return
+    homework_id = int(data.get("edit_homework_id") or 0)
+    await state.set_state(HomeworkEditStates.waiting_for_clarification)
+    await state.update_data(edit_preview_message_id=None)
+    await callback.answer()
+    await _edit_card(
+        callback,
+        format_homework_edit_clarification(data.get("edit_draft") or {}),
+        edit_prompt_keyboard(homework_id),
+    )
+
+
+async def _back_to_edit_prompt(
+    callback: CallbackQuery, state: FSMContext
+) -> None:
+    data = await state.get_data()
+    homework_id = data.get("edit_homework_id")
+    if homework_id is None:
+        await state.clear()
+        await _edit_message(callback, EDIT_CANCELLED_TEXT)
+        await _send_homework_list(
+            callback.message, include_archived=False, user_id=callback.from_user.id
+        )
+        return
+    await state.set_state(HomeworkEditStates.waiting_for_text)
+    await state.update_data(
+        edit_raw_text=None,
+        edit_clarifications=[],
+        edit_draft=None,
+        edit_preview_message_id=None,
+    )
+    await callback.answer()
+    await _edit_card(
+        callback,
+        format_homework_edit_prompt(),
+        edit_prompt_keyboard(int(homework_id)),
+    )
+
+
+async def _cancel_edit(callback: CallbackQuery, state: FSMContext) -> None:
+    """Отмена правки: карточка без изменений."""
+    data = await state.get_data()
+    homework_id = data.get("edit_homework_id")
+    archive, sort_by, page, source = _edit_context_from_data(data)
+    await state.clear()
+    if homework_id is None:
+        await _edit_message(callback, EDIT_CANCELLED_TEXT)
+        await _send_homework_list(
+            callback.message, include_archived=False, user_id=callback.from_user.id
+        )
+        return
+    item = await _load_item_for_callback(callback, int(homework_id))
+    if item is None:
+        return
+    await callback.answer()
+    await _show_card_message(
+        callback, item, archive, sort_by, page, source, edit=True
+    )
 
 
 async def _patch_from_message(
@@ -1901,35 +2230,114 @@ async def _patch_from_message(
         await message.answer(SERVICE_UNAVAILABLE_TEXT)
         return False
 
+    data = await state.get_data()
+    archive, sort_by, page, source = _edit_context_from_data(data)
+    from_card = data.get("edit_context") is not None
     await state.clear()
+    if from_card:
+        text, keyboard = format_homework_card(
+            item,
+            message.from_user.id,
+            archive=archive,
+            sort_by=sort_by,
+            page=page,
+            source=source,
+        )
+        await message.answer(EDIT_SAVED_TEXT)
+        await message.answer(text, parse_mode="HTML", reply_markup=keyboard)
+        return True
     text, keyboard = format_homework_edit_menu(item)
     await message.answer(EDIT_SAVED_TEXT)
     await message.answer(text, parse_mode="HTML", reply_markup=keyboard)
     return True
 
 
-@router.callback_query(F.data.startswith(EDIT_CALLBACK_PREFIX))
+@router.callback_query(
+    F.data.startswith(EDIT_CALLBACK_PREFIX)
+    | F.data.startswith(EDIT_START_CALLBACK_PREFIX)
+)
 async def handle_edit_menu(callback: CallbackQuery, state: FSMContext) -> None:
-    """`hw_edit:<id>` — карточка задания в режиме правки."""
-    homework_id = int(callback.data.split(":", 1)[1])
+    """`✏️ Изменить` — приглашение написать свободную правку.
+
+    Старый `hw_edit:<id>` остаётся алиасом нового LLM-flow.
+    """
+    prefix = (
+        EDIT_START_CALLBACK_PREFIX
+        if callback.data.startswith(EDIT_START_CALLBACK_PREFIX)
+        else EDIT_CALLBACK_PREFIX
+    )
+    parts = callback.data[len(prefix) :].split(":")
+    homework_id = int(parts[0])
+    if len(parts) >= 5:
+        archive, sort_by, page, source = _parse_list_context(parts, 1)
+    else:
+        archive, sort_by, page, source = False, SORT_BY_DEADLINE, 0, "list"
+    await _start_edit(
+        callback,
+        state,
+        homework_id,
+        archive=archive,
+        sort_by=sort_by,
+        page=page,
+        source=source,
+    )
+
+
+@router.callback_query(F.data.startswith(EDIT_PREVIEW_APPLY_CALLBACK_PREFIX))
+async def handle_edit_preview_apply(
+    callback: CallbackQuery, state: FSMContext
+) -> None:
+    await _apply_edit_preview(callback, state)
+
+
+@router.callback_query(F.data.startswith(EDIT_PREVIEW_CLARIFY_CALLBACK_PREFIX))
+async def handle_edit_preview_clarify(
+    callback: CallbackQuery, state: FSMContext
+) -> None:
+    await _clarify_edit_preview(callback, state)
+
+
+@router.callback_query(F.data.startswith(EDIT_PREVIEW_BACK_CALLBACK_PREFIX))
+async def handle_edit_preview_back(
+    callback: CallbackQuery, state: FSMContext
+) -> None:
+    await _back_to_edit_prompt(callback, state)
+
+
+@router.callback_query(F.data.startswith(EDIT_PREVIEW_CANCEL_CALLBACK_PREFIX))
+async def handle_edit_preview_cancel(
+    callback: CallbackQuery, state: FSMContext
+) -> None:
+    await _cancel_edit(callback, state)
+
+
+@router.callback_query(
+    F.data.startswith(EDIT_MANUAL_CALLBACK_PREFIX)
+    & ~F.data.startswith(EDIT_MANUAL_SUBJECT_CALLBACK_PREFIX)
+    & ~F.data.startswith(EDIT_MANUAL_DESCRIPTION_CALLBACK_PREFIX)
+    & ~F.data.startswith(EDIT_MANUAL_DEADLINE_CALLBACK_PREFIX)
+)
+async def handle_edit_manual(callback: CallbackQuery, state: FSMContext) -> None:
+    """`✏️ Заполнить вручную` — старый edit-flow как fallback."""
+    homework_id = int(callback.data[len(EDIT_MANUAL_CALLBACK_PREFIX) :].split(":")[0])
     item = await _fetch_editable_item(callback, homework_id)
     if item is None:
         return
-    await state.clear()
-    text, keyboard = format_homework_edit_menu(item)
+    data = await state.get_data()
+    if data.get("edit_homework_id") != homework_id:
+        await state.update_data(
+            edit_homework_id=homework_id,
+            edit_context=data.get("edit_context")
+            or {"archive": False, "sort_by": SORT_BY_DEADLINE, "page": 0, "source": "list"},
+        )
     await callback.answer()
-    await _edit_card(callback, text, keyboard)
+    await _show_edit_manual_fallback_message(callback.message, state, edit=True)
 
 
 @router.callback_query(F.data == EDIT_BACK_CALLBACK)
 async def handle_edit_back(callback: CallbackQuery, state: FSMContext) -> None:
-    """`◀️ Назад` из меню правки — вернуться к актуальному списку заданий."""
-    await state.clear()
-    await callback.answer()
-    await _edit_message(callback, EDIT_CANCELLED_TEXT)
-    await _send_homework_list(
-        callback.message, include_archived=False, user_id=callback.from_user.id
-    )
+    """Старый `◀️ Назад` — вернуться к вводу правки."""
+    await _back_to_edit_prompt(callback, state)
 
 
 @router.callback_query(F.data.startswith(EDIT_SUBJECT_CLEAR_CALLBACK_PREFIX))
@@ -1945,6 +2353,7 @@ async def handle_edit_subject_clear(
 
 
 @router.callback_query(F.data.startswith(EDIT_SUBJECT_CALLBACK_PREFIX))
+@router.callback_query(F.data.startswith(EDIT_MANUAL_SUBJECT_CALLBACK_PREFIX))
 async def handle_edit_subject_prompt(
     callback: CallbackQuery, state: FSMContext
 ) -> None:
@@ -1962,6 +2371,7 @@ async def handle_edit_subject_prompt(
 
 
 @router.callback_query(F.data.startswith(EDIT_DESCRIPTION_CALLBACK_PREFIX))
+@router.callback_query(F.data.startswith(EDIT_MANUAL_DESCRIPTION_CALLBACK_PREFIX))
 async def handle_edit_description_prompt(
     callback: CallbackQuery, state: FSMContext
 ) -> None:
@@ -1993,6 +2403,9 @@ async def handle_edit_deadline_schedule(
 
 
 @router.callback_query(F.data.startswith(EDIT_DEADLINE_NONE_CALLBACK_PREFIX))
+@router.callback_query(
+    F.data.startswith(EDIT_MANUAL_DEADLINE_NONE_CALLBACK_PREFIX)
+)
 async def handle_edit_deadline_none(
     callback: CallbackQuery, state: FSMContext
 ) -> None:
@@ -2027,6 +2440,7 @@ async def handle_edit_deadline_input(
 
 
 @router.callback_query(F.data.startswith(EDIT_DEADLINE_CALLBACK_PREFIX))
+@router.callback_query(F.data.startswith(EDIT_MANUAL_DEADLINE_CALLBACK_PREFIX))
 async def handle_edit_deadline_menu(
     callback: CallbackQuery, state: FSMContext
 ) -> None:
@@ -2110,14 +2524,22 @@ async def handle_edit_attachments_screen(
 
 @router.callback_query(F.data.startswith(EDIT_CANCEL_CALLBACK_PREFIX))
 async def handle_edit_cancel(callback: CallbackQuery, state: FSMContext) -> None:
-    """`❌ Отмена` на шаге ввода — вернуться в меню правки без изменений."""
+    """`❌ Отмена` на шаге ввода — вернуться в карточку/меню без изменений."""
+    data = await state.get_data()
+    archive, sort_by, page, source = _edit_context_from_data(data)
+    from_card = data.get("edit_context") is not None
     await state.clear()
     homework_id = int(callback.data.split(":", 1)[1])
     item = await _fetch_editable_item(callback, homework_id)
     if item is None:
         return
-    text, keyboard = format_homework_edit_menu(item)
     await callback.answer(EDIT_CANCELLED_TEXT)
+    if from_card:
+        await _show_card_message(
+            callback, item, archive, sort_by, page, source, edit=True
+        )
+        return
+    text, keyboard = format_homework_edit_menu(item)
     await _edit_card(callback, text, keyboard)
 
 
@@ -2187,6 +2609,53 @@ async def handle_delete_prompt(callback: CallbackQuery, state: FSMContext) -> No
 
 
 # --- Шаги ввода текста и файла для правки задания ---
+
+
+@router.message(
+    F.chat.type == ChatType.PRIVATE,
+    StateFilter(HomeworkEditStates.waiting_for_text),
+    F.text,
+    _is_not_command,
+)
+async def handle_edit_text(message: Message, state: FSMContext) -> None:
+    """Свободный текст правки → backend edit-draft → preview."""
+    text = (message.text or "").strip()
+    if not text:
+        return
+    await _start_edit_draft(message, state, text, [])
+
+
+@router.message(
+    F.chat.type == ChatType.PRIVATE,
+    StateFilter(HomeworkEditStates.waiting_for_clarification),
+    F.text,
+    _is_not_command,
+)
+async def handle_edit_clarification_text(
+    message: Message, state: FSMContext
+) -> None:
+    """Ответ на уточняющий вопрос: снова edit-draft с clarifications."""
+    text = (message.text or "").strip()
+    if not text:
+        return
+    data = await state.get_data()
+    raw_text = data.get("edit_raw_text")
+    if raw_text is None:
+        await state.clear()
+        return
+    clarifications = [*(data.get("edit_clarifications") or []), text]
+    await _start_edit_draft(message, state, str(raw_text), clarifications)
+
+
+@router.message(
+    F.chat.type == ChatType.PRIVATE,
+    StateFilter(HomeworkEditStates.preview, HomeworkEditStates.manual),
+    F.text,
+    _is_not_command,
+)
+async def handle_edit_preview_text(message: Message) -> None:
+    """В предпросмотре/ручном fallback текст не заменяет кнопки молча."""
+    await message.answer("Выберите действие кнопкой ниже.")
 
 
 @router.message(

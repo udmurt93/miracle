@@ -12,6 +12,7 @@ import json
 import pytest
 
 from bot import api_client
+from bot.api_client import ApiError
 from vk_bot import formatting
 from vk_bot.fsm import Fsm
 from vk_bot.handlers import dispatch_callback, dispatch_message
@@ -548,3 +549,240 @@ async def test_unknown_text_starts_homework_draft(fake_bot, backend, monkeypatch
 
     assert fake_bot.sent[-1]["text"].startswith("Понял так:")
     assert fake_bot.fsm.get_state(100) == "hw_draft_confirm"
+
+
+# --- LLM-правка существующего ДЗ в VK (Шаг 29.6b) ---
+
+HW_EDIT_ITEM = {
+    "id": 7,
+    "subject": "Математика",
+    "description": "№5, стр. 12",
+    "deadline": "2026-12-15",
+    "deadline_from_schedule": False,
+    "completed_by": [],
+    "is_personal": False,
+    "can_edit": True,
+    "attachments": [],
+}
+
+HW_EDIT_DRAFT = {
+    "homework_id": 7,
+    "fields": [
+        {
+            "field": "description",
+            "before": "№5, стр. 12",
+            "after": "№6, стр. 20",
+        }
+    ],
+    "has_changes": True,
+    "needs_clarification": False,
+    "clarification_question": None,
+}
+
+
+@pytest.fixture
+def hw_edit_backend(monkeypatch):
+    state = {"item": dict(HW_EDIT_ITEM), "draft": dict(HW_EDIT_DRAFT)}
+    calls = {"update": [], "draft_edit": []}
+
+    async def get_homework(user_id, homework_id, *, platform="telegram"):
+        return dict(state["item"])
+
+    async def update_homework(
+        user_id, homework_id, fields, *, platform="telegram"
+    ):
+        calls["update"].append((user_id, homework_id, fields))
+        state["item"] = {
+            **state["item"],
+            **{key: value for key, value in fields.items() if value is not None},
+        }
+        return dict(state["item"])
+
+    async def draft_homework_edit(
+        user_id,
+        homework_id,
+        raw_text,
+        clarifications=None,
+        *,
+        platform="telegram",
+    ):
+        calls["draft_edit"].append(
+            (user_id, homework_id, raw_text, list(clarifications or []))
+        )
+        return dict(state["draft"])
+
+    async def list_homework(user_id, include_archived=False, sort_by=None, scope=None, *, platform="telegram"):
+        return [dict(state["item"])]
+
+    for name, func in {
+        "get_homework": get_homework,
+        "update_homework": update_homework,
+        "draft_homework_edit": draft_homework_edit,
+        "list_homework": list_homework,
+    }.items():
+        monkeypatch.setattr(api_client, name, func)
+
+    return calls, state
+
+
+@pytest.mark.anyio
+async def test_vk_edit_free_text_preview_and_apply(fake_bot, hw_edit_backend):
+    calls, state = hw_edit_backend
+
+    await dispatch_callback(
+        fake_bot, callback("homework.edit.start", payload={"id": 7})
+    )
+    assert fake_bot.edits[-1]["text"].startswith("Напишите, что изменить")
+    assert fake_bot.fsm.get_state(100) == "hw_edit_text"
+
+    await dispatch_message(fake_bot, message("№6, стр. 20"))
+    preview = fake_bot.sent[-1]
+    assert "Предпросмотр изменений" in preview["text"]
+    assert "№5, стр. 12 → №6, стр. 20" in preview["text"]
+    assert calls["draft_edit"] == [(100, 7, "№6, стр. 20", [])]
+    assert fake_bot.fsm.get_state(100) == "hw_edit_preview"
+
+    await dispatch_callback(
+        fake_bot, callback("homework.edit.preview.apply", payload={"id": 7})
+    )
+
+    assert calls["update"] == [(100, 7, {"description": "№6, стр. 20"})]
+    assert fake_bot.fsm.get_state(100) is None
+    assert "📋 Задание" in fake_bot.edits[-1]["text"]
+
+
+@pytest.mark.anyio
+async def test_vk_edit_no_changes_has_only_back_and_cancel(
+    fake_bot, hw_edit_backend
+):
+    _, state = hw_edit_backend
+    state["draft"] = {
+        "homework_id": 7,
+        "fields": [],
+        "has_changes": False,
+        "needs_clarification": False,
+        "clarification_question": None,
+    }
+
+    await dispatch_callback(
+        fake_bot, callback("homework.edit.start", payload={"id": 7})
+    )
+    await dispatch_message(fake_bot, message("ничего не меняй"))
+
+    preview = fake_bot.sent[-1]
+    assert "Изменений нет." in preview["text"]
+    commands = [
+        json.loads(button["action"]["payload"])["command"]
+        for row in preview["keyboard"]["buttons"]
+        for button in row
+    ]
+    assert commands == [
+        "homework.edit.preview.back",
+        "homework.edit.preview.cancel",
+    ]
+
+
+@pytest.mark.anyio
+async def test_vk_edit_llm_503_falls_back_to_manual(
+    fake_bot, hw_edit_backend, monkeypatch
+):
+    async def failing(*args, **kwargs):
+        raise ApiError(503, "unavailable")
+
+    monkeypatch.setattr(api_client, "draft_homework_edit", failing)
+
+    await dispatch_callback(
+        fake_bot, callback("homework.edit.start", payload={"id": 7})
+    )
+    await dispatch_message(fake_bot, message("перенеси срок"))
+
+    fallback = fake_bot.sent[-1]
+    assert "Не удалось распознать правку" in fallback["text"]
+    assert fake_bot.fsm.get_state(100) == "hw_edit_manual"
+    commands = [
+        json.loads(button["action"]["payload"])["command"]
+        for row in fallback["keyboard"]["buttons"]
+        for button in row
+    ]
+    assert commands == [
+        "homework.edit.manual.subject",
+        "homework.edit.manual.description",
+        "homework.edit.manual.deadline",
+        "homework.edit.manual.deadline.none",
+        "homework.edit.preview.back",
+        "homework.edit.preview.cancel",
+    ]
+
+
+@pytest.mark.anyio
+async def test_vk_edit_stale_preview_does_not_patch(fake_bot, hw_edit_backend):
+    calls, _ = hw_edit_backend
+
+    await dispatch_callback(
+        fake_bot, callback("homework.edit.start", payload={"id": 7})
+    )
+    await dispatch_message(fake_bot, message("№6, стр. 20"))
+    token = fake_bot.fsm.get_data(100)["edit_token"]
+
+    result = await dispatch_callback(
+        fake_bot,
+        callback(
+            "homework.edit.preview.apply",
+            payload={"id": 7, "token": "stale-token"},
+        ),
+    )
+
+    assert calls["update"] == []
+    assert token != "stale-token"
+    assert "устарел" in result["text"]
+
+
+@pytest.mark.anyio
+async def test_vk_edit_cancel_returns_to_card(fake_bot, hw_edit_backend):
+    await dispatch_callback(
+        fake_bot, callback("homework.edit.start", payload={"id": 7})
+    )
+    await dispatch_callback(
+        fake_bot, callback("homework.edit.preview.cancel", payload={"id": 7})
+    )
+
+    assert fake_bot.fsm.get_state(100) is None
+    assert "📋 Задание" in fake_bot.edits[-1]["text"]
+
+
+@pytest.mark.anyio
+async def test_vk_edit_clarification_round(
+    fake_bot, hw_edit_backend, monkeypatch
+):
+    calls, state = hw_edit_backend
+
+    async def draft_homework_edit(
+        user_id, homework_id, raw_text, clarifications=None, *, platform="telegram"
+    ):
+        calls["draft_edit"].append(
+            (user_id, homework_id, raw_text, list(clarifications or []))
+        )
+        if not clarifications:
+            return {
+                "homework_id": homework_id,
+                "fields": [],
+                "has_changes": False,
+                "needs_clarification": True,
+                "clarification_question": "На какую дату?",
+            }
+        return dict(HW_EDIT_DRAFT)
+
+    monkeypatch.setattr(api_client, "draft_homework_edit", draft_homework_edit)
+
+    await dispatch_callback(
+        fake_bot, callback("homework.edit.start", payload={"id": 7})
+    )
+    await dispatch_message(fake_bot, message("перенеси срок"))
+
+    clarification = fake_bot.sent[-1]
+    assert "На какую дату?" in clarification["text"]
+    assert fake_bot.fsm.get_state(100) == "hw_edit_clarify"
+
+    await dispatch_message(fake_bot, message("на пятницу"))
+    assert "Предпросмотр изменений" in fake_bot.sent[-1]["text"]
+    assert calls["draft_edit"][-1] == (100, 7, "перенеси срок", ["на пятницу"])

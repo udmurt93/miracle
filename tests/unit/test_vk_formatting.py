@@ -357,3 +357,56 @@ def test_manual_draft_personal_scope_without_toggle():
     )
 
     assert "личное задание (видно только вам)" in text.casefold()
+
+
+# --- LLM-правка существующего ДЗ (Шаг 29.6b) ---
+
+
+def test_edit_preview_plain_text_matches_contract():
+    text = formatting.format_homework_edit_preview(
+        {
+            "homework_id": 7,
+            "has_changes": True,
+            "fields": [
+                {"field": "subject", "before": "Математика", "after": "Физика"},
+                {"field": "description", "before": "№5", "after": "№6"},
+                {"field": "deadline", "before": "2026-12-15", "after": None},
+            ],
+        }
+    )
+
+    assert text.startswith("✏️ Предпросмотр изменений")
+    assert "📚 Предмет: Математика → Физика" in text
+    assert "📝 Описание: №5 → №6" in text
+    assert "📅 Срок: 15.12 → без срока" in text
+
+
+def test_edit_preview_no_changes_and_schedule_flag():
+    text = formatting.format_homework_edit_preview(
+        {"homework_id": 7, "has_changes": False, "fields": []}
+    )
+    assert "Изменений нет." in text
+
+    schedule_text = formatting.format_homework_edit_preview(
+        {
+            "homework_id": 7,
+            "has_changes": True,
+            "fields": [
+                {
+                    "field": "deadline_from_schedule",
+                    "before": False,
+                    "after": True,
+                }
+            ],
+        }
+    )
+    assert "📅 Срок: по расписанию" in schedule_text
+
+
+def test_edit_prompt_and_manual_fallback_texts():
+    assert formatting.format_homework_edit_prompt().startswith(
+        "Напишите, что изменить"
+    )
+    assert formatting.format_homework_edit_manual_fallback({"id": 7}) == (
+        "Не удалось распознать правку. Измените поля вручную."
+    )

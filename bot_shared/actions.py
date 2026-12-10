@@ -84,7 +84,13 @@ class ActionID(StrEnum):
     HOMEWORK_EDIT_START = "homework.edit.start"
     HOMEWORK_EDIT_PREVIEW_APPLY = "homework.edit.preview.apply"
     HOMEWORK_EDIT_PREVIEW_CLARIFY = "homework.edit.preview.clarify"
+    HOMEWORK_EDIT_PREVIEW_BACK = "homework.edit.preview.back"
     HOMEWORK_EDIT_PREVIEW_CANCEL = "homework.edit.preview.cancel"
+    HOMEWORK_EDIT_MANUAL = "homework.edit.manual"
+    HOMEWORK_EDIT_MANUAL_SUBJECT = "homework.edit.manual.subject"
+    HOMEWORK_EDIT_MANUAL_DESCRIPTION = "homework.edit.manual.description"
+    HOMEWORK_EDIT_MANUAL_DEADLINE = "homework.edit.manual.deadline"
+    HOMEWORK_EDIT_MANUAL_DEADLINE_NONE = "homework.edit.manual.deadline.none"
     HOMEWORK_DELETE_START = "homework.delete.start"
     HOMEWORK_DELETE_CONFIRM = "homework.delete.confirm"
     HOMEWORK_DELETE_CANCEL = "homework.delete.cancel"
@@ -152,6 +158,13 @@ LEGACY_ALIASES: dict[str, ActionID] = {
     "homework.edit.description": ActionID.HOMEWORK_EDIT_START,
     "homework.edit.deadline": ActionID.HOMEWORK_EDIT_START,
     "homework.edit.cancel": ActionID.HOMEWORK_EDIT_PREVIEW_CANCEL,
+    # Старые callback'и ручной правки остаются алиасами нового LLM-flow.
+    "hw_edit": ActionID.HOMEWORK_EDIT_START,
+    "hw_edit_back": ActionID.HOMEWORK_EDIT_PREVIEW_BACK,
+    "hw_edit_cancel": ActionID.HOMEWORK_EDIT_PREVIEW_CANCEL,
+    "hw_ed_subj": ActionID.HOMEWORK_EDIT_MANUAL_SUBJECT,
+    "hw_ed_desc": ActionID.HOMEWORK_EDIT_MANUAL_DESCRIPTION,
+    "hw_ed_date": ActionID.HOMEWORK_EDIT_MANUAL_DEADLINE,
     "homework.delete": ActionID.HOMEWORK_DELETE_START,
     "homework.draft": ActionID.HOMEWORK_ADD_PREVIEW_CONFIRM,
     "homework.draft.confirm": ActionID.HOMEWORK_ADD_PREVIEW_CONFIRM,

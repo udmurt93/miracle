@@ -16,6 +16,7 @@ from bot_shared.labels import (
     BTN_ADD_FILE,
     BTN_ADD_LESSON,
     BTN_APPEND,
+    BTN_APPLY,
     BTN_ARCHIVE,
     BTN_BACK,
     BTN_CANCEL,
@@ -30,6 +31,7 @@ from bot_shared.labels import (
     BTN_DUPLICATE_SKIP,
     BTN_EDIT,
     BTN_EDIT_LESSONS,
+    BTN_EDIT_MANUAL,
     BTN_FILES,
     BTN_FILL_DAY,
     BTN_GROUP,
@@ -555,7 +557,15 @@ def homework_card_keyboard(
         rows.append(
             [
                 files_button,
-                callback_button("✏️ Изменить", "hw:edit", id=item_id),
+                callback_button(
+                    "✏️ Изменить",
+                    "homework.edit.start",
+                    id=item_id,
+                    archive=archive,
+                    sort=sort_by,
+                    page=page,
+                    source=source,
+                ),
             ]
         )
         rows.append(
@@ -594,6 +604,148 @@ def homework_edit_keyboard(item: dict) -> dict:
             ],
             [
                 callback_button("◀️ Назад", "hw:edit_back", id=item_id),
+            ],
+        ],
+        inline=True,
+    )
+
+
+def homework_edit_prompt_keyboard(item_id: int, token: str) -> dict:
+    """Приглашение к LLM-правке: ручной fallback и отмена."""
+    return keyboard(
+        [
+            [
+                callback_button(
+                    BTN_EDIT_MANUAL,
+                    "homework.edit.manual",
+                    id=item_id,
+                    token=token,
+                )
+            ],
+            [
+                callback_button(
+                    BTN_CANCEL,
+                    "homework.edit.preview.cancel",
+                    id=item_id,
+                    token=token,
+                )
+            ],
+        ],
+        inline=True,
+    )
+
+
+def homework_edit_clarification_keyboard(item_id: int, token: str) -> dict:
+    """Один уточняющий вопрос: ответ текстом, выход — ручной fallback/отмена."""
+    return keyboard(
+        [
+            [
+                callback_button(
+                    BTN_EDIT_MANUAL,
+                    "homework.edit.manual",
+                    id=item_id,
+                    token=token,
+                )
+            ],
+            [
+                callback_button(
+                    BTN_CANCEL,
+                    "homework.edit.preview.cancel",
+                    id=item_id,
+                    token=token,
+                )
+            ],
+        ],
+        inline=True,
+    )
+
+
+def homework_edit_preview_keyboard(
+    item_id: int, token: str, *, has_changes: bool
+) -> dict:
+    """Preview правки: применить/уточнить/назад/отмена."""
+    rows: list[list[dict]] = []
+    if has_changes:
+        rows.append(
+            [
+                callback_button(
+                    BTN_APPLY,
+                    "homework.edit.preview.apply",
+                    id=item_id,
+                    token=token,
+                ),
+                callback_button(
+                    BTN_CLARIFY,
+                    "homework.edit.preview.clarify",
+                    id=item_id,
+                    token=token,
+                ),
+            ]
+        )
+    rows.append(
+        [
+            callback_button(
+                BTN_BACK,
+                "homework.edit.preview.back",
+                id=item_id,
+                token=token,
+            ),
+            callback_button(
+                BTN_CANCEL,
+                "homework.edit.preview.cancel",
+                id=item_id,
+                token=token,
+            ),
+        ]
+    )
+    return keyboard(rows, inline=True)
+
+
+def homework_edit_manual_keyboard(item_id: int, token: str) -> dict:
+    """Ручной fallback правки: поля, без срока, назад и отмена."""
+    return keyboard(
+        [
+            [
+                callback_button(
+                    BTN_MANUAL_SUBJECT,
+                    "homework.edit.manual.subject",
+                    id=item_id,
+                    token=token,
+                ),
+                callback_button(
+                    BTN_MANUAL_DESCRIPTION,
+                    "homework.edit.manual.description",
+                    id=item_id,
+                    token=token,
+                ),
+            ],
+            [
+                callback_button(
+                    BTN_MANUAL_DEADLINE,
+                    "homework.edit.manual.deadline",
+                    id=item_id,
+                    token=token,
+                ),
+                callback_button(
+                    BTN_MANUAL_NO_DEADLINE,
+                    "homework.edit.manual.deadline.none",
+                    id=item_id,
+                    token=token,
+                ),
+            ],
+            [
+                callback_button(
+                    BTN_BACK,
+                    "homework.edit.preview.back",
+                    id=item_id,
+                    token=token,
+                ),
+                callback_button(
+                    BTN_CANCEL,
+                    "homework.edit.preview.cancel",
+                    id=item_id,
+                    token=token,
+                ),
             ],
         ],
         inline=True,

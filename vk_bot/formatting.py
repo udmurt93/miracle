@@ -27,6 +27,11 @@ from bot_shared.texts import (
     EMPTY_FILES_TEXT,
     HOMEWORK_CARD_HEADER as HOMEWORK_CARD_HEADER_SHARED,
     HOMEWORK_DELETE_CONFIRM_TEXT,
+    HOMEWORK_EDIT_CLARIFICATION_PROMPT_TEXT,
+    HOMEWORK_EDIT_MANUAL_FALLBACK_TEXT,
+    HOMEWORK_EDIT_NO_CHANGES_TEXT,
+    HOMEWORK_EDIT_PREVIEW_HEADER,
+    HOMEWORK_EDIT_PROMPT_TEXT,
     HOMEWORK_FILES_DELETE_HINT,
     HOMEWORK_FILES_HEADER,
     HOMEWORK_MANUAL_NO_DESCRIPTION_TEXT,
@@ -43,6 +48,7 @@ from bot_shared.texts import (
     SEARCH_PROMPT_TEXT,
     format_attachment_line,
     format_file_size,
+    homework_edit_value_lines,
 )
 
 GROUP_CARD_HEADER = "👥 Группа"
@@ -625,6 +631,40 @@ def format_homework_delete_confirm(item: dict) -> str:
             f"«{_truncate_plain(description, HOMEWORK_DESCRIPTION_TEXT_LIMIT)}»",
         ]
     )
+
+
+# --- LLM-правка существующего ДЗ (Шаг 29.6b) ---
+
+
+def format_homework_edit_prompt() -> str:
+    """Приглашение написать свободную правку задания."""
+    return HOMEWORK_EDIT_PROMPT_TEXT
+
+
+def format_homework_edit_clarification(draft: dict) -> str:
+    """Один уточняющий вопрос; ответ пользователь присылает текстом."""
+    question = draft.get("clarification_question") or "Что именно изменить?"
+    return f"❓ {question}\n\n{HOMEWORK_EDIT_CLARIFICATION_PROMPT_TEXT}"
+
+
+def format_homework_edit_preview(draft: dict) -> str:
+    """Preview «было → станет» только для изменённых полей."""
+    lines = [HOMEWORK_EDIT_PREVIEW_HEADER]
+    if draft.get("has_changes"):
+        lines.extend(
+            homework_edit_value_lines(
+                list(draft.get("fields") or []),
+                format_deadline=format_deadline,
+            )
+        )
+    else:
+        lines.append(HOMEWORK_EDIT_NO_CHANGES_TEXT)
+    return "\n".join(lines)
+
+
+def format_homework_edit_manual_fallback(item: dict) -> str:
+    """Ручной fallback правки: без потери текущих значений задания."""
+    return HOMEWORK_EDIT_MANUAL_FALLBACK_TEXT
 
 
 def _truncate_plain(text: object, limit: int) -> str:

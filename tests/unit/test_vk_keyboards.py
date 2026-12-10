@@ -188,6 +188,17 @@ def test_homework_card_and_edit_keyboards_fit_limits():
     _assert_inline_limits(
         keyboards.homework_deadline_keyboard(item, has_schedule_date=True)
     )
+    _assert_inline_limits(keyboards.homework_edit_prompt_keyboard(1, "tok"))
+    _assert_inline_limits(
+        keyboards.homework_edit_clarification_keyboard(1, "tok")
+    )
+    _assert_inline_limits(
+        keyboards.homework_edit_preview_keyboard(1, "tok", has_changes=True)
+    )
+    _assert_inline_limits(
+        keyboards.homework_edit_preview_keyboard(1, "tok", has_changes=False)
+    )
+    _assert_inline_limits(keyboards.homework_edit_manual_keyboard(1, "tok"))
 
 
 def test_homework_list_has_add_button_and_no_item_actions():
@@ -208,7 +219,7 @@ def test_homework_list_has_add_button_and_no_item_actions():
         if payload["command"] in {
             "hw:toggle",
             "hw:files",
-            "hw:edit",
+            "homework.edit.start",
             "hw:delete",
         }
     }
@@ -311,7 +322,7 @@ def test_homework_card_keyboard_has_five_buttons_and_hides_actions():
     assert [payload["command"] for payload in payloads] == [
         "hw:toggle",
         "hw:files",
-        "hw:edit",
+        "homework.edit.start",
         "hw:delete",
         "hw:back",
     ]
@@ -323,7 +334,7 @@ def test_homework_card_keyboard_has_five_buttons_and_hides_actions():
         json.loads(button["action"]["payload"])["command"]
         for button in _buttons(read_only)
     ]
-    assert "hw:edit" not in read_only_commands
+    assert "homework.edit.start" not in read_only_commands
     assert "hw:delete" not in read_only_commands
     assert "hw:files" in read_only_commands
     assert "hw:back" in read_only_commands
