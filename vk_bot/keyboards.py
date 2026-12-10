@@ -10,27 +10,37 @@ from __future__ import annotations
 import json
 
 from bot_shared.labels import (
+    BTN_ACTUAL,
+    BTN_ADD,
     BTN_ADD_CONFIRM,
+    BTN_ADD_FILE,
     BTN_ADD_LESSON,
     BTN_APPEND,
+    BTN_ARCHIVE,
     BTN_BACK,
     BTN_CANCEL,
     BTN_COPY_FROM_GROUP,
     BTN_CREATE_OWN,
+    BTN_DELETE,
     BTN_DELETE_CONFIRM,
     BTN_DISCARD_CONFIRM,
+    BTN_EDIT,
     BTN_EDIT_LESSONS,
+    BTN_FILES,
     BTN_FILL_DAY,
     BTN_GROUP,
     BTN_HOMEWORK,
     BTN_IMPORT,
     BTN_IMPORT_SAVE,
     BTN_LEAVE_GROUP,
+    BTN_MARK_DONE,
     BTN_MEMBERS,
     BTN_MODE_BIWEEKLY,
     BTN_MODE_PARITY,
     BTN_MODE_WEEKLY,
+    BTN_NEW_SEARCH,
     BTN_NOTIFICATIONS,
+    BTN_OPEN,
     BTN_OPEN_HOMEWORK,
     BTN_PARITY_EVEN,
     BTN_PARITY_ODD,
@@ -42,6 +52,8 @@ from bot_shared.labels import (
     BTN_SCOPE_PERSONAL,
     BTN_SEARCH,
     BTN_SETTINGS,
+    BTN_UNMARK,
+    BTN_YES_DELETE,
     BTN_YES_LEAVE,
     BTN_YES_REPLACE,
     BTN_YES_RESET,
@@ -141,6 +153,14 @@ def onboarding_keyboard() -> dict:
 def cancel_keyboard() -> dict:
     return keyboard(
         [[callback_button("❌ Отмена", "cancel")]],
+        inline=True,
+    )
+
+
+def search_cancel_keyboard() -> dict:
+    """«Отмена» на шаге поиска возвращает в главное меню (search.cancel)."""
+    return keyboard(
+        [[callback_button("❌ Отмена", "search:cancel")]],
         inline=True,
     )
 
@@ -282,12 +302,11 @@ def vk_invite_link(vk_app_id: int | None, invite_code: str) -> str:
 
 # --- Шаг 27.4: задания, расписание и уведомления ---
 #
-# VK разрешает не больше 10 кнопок и 6 рядов. Поэтому длинные списки режем
-# на страницы по два задания: в каждой строке — inline-отметка, файлы и вход
-# в карточку. Карточка добавляет правку/удаление и остаётся VK-only экраном,
-# потому что в TG этих действий в отдельной карточке нет.
+# VK разрешает не больше 10 кнопок и 6 рядов. Список режем на страницы по
+# четыре задания: каждая строка-задание ведёт в карточку, а действия над
+# заданием живут только в карточке (`docs/BOT_UX.md`, 7.1, 12.3).
 
-HOMEWORK_PAGE_SIZE = 2
+HOMEWORK_PAGE_SIZE = 4
 SCHEDULE_PAGE_SIZE = 8
 SCHEDULE_DAY_PAGE_SIZE = 4
 TIMEZONE_PAGE_SIZE = 7
@@ -379,13 +398,18 @@ def homework_list_keyboard(
     include_archived: bool = False,
     sort_by: str = "deadline",
     show_controls: bool = True,
+    source: str = "list",
 ) -> dict:
-    """Список заданий: 2 строки-задания + фильтры + навигация.
+    """Список заданий: 4 строки-задания + пагинация.
 
-    В строке задания — те же действия, что в первой строке TG-списка:
-    inline-отметка выполнения, вложения и вход в карточку (в карточке —
-    правка и удаление). Сортировка и архив переключаются отдельными
-    кнопками, как в TG; пагинация — вынужденное различие VK.
+    Каждая строка — одна кнопка «📋 N. …», открывающая карточку: действий
+    над заданием в списке нет (раздел 7.1). Экономия места позволяет уложить
+    четыре задания в две строки и остаться в лимите VK 10/6.
+
+    `show_controls=False` — режим результатов поиска: вместо
+    добавить/сортировка/архив внизу «🔍 Новый запрос» и «◀️ Назад».
+    `source` сохраняется в payload, чтобы «Назад» из карточки вернул в
+    результаты поиска, а не в общий список.
     """
     if sort_by not in ("subject", "deadline"):
         sort_by = "deadline"
@@ -394,78 +418,74 @@ def homework_list_keyboard(
     rows: list[list[dict]] = []
 
     start = page * HOMEWORK_PAGE_SIZE
+    item_buttons = []
     for offset, item in enumerate(visible, start=1):
-        completed = _is_completed(item, user_id)
-        marker = "↩️" if completed else "✅"
         label = _short(item.get("description") or "Без описания", 30)
-        row = [
+        item_buttons.append(
             callback_button(
-                f"{marker} {start + offset}. {label}",
-                "hw:toggle",
-                id=int(item["id"]),
-                archive=archive_flag,
-                sort=sort_by,
-                page=page,
-                view="list",
-            )
-        ]
-        attachments = item.get("attachments") or []
-        if attachments:
-            row.append(
-                callback_button(
-                    f"📎 Файлы ({len(attachments)})",
-                    "hw:files",
-                    id=int(item["id"]),
-                    archive=archive_flag,
-                    sort=sort_by,
-                    page=page,
-                    view="list",
-                )
-            )
-        row.append(
-            callback_button(
-                "📋 Открыть",
+                f"📋 {start + offset}. {label}",
                 "hw:card",
                 id=int(item["id"]),
                 archive=archive_flag,
                 sort=sort_by,
                 page=page,
+                source=source,
             )
         )
-        rows.append(row)
+    # По две кнопки в ряд: 4 задания = 2 ряда из бюджета VK.
+    rows.extend(
+        item_buttons[index : index + 2]
+        for index in range(0, len(item_buttons), 2)
+    )
 
     if show_controls:
         target = "subject" if sort_by == "deadline" else "deadline"
         sort_label = (
             "📚 По предметам" if sort_by == "deadline" else "🔥 По срочности"
         )
-        controls = [
-            callback_button(
-                sort_label, "hw:sort", sort=target, archive=archive_flag, page=0
-            ),
-            callback_button(
-                "📋 Актуальные" if include_archived else "🗄 Архив",
-                "hw:archive",
-                archive=0 if include_archived else 1,
-                sort=sort_by,
-                page=0,
-            ),
-        ]
-        rows.append(controls)
+        rows.append(
+            [
+                callback_button(
+                    BTN_ADD,
+                    "hw:add",
+                ),
+                callback_button(
+                    sort_label,
+                    "hw:sort",
+                    sort=target,
+                    archive=archive_flag,
+                    page=0,
+                ),
+                callback_button(
+                    BTN_ACTUAL if include_archived else BTN_ARCHIVE,
+                    "hw:archive",
+                    archive=0 if include_archived else 1,
+                    sort=sort_by,
+                    page=0,
+                ),
+            ]
+        )
+    else:
+        rows.append(
+            [
+                callback_button(BTN_NEW_SEARCH, "search:new"),
+                callback_button(BTN_BACK, "search:back"),
+            ]
+        )
 
     if pages > 1:
         rows.append(
             [
                 callback_button(
                     "◀",
-                    "hw:list",
+                    "hw:list" if show_controls else "search:page",
                     archive=archive_flag,
                     sort=sort_by,
                     page=max(0, page - 1),
                 ),
                 callback_button(
                     "▶",
-                    "hw:list",
+                    "hw:list" if show_controls else "search:page",
                     archive=archive_flag,
                     sort=sort_by,
                     page=min(pages - 1, page + 1),
@@ -482,52 +502,62 @@ def homework_card_keyboard(
     archive: int = 0,
     sort_by: str = "deadline",
     page: int = 0,
+    source: str = "list",
 ) -> dict:
-    """Карточка задания: отметка, файлы, правка/удаление, назад."""
+    """Карточка задания: 5 кнопок в 3 ряда (раздел 12.3).
+
+    Набор одинаков с TG: отметка, файлы, правка, удаление, назад. Правка и
+    удаление видны только при `can_edit`. Контекст списка уходит в payload,
+    чтобы «Назад» вернул на ту же страницу, сортировку и фильтр.
+    """
     completed = _is_completed(item, user_id)
     item_id = int(item["id"])
     rows: list[list[dict]] = [
         [
             callback_button(
-                "↩️ Снять отметку" if completed else "✅ Отметить выполненным",
+                BTN_UNMARK if completed else BTN_MARK_DONE,
                 "hw:toggle",
                 id=item_id,
                 archive=archive,
                 sort=sort_by,
                 page=page,
                 view="card",
+                source=source,
             )
         ]
     ]
-    attachments = item.get("attachments") or []
-    if attachments:
-        rows.append(
-            [
-                callback_button(
-                    f"📎 Файлы ({len(attachments)})",
-                    "hw:files",
-                    id=item_id,
-                )
-            ]
-        )
+    files_button = callback_button(
+        BTN_FILES,
+        "hw:files",
+        id=item_id,
+        archive=archive,
+        sort=sort_by,
+        page=page,
+        source=source,
+    )
+    back_button = callback_button(
+        BTN_BACK,
+        "hw:back",
+        archive=archive,
+        sort=sort_by,
+        page=page,
+        source=source,
+    )
     if item.get("can_edit"):
         rows.append(
             [
+                files_button,
                 callback_button("✏️ Изменить", "hw:edit", id=item_id),
-                callback_button("🗑 Удалить", "hw:delete", id=item_id),
             ]
         )
-    rows.append(
-        [
-            callback_button(
-                "◀ К списку",
-                "hw:list",
-                archive=archive,
-                sort=sort_by,
-                page=page,
-            )
-        ]
-    )
+        rows.append(
+            [
+                callback_button("🗑 Удалить", "hw:delete", id=item_id),
+                back_button,
+            ]
+        )
+    else:
+        rows.append([files_button, back_button])
     return keyboard(rows, inline=True)
 
 
@@ -592,38 +622,89 @@ def homework_deadline_keyboard(item: dict, *, has_schedule_date: bool = False) -
     return keyboard(rows, inline=True)
 
 
-def homework_attachments_keyboard(item: dict) -> dict:
-    """Экран вложений: по две кнопки удаления в ряд + добавить/назад."""
+def homework_attachments_keyboard(
+    item: dict,
+    *,
+    from_card: bool = False,
+    archive: int = 0,
+    sort_by: str = "deadline",
+    page: int = 0,
+    source: str = "list",
+) -> dict:
+    """Экран вложений: по две кнопки удаления в ряд + добавить/назад.
+
+    `from_card=True` — экран открыт из карточки задания: удаление идёт через
+    `hw:files_del`, добавление — `hw:files_add`, «Назад» ведёт в карточку с
+    сохранённым контекстом. Без этого — прежний edit-flow.
+    """
     item_id = int(item["id"])
     attachments = list(item.get("attachments") or [])
+    editable = True if not from_card else bool(item.get("can_edit"))
+    delete_command = "hw:files_del" if from_card else "hw:att_delete"
+    context = {
+        "archive": archive,
+        "sort": sort_by,
+        "page": page,
+        "source": source,
+    }
     buttons = [
         callback_button(
             f"❌ {_short(attachment.get('mime_type') or 'файл', 18)}",
-            "hw:att_delete",
+            delete_command,
             id=item_id,
             att=int(attachment["id"]),
+            **(context if from_card else {}),
         )
         for attachment in attachments
     ]
-    rows = [buttons[index : index + 2] for index in range(0, len(buttons), 2)]
-    rows.append(
-        [callback_button("➕ Добавить файл", "hw:att_add", id=item_id)]
-    )
-    rows.append(
-        [callback_button("◀ Назад", "hw:edit_back", id=item_id)]
-    )
+    rows: list[list[dict]] = []
+    if editable:
+        rows = [buttons[index : index + 2] for index in range(0, len(buttons), 2)]
+        rows.append(
+            [
+                callback_button(
+                    BTN_ADD_FILE,
+                    "hw:files_add" if from_card else "hw:att_add",
+                    id=item_id,
+                    **(context if from_card else {}),
+                )
+            ]
+        )
+    if from_card:
+        rows.append(
+            [
+                callback_button(
+                    BTN_BACK, "hw:files_back", id=item_id, **context
+                )
+            ]
+        )
+    else:
+        rows.append([callback_button(BTN_BACK, "hw:edit_back", id=item_id)])
     return keyboard(rows, inline=True)
 
 
-def homework_delete_keyboard(item_id: int) -> dict:
+def homework_delete_keyboard(
+    item_id: int,
+    *,
+    archive: int = 0,
+    sort_by: str = "deadline",
+    page: int = 0,
+    source: str = "list",
+    with_context: bool = False,
+) -> dict:
     """Подтверждение удаления: необратимо, поэтому явный выбор."""
+    extra = (
+        {"archive": archive, "sort": sort_by, "page": page, "source": source}
+        if with_context
+        else {}
+    )
     return keyboard(
         [
             [
                 callback_button(
-                    "🗑 Да, удалить", "hw:delete_yes", id=int(item_id)
+                    BTN_YES_DELETE, "hw:delete_yes", id=int(item_id), **extra
                 ),
-                callback_button("❌ Отмена", "hw:delete_no", id=int(item_id)),
+                callback_button(BTN_CANCEL, "hw:delete_no", id=int(item_id), **extra),
             ]
         ],
         inline=True,

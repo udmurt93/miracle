@@ -180,10 +180,18 @@ _TG_CALLBACK_ACTIONS = (
     ("hw_ed_subj", "homework.edit.subject"),
     ("hw_ed_desc", "homework.edit.description"),
     ("hw_ed_date", "homework.edit.deadline"),
+    ("hw_ed_att_add", "homework.files.add"),
+    ("hw_ed_att_del", "homework.files"),
     ("hw_ed_att", "homework.files"),
     ("hw_ed_cancel", "homework.edit.cancel"),
     ("hw_edit_back", "homework.back"),
     ("hw_edit:", "homework.edit"),
+    ("hw_card:", "homework.open"),
+    ("hw_back:", "homework.card.back"),
+    ("hw_toggle:", "homework.toggle"),
+    ("hw_add", "homework.add"),
+    ("hw_files_back:", "nav.back"),
+    ("hw_files_del:", "homework.files"),
     ("hw_scope:toggle", "homework.draft.scope"),
     ("hw:dup_skip", "homework.draft.duplicate_skip"),
     ("hw:confirm", "homework.draft.confirm"),
@@ -235,6 +243,8 @@ _TG_CALLBACK_ACTIONS = (
     ("sched_imp:discard", "schedule.import.discard"),
     ("sched_imp:cancel", "schedule.import.cancel"),
     ("search:cancel", "search.cancel"),
+    ("search:new", "search.new"),
+    ("search:back", "nav.back"),
     ("notif:open_list", "notifications.open_list"),
     ("notif:toggle_enabled", "notifications.toggle"),
     ("notif:toggle_overdue", "notifications.overdue"),
@@ -261,8 +271,13 @@ _TG_CALLBACK_ACTIONS = (
 
 _VK_COMMAND_ACTIONS = {
     "hw:card": "homework.open",
+    "hw:back": "homework.card.back",
+    "hw:add": "homework.add",
     "hw:toggle": "homework.toggle",
     "hw:files": "homework.files",
+    "hw:files_back": "nav.back",
+    "hw:files_del": "homework.files",
+    "hw:files_add": "homework.files.add",
     "hw:edit": "homework.edit",
     "hw:delete": "homework.delete",
     "hw:delete_yes": "homework.delete.confirm",
@@ -277,6 +292,9 @@ _VK_COMMAND_ACTIONS = {
     "hw:edit_back": "homework.back",
     "hw:edit_cancel": "homework.edit.cancel",
     "hw:search_cancel": "search.cancel",
+    "search:new": "search.new",
+    "search:back": "nav.back",
+    "search:cancel": "search.cancel",
     "hw:draft_confirm": "homework.draft.confirm",
     "hw:draft_clarify": "homework.draft.clarify",
     "hw:draft_cancel": "homework.draft.cancel",
@@ -401,6 +419,12 @@ def _vk_action(label: str, action: dict) -> str | None:
             return _canonical("homework.archive")
         return _canonical("homework.list")
 
+    if command == "search:page":
+        value = label.strip()
+        if value in ("◀", "▶"):
+            return ActionID.LIST_PREV_PAGE if value == "◀" else ActionID.LIST_NEXT_PAGE
+        return ActionID.LIST_NEXT_PAGE
+
     mapped = _VK_COMMAND_ACTIONS.get(command)
     if mapped is not None:
         return _canonical(mapped)
@@ -479,6 +503,10 @@ class FakeBackend:
 
     def fail(self, name: str, status_code: int = 503) -> None:
         self.failures[name] = ApiError(status_code, "stub failure")
+
+    def reset_items(self) -> None:
+        """Сбросить задания: отметки меняются, а тесты сравнивают ботов."""
+        self.items = [_copy_item(item) for item in HOMEWORK_ITEMS]
 
     def _enter(self, name: str, **kwargs) -> None:
         self.calls.append((name, kwargs))
@@ -636,7 +664,95 @@ class FakeBackend:
         self, homework_id, user_id, *, platform="telegram", **kwargs
     ):
         self._enter("toggle_completion", platform=platform, homework_id=homework_id)
-        return {"id": homework_id, "completed": True}
+        completed = False
+        for item in self.items:
+            if item["id"] != homework_id:
+                continue
+            completed_by = list(item.get("completed_by") or [])
+            if user_id in completed_by:
+                completed_by.remove(user_id)
+            else:
+                completed_by.append(user_id)
+            item["completed_by"] = completed_by
+            item["completed"] = user_id in completed_by
+            completed = bool(item["completed"])
+        return {"id": homework_id, "completed": completed}
+
+    async def update_homework(
+        self, user_id, homework_id, fields, *, platform="telegram", **kwargs
+    ):
+        fields = dict(fields)
+        self._enter(
+            "update_homework",
+            platform=platform,
+            homework_id=homework_id,
+            fields=fields,
+        )
+        for item in self.items:
+            if item["id"] == homework_id:
+                item.update(
+                    {
+                        key: value
+                        for key, value in fields.items()
+                        if value is not None
+                    }
+                )
+                return _copy_item(item)
+        return None
+
+    async def delete_homework(
+        self, user_id, homework_id, *, platform="telegram", **kwargs
+    ):
+        self._enter("delete_homework", platform=platform, homework_id=homework_id)
+        before = len(self.items)
+        self.items = [item for item in self.items if item["id"] != homework_id]
+        return len(self.items) < before
+
+    async def add_attachment(
+        self, user_id, homework_id, attachment, *, platform="telegram", **kwargs
+    ):
+        self._enter(
+            "add_attachment", platform=platform, homework_id=homework_id
+        )
+        for item in self.items:
+            if item["id"] == homework_id:
+                item.setdefault("attachments", []).append(
+                    {
+                        "id": 1000 + len(item["attachments"]),
+                        "file_type": "document",
+                        "mime_type": "application/pdf",
+                        "file_size": 1024,
+                        "telegram_file_id": None,
+                        "vk_file_id": None,
+                    }
+                )
+                return _copy_item(item)
+        return None
+
+    async def delete_attachment(
+        self, user_id, attachment_id, *, platform="telegram", **kwargs
+    ):
+        self._enter(
+            "delete_attachment", platform=platform, attachment_id=attachment_id
+        )
+        removed = False
+        for item in self.items:
+            attachments = item.get("attachments") or []
+            filtered = [
+                entry for entry in attachments if entry["id"] != attachment_id
+            ]
+            if len(filtered) != len(attachments):
+                item["attachments"] = filtered
+                removed = True
+        return removed
+
+    async def download_attachment(
+        self, user_id, attachment_id, *, platform="telegram", **kwargs
+    ):
+        self._enter(
+            "download_attachment", platform=platform, attachment_id=attachment_id
+        )
+        return b"%PDF-1.4 fake", "application/pdf"
 
     async def set_member_permission(
         self,
@@ -858,6 +974,11 @@ class FakeBackend:
             "save_homework",
             "search_homework",
             "toggle_completion",
+            "update_homework",
+            "delete_homework",
+            "add_attachment",
+            "delete_attachment",
+            "download_attachment",
             "set_member_permission",
             "set_policy",
             "list_schedule",

@@ -9,7 +9,9 @@ import pytest
 from bot.formatting import (
     DESCRIPTION_TEXT_LIMIT,
     EMPTY_ACTUAL_LIST_TEXT,
+    EMPTY_ARCHIVE_LIST_TEXT,
     EMPTY_LIST_TEXT,
+    SEARCH_EMPTY_RESULTS_TEXT,
     MEMBER_NAME_BUTTON_LIMIT,
     PERSONAL_MARK,
     PERSONAL_MARK_COMPACT,
@@ -27,6 +29,7 @@ from bot.formatting import (
     format_group_screen,
     format_group_settings,
     format_homework_attachments_screen,
+    format_homework_card,
     format_homework_deadline_menu,
     format_homework_delete_confirm,
     format_homework_draft,
@@ -131,10 +134,10 @@ def test_checkmark_only_for_current_user() -> None:
     # ✅ стоит у строки, выполненной именно этим пользователем.
     assert "1. №5 ✅" in text
     assert "2. №6 ✅" not in text
-    # Кнопка выполненного задания — «↩️», невыполненного — «✅».
+    # Кнопка строки ведёт в карточку и не дублирует отметку.
     labels = [row[0].text for row in keyboard.inline_keyboard]
-    assert labels[0].startswith("↩️ 1. №5")
-    assert labels[1].startswith("✅ 2. №6")
+    assert labels[0] == "📋 1. №5"
+    assert labels[1] == "📋 2. №6"
 
 
 def test_callback_data_contains_item_id() -> None:
@@ -142,7 +145,7 @@ def test_callback_data_contains_item_id() -> None:
 
     _, keyboard = format_homework_list(items, telegram_user_id=100)
 
-    assert keyboard.inline_keyboard[0][0].callback_data == "toggle:42"
+    assert keyboard.inline_keyboard[0][0].callback_data == "hw_card:42:0:subject:0:list"
 
 
 # --- вложения в списке (Шаг 12.2) ---
@@ -161,7 +164,7 @@ def test_item_with_attachments_gets_mark_in_text() -> None:
     assert "2. №6 📎" not in text
 
 
-def test_attachment_button_sits_next_to_toggle_in_same_row() -> None:
+def test_attachment_button_not_duplicated_in_list() -> None:
     items = [
         _item(1, "Математика", "№5", attachments=[_attachment(), _attachment("BQAC-doc", "document")]),
         _item(2, "Математика", "№6"),
@@ -169,13 +172,11 @@ def test_attachment_button_sits_next_to_toggle_in_same_row() -> None:
 
     _, keyboard = format_homework_list(items, telegram_user_id=100)
 
-    with_files, without_files = keyboard.inline_keyboard
-    # Вторая кнопка — в ТОМ ЖЕ ряду, сразу за отметкой выполнения.
-    assert [button.text for button in with_files] == ["✅ 1. №5", "📎 Файлы (2)"]
-    assert [button.callback_data for button in with_files] == ["toggle:1", "files:1"]
-    # Без вложений ряд остаётся из одной кнопки.
-    assert len(without_files) == 1
-    assert without_files[0].callback_data == "toggle:2"
+    # В списке одна кнопка на задание: файлы открываются в карточке.
+    assert [[button.text for button in row] for row in keyboard.inline_keyboard] == [
+        ["📋 1. №5"],
+        ["📋 2. №6"],
+    ]
 
 
 def test_attachment_mark_counts_only_this_item() -> None:
@@ -190,7 +191,7 @@ def test_attachment_mark_counts_only_this_item() -> None:
     assert "1. параграф 3 📎1" in text
     assert "2. параграф 4 📎" not in text
     assert "3. параграф 5 📎2" in text
-    assert [len(row) for row in keyboard.inline_keyboard] == [2, 1, 2]
+    assert [len(row) for row in keyboard.inline_keyboard] == [1, 1, 1]
 
 
 def test_html_escaped_in_subject_and_description() -> None:
@@ -202,7 +203,7 @@ def test_html_escaped_in_subject_and_description() -> None:
     assert "5 &lt; 6 &amp; 7 &gt; 3" in text
     # Текст инлайн-кнопки Telegram не разбирает как HTML, поэтому подпись
     # получает сырое описание: иначе «&amp;» показывался бы буквально.
-    assert keyboard.inline_keyboard[0][0].text == "✅ 1. 5 < 6 & 7 > 3"
+    assert keyboard.inline_keyboard[0][0].text == "📋 1. 5 < 6 & 7 > 3"
 
 
 def test_limit_truncates_and_shows_counter() -> None:
@@ -1400,10 +1401,10 @@ def test_archive_toggle_adds_show_button_for_actual_list() -> None:
         show_archive_toggle=True,
     )
 
-    assert keyboard.inline_keyboard[-1][0].text == "📦 Показать архив"
+    assert keyboard.inline_keyboard[-1][0].text == "🗄 Архив"
     assert keyboard.inline_keyboard[-1][0].callback_data == "list:archive:1"
     # Кнопки заданий остались на месте, переключатель идёт последней строкой.
-    assert keyboard.inline_keyboard[0][0].callback_data == "toggle:1"
+    assert keyboard.inline_keyboard[0][0].callback_data.startswith("hw_card:1:")
 
 
 def test_archive_toggle_adds_hide_button_for_archive() -> None:
@@ -1416,7 +1417,7 @@ def test_archive_toggle_adds_hide_button_for_archive() -> None:
         show_archive_toggle=True,
     )
 
-    assert keyboard.inline_keyboard[-1][0].text == "📋 Только актуальные"
+    assert keyboard.inline_keyboard[-1][0].text == "📋 Актуальные"
     assert keyboard.inline_keyboard[-1][0].callback_data == "list:archive:0"
 
 
@@ -1441,7 +1442,7 @@ def test_archive_toggle_on_empty_archive_keeps_plain_text() -> None:
         show_archive_toggle=True,
     )
 
-    assert text == EMPTY_LIST_TEXT
+    assert text == EMPTY_ARCHIVE_LIST_TEXT
     assert keyboard.inline_keyboard[-1][0].callback_data == "list:archive:0"
 
 
@@ -1458,8 +1459,11 @@ def test_empty_list_without_toggle_keeps_old_behaviour() -> None:
 def test_search_results_empty_reports_nothing_found() -> None:
     text, keyboard = format_search_results([], telegram_user_id=100, query="параграф")
 
-    assert text == "По запросу «параграф» ничего не найдено."
-    assert keyboard is None
+    assert text == SEARCH_EMPTY_RESULTS_TEXT
+    callbacks = [
+        button.callback_data for row in keyboard.inline_keyboard for button in row
+    ]
+    assert callbacks == ["search:new", "search:back"]
 
 
 def test_search_results_render_header_and_items() -> None:
@@ -1474,8 +1478,14 @@ def test_search_results_render_header_and_items() -> None:
     assert text.startswith("🔍 <b>Найдено по запросу «параграф»:</b>\n\n")
     assert "<b>История</b>" in text
     assert "1. Параграф 12 упр 4 до 05.10 ⚠️ (просрочено)" in text
-    # Кнопки отметки выполнения берутся из общего форматтера списка.
-    assert keyboard.inline_keyboard[0][0].callback_data == "toggle:1"
+    # Строка результатов открывает общую карточку, а не отдельное действие.
+    assert keyboard.inline_keyboard[0][0].callback_data == (
+        "hw_card:1:0:subject:0:search"
+    )
+    # Внизу — только новый запрос и назад.
+    assert [
+        button.callback_data for button in keyboard.inline_keyboard[-1]
+    ] == ["search:new", "search:back"]
     # Переключателя архива в результатах поиска нет.
     assert all(
         button.callback_data != "list:archive:1"
@@ -1484,8 +1494,11 @@ def test_search_results_render_header_and_items() -> None:
     )
 
 
-def test_search_results_escapes_query_in_header_and_empty_text() -> None:
-    text, _ = format_search_results([], telegram_user_id=100, query="<b>&x")
+def test_search_results_escapes_query_in_header() -> None:
+    items = [_item(1, "История", "Параграф 12")]
+    text, _ = format_search_results(
+        items, telegram_user_id=100, query="<b>&x"
+    )
 
     assert "&lt;b&gt;&amp;x" in text
     assert "<b>&x" not in text
@@ -1501,7 +1514,8 @@ def test_search_results_honour_limit() -> None:
     assert "1. задание 1" in text
     assert "3. задание 3" not in text
     assert "Показаны первые 2 из 4" in text
-    assert len(keyboard.inline_keyboard) == 2
+    # Две строки заданий + ряд навигации.
+    assert len(keyboard.inline_keyboard) == 3
 
 
 
@@ -1736,12 +1750,108 @@ def test_edit_buttons_only_for_can_edit_items() -> None:
 
     _, keyboard = format_homework_list(items, telegram_user_id=100)
 
-    rows = keyboard.inline_keyboard
-    # Первое задание: отметка + ряд правки/удаления.
-    assert [button.callback_data for button in rows[0]] == ["toggle:1"]
-    assert [button.callback_data for button in rows[1]] == ["hw_edit:1", "hw_del:1"]
-    # Второе — только отметка: прав чужих заданий у участника нет.
-    assert [button.callback_data for button in rows[2]] == ["toggle:2"]
+    # В списке действий нет даже у редактируемого задания.
+    assert [[button.callback_data for button in row] for row in keyboard.inline_keyboard] == [
+        ["hw_card:1:0:subject:0:list"],
+        ["hw_card:2:0:subject:0:list"],
+    ]
+
+    card_text, card_keyboard = format_homework_card(
+        items[0], telegram_user_id=100
+    )
+    callbacks = [
+        button.callback_data
+        for row in card_keyboard.inline_keyboard
+        for button in row
+    ]
+    assert "hw_edit:1" in callbacks
+    assert any(callback.startswith("hw_del:1") for callback in callbacks)
+
+    # Чужое задание: карточка доступна, но правки/удаления нет.
+    _, read_only = format_homework_card(items[1], telegram_user_id=100)
+    read_only_callbacks = [
+        button.callback_data
+        for row in read_only.inline_keyboard
+        for button in row
+    ]
+    assert not any(
+        callback.startswith("hw_edit:")
+        for callback in read_only_callbacks
+    )
+    assert not any(
+        callback.startswith("hw_del:") for callback in read_only_callbacks
+    )
+
+
+def test_homework_card_shows_contract_fields_and_actions() -> None:
+    item = {
+        **_item(1, "Математика", "№5", deadline="2026-12-15"),
+        "can_edit": True,
+        "is_personal": False,
+        "attachments": [_attachment()],
+    }
+
+    text, keyboard = format_homework_card(
+        item,
+        telegram_user_id=100,
+        archive=True,
+        sort_by="subject",
+        page=2,
+        source="search",
+    )
+
+    assert "📋 Задание" in text
+    assert "Предмет: Математика" in text
+    assert "Описание: №5" in text
+    assert "Срок: 15.12.2026" in text
+    assert "Область: 👥 групповое" in text
+    assert "Статус: ⏳ не выполнено" in text
+    assert "Вложения: 1/5" in text
+    assert "1. фото" in text
+
+    callbacks = [
+        button.callback_data
+        for row in keyboard.inline_keyboard
+        for button in row
+    ]
+    assert callbacks == [
+        "hw_toggle:1:1:subject:2:search",
+        "files:1:1:subject:2:search",
+        "hw_edit:1",
+        "hw_del:1:1:subject:2:search",
+        "hw_back:1:subject:2:search",
+    ]
+
+
+def test_homework_card_back_preserves_list_source() -> None:
+    item = {**_item(1, "Математика", "№5"), "can_edit": False}
+
+    _, keyboard = format_homework_card(item, telegram_user_id=100)
+
+    callbacks = [
+        button.callback_data
+        for row in keyboard.inline_keyboard
+        for button in row
+    ]
+    assert callbacks[-1] == "hw_back:0:deadline:0:list"
+    assert not any(callback.startswith("hw_edit:") for callback in callbacks)
+    assert not any(callback.startswith("hw_del:") for callback in callbacks)
+
+
+def test_homework_files_screen_empty_and_back() -> None:
+    item = {**_item(1, "Математика", "№5"), "can_edit": True}
+
+    text, keyboard = format_homework_attachments_screen(
+        item, back_callback="hw_files_back:1:0:deadline:0:list"
+    )
+
+    assert "Вложений нет" in text
+    callbacks = [
+        button.callback_data
+        for row in keyboard.inline_keyboard
+        for button in row
+    ]
+    assert callbacks == ["hw_ed_att_add:1", "hw_files_back:1:0:deadline:0:list"]
 
 
 def test_edit_menu_shows_fields_and_actions() -> None:
@@ -1811,7 +1921,8 @@ def test_attachments_screen_lists_files_and_hides_add_at_limit() -> None:
 
     text, keyboard = format_homework_attachments_screen(item)
 
-    assert "Вложения (5/5)" in text
+    assert "Вложения задания" in text
+    assert "Файлов: 5/5" in text
     callbacks = [
         button.callback_data for row in keyboard.inline_keyboard for button in row
     ]
@@ -1825,7 +1936,7 @@ def test_attachments_screen_allows_add_under_limit() -> None:
 
     text, keyboard = format_homework_attachments_screen(item)
 
-    assert "Файлов пока нет" in text
+    assert "Вложений нет" in text
     callbacks = [
         button.callback_data for row in keyboard.inline_keyboard for button in row
     ]
@@ -1839,7 +1950,7 @@ def test_delete_confirm_has_warning_and_buttons() -> None:
 
     assert "Удалить задание?" in text
     assert "№5" in text
-    assert "файлы также будут удалены" in text
+    assert "нельзя отменить" in text
     callbacks = [
         button.callback_data for row in keyboard.inline_keyboard for button in row
     ]

@@ -855,6 +855,7 @@ input
 | `schedule.import.discard.confirm` | `Да, отбросить` | `schedule.import` | Отбросить распознанное | Нет | inline | callback |
 | `schedule.import.discard.cancel` | `❌ Отмена` | `schedule.import` | Вернуться к предпросмотру | Нет | inline | callback |
 | `homework.open` | `Открыть` (строка) | `homework.list`, `search.results` | Открыть `homework.card` | Нет | inline | callback |
+| `homework.card.back` | `◀️ Назад` | `homework.card` | Вернуться в список-источник с сохранением фильтра/сортировки/страницы | Нет | inline | callback |
 | `homework.toggle` | `✅/↩️` | `homework.card` | Отметить/снять выполнение | Нет | inline | callback |
 | `homework.files` | `📎 Файлы` | `homework.card` | Открыть вложения | Нет | inline | callback |
 | `homework.files.add` | `➕ Добавить файл` | `homework.files` | Прикрепить вложение | Нет | inline + файл | callback + файл |
@@ -878,6 +879,7 @@ input
 | `list.next_page` | `▶` | Постраничные списки | Следующая страница | Нет | inline/первые N | callback |
 | `search.submit` | `Найти` | `search.prompt` | Отправить запрос | Да | текст | текст |
 | `search.cancel` | `❌ Отмена` | `search.prompt` | Вернуться в меню | Нет | inline | callback |
+| `search.new` | `🔍 Новый запрос` | `search.results` | Снова открыть `search.prompt` | Нет | inline | callback |
 | `notifications.toggle.enabled` | `🔔 Уведомления: Вкл/Выкл` | `notifications.settings` | Включить/выключить | Нет | inline | callback |
 | `notifications.toggle.overdue` | `🔴 Просроченные задания: Вкл/Выкл` | `notifications.settings` | Включать просроченные | Нет | inline | callback |
 | `notifications.days.toggle` | `За N дней` | `notifications.settings` | Выбрать горизонт | Нет | inline | callback |

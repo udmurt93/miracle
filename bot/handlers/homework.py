@@ -56,6 +56,10 @@ from aiogram.types import (
 from bot import api_client
 from bot.api_client import ApiError
 from bot.formatting import (
+    ADD_START_CALLBACK,
+    CARD_BACK_CALLBACK_PREFIX,
+    CARD_CALLBACK_PREFIX,
+    CARD_TOGGLE_CALLBACK_PREFIX,
     DELETE_CALLBACK_PREFIX,
     DELETE_CANCEL_CALLBACK_PREFIX,
     DELETE_CONFIRM_CALLBACK_PREFIX,
@@ -85,16 +89,21 @@ from bot.formatting import (
     EDIT_SUBJECT_CALLBACK_PREFIX,
     EDIT_SUBJECT_CLEAR_CALLBACK_PREFIX,
     EDIT_SUBJECT_PROMPT,
+    FILES_BACK_CALLBACK_PREFIX,
+    FILES_DELETE_CALLBACK_PREFIX,
     HOMEWORK_SCOPE_GROUP,
     HOMEWORK_SCOPE_PERSONAL,
     MAX_HOMEWORK_ATTACHMENTS,
     SCOPE_TOGGLE_CALLBACK,
+    SEARCH_BACK_CALLBACK,
+    SEARCH_NEW_CALLBACK,
     SORT_BY_DEADLINE,
     SORT_BY_SUBJECT,
     TEXT_EXPECTED_HINT,
     edit_cancel_keyboard,
     format_deadline,
     format_homework_attachments_screen,
+    format_homework_card,
     format_homework_deadline_menu,
     format_homework_delete_confirm,
     format_homework_draft,
@@ -103,14 +112,21 @@ from bot.formatting import (
     format_search_results,
     parse_deadline_input,
 )
+from bot.handlers.start import MENU_HINT_TEXT
 from bot.keyboards import (
     MAIN_MENU_BUTTONS,
     empty_keyboard,
     homework_confirmation_keyboard,
+    main_menu_keyboard,
     onboarding_keyboard,
     search_cancel_keyboard,
 )
 from bot.states import HomeworkEditStates, HomeworkStates, SearchStates
+from bot_shared.texts import (
+    HOMEWORK_ADD_PROMPT_TEXT,
+    SEARCH_EMPTY_QUERY_TEXT,
+    SEARCH_PROMPT_TEXT,
+)
 
 logger = logging.getLogger("miracle.bot.homework")
 
@@ -127,9 +143,6 @@ DUPLICATE_SKIPPED_TEXT = (
 CLARIFICATION_LIMIT_TEXT = (
     "Слишком много уточнений. Подтвердите черновик или отправьте задание заново."
 )
-SEARCH_PROMPT_TEXT = "Введите слово или фразу для поиска по заданиям:"
-SEARCH_EMPTY_QUERY_TEXT = "Введите непустой запрос: слово или фразу."
-SEARCH_CANCELLED_TEXT = "Поиск отменён."
 
 # Сколько раундов уточнения допускаем на один черновик. Каждый раунд — это
 # повторный разбор в LLM, а в промпт уходит исходный текст плюс ВЕСЬ список
@@ -656,6 +669,8 @@ async def _send_homework_list(
     include_archived: bool,
     sort_by: str = SORT_BY_DEADLINE,
     user_id: int | None = None,
+    page: int = 0,
+    edit: bool = False,
 ) -> None:
     """Показать список ДЗ с кнопками архива и переключения сортировки.
 
@@ -693,8 +708,14 @@ async def _send_homework_list(
         show_archive_toggle=True,
         sort_by=sort_by,
         show_sort_toggle=True,
+        show_add=True,
+        page=page,
+        source="list",
     )
-    await message.answer(text, parse_mode="HTML", reply_markup=keyboard)
+    if edit:
+        await message.edit_text(text, parse_mode="HTML", reply_markup=keyboard)
+    else:
+        await message.answer(text, parse_mode="HTML", reply_markup=keyboard)
 
 
 @router.message(Command("list"))
@@ -749,6 +770,8 @@ async def handle_archive_toggle(callback: CallbackQuery) -> None:
         show_archive_toggle=True,
         sort_by=sort_by,
         show_sort_toggle=True,
+        show_add=True,
+        source="list",
     )
     await callback.answer()
     try:
@@ -800,6 +823,8 @@ async def handle_sort_toggle(callback: CallbackQuery) -> None:
         show_archive_toggle=True,
         sort_by=sort_by,
         show_sort_toggle=True,
+        show_add=True,
+        source="list",
     )
     await callback.answer()
     try:
@@ -811,9 +836,19 @@ async def handle_sort_toggle(callback: CallbackQuery) -> None:
             raise
 
 
-async def _send_search_results(message: Message, query: str) -> None:
-    """Найти задания по запросу и показать результаты."""
-    user_id = message.from_user.id
+async def _send_search_results(
+    message: Message,
+    query: str,
+    state: FSMContext | None = None,
+    edit: bool = False,
+    user_id: int | None = None,
+) -> None:
+    """Найти задания по запросу и показать результаты.
+
+    Запрос сохраняется в FSM: карточка из результатов должна вернуть «Назад»
+    в те же результаты, а не потерять запрос (callback его не несёт).
+    """
+    user_id = user_id if user_id is not None else message.from_user.id
     try:
         items = await api_client.search_homework(user_id, query)
     except ApiError as error:
@@ -835,8 +870,13 @@ async def _send_search_results(message: Message, query: str) -> None:
         )
         return
 
+    if state is not None:
+        await state.update_data(search_query=query)
     text, keyboard = format_search_results(items, user_id, query)
-    await message.answer(text, parse_mode="HTML", reply_markup=keyboard)
+    if edit:
+        await message.edit_text(text, parse_mode="HTML", reply_markup=keyboard)
+    else:
+        await message.answer(text, parse_mode="HTML", reply_markup=keyboard)
 
 
 @router.message(Command("search"))
@@ -854,7 +894,7 @@ async def handle_search_command(
     query = (command.args or "").strip()
 
     if query:
-        await _send_search_results(message, query)
+        await _send_search_results(message, query, state)
         return
 
     await start_search_prompt(message, state)
@@ -889,10 +929,48 @@ async def start_search_prompt(message: Message, state: FSMContext) -> None:
 
 @router.callback_query(F.data == "search:cancel")
 async def handle_search_cancel(callback: CallbackQuery, state: FSMContext) -> None:
-    """Отменить ожидание поискового запроса."""
+    """Отменить поиск и вернуться в главное меню."""
     await state.clear()
     await callback.answer()
-    await _edit_message(callback, SEARCH_CANCELLED_TEXT)
+    # Главное меню — reply-клавиатура, её нельзя прикрепить к edit_text:
+    # отправляем новое сообщение с подсказкой, как в /start.
+    await callback.message.answer(MENU_HINT_TEXT, reply_markup=main_menu_keyboard())
+
+
+async def _edit_to_search_prompt(
+    callback: CallbackQuery, state: FSMContext
+) -> None:
+    """Показать приглашение поиска вместо текущего сообщения."""
+    await state.clear()
+    await state.set_state(SearchStates.waiting_for_query)
+    await callback.answer()
+    await callback.message.edit_text(
+        SEARCH_PROMPT_TEXT, reply_markup=search_cancel_keyboard()
+    )
+
+
+@router.callback_query(F.data == SEARCH_NEW_CALLBACK)
+async def handle_search_new(callback: CallbackQuery, state: FSMContext) -> None:
+    """«🔍 Новый запрос» — снова спросить запрос."""
+    await _edit_to_search_prompt(callback, state)
+
+
+@router.callback_query(F.data == SEARCH_BACK_CALLBACK)
+async def handle_search_back(callback: CallbackQuery, state: FSMContext) -> None:
+    """«◀️ Назад» из результатов — в приглашение поиска."""
+    await _edit_to_search_prompt(callback, state)
+
+
+@router.callback_query(F.data == ADD_START_CALLBACK)
+async def handle_add_start(callback: CallbackQuery, state: FSMContext) -> None:
+    """Primary «➕ Добавить»: приглашение прислать задание свободным текстом.
+
+    Сам ввод и разбор черновика не меняются (Шаг 29.5b): следующий текст
+    пользователя попадёт в существующий `handle_homework_text`.
+    """
+    await state.clear()
+    await callback.answer()
+    await callback.message.answer(HOMEWORK_ADD_PROMPT_TEXT)
 
 
 @router.message(F.chat.type == ChatType.PRIVATE, StateFilter(None), F.text, _is_not_command)
@@ -960,8 +1038,10 @@ async def handle_search_query_text(message: Message, state: FSMContext) -> None:
         await message.answer(SEARCH_PROMPT_TEXT, reply_markup=search_cancel_keyboard())
         return
 
-    await state.clear()
-    await _send_search_results(message, text)
+    # Ожидание запроса снимаем, но данные не чистим: запрос понадобится
+    # карточке, чтобы «Назад» вернул в эти же результаты.
+    await state.set_state(None)
+    await _send_search_results(message, text, state)
 
 
 @router.message(
@@ -1097,37 +1177,170 @@ async def handle_homework_callback(callback: CallbackQuery, state: FSMContext) -
         await callback.answer(STALE_CONFIRMATION_TEXT, show_alert=True)
 
 
-@router.callback_query(F.data.startswith("files:"))
-async def handle_files(callback: CallbackQuery) -> None:
-    """Показать вложения задания.
+def _parse_list_context(
+    parts: list[str], offset: int
+) -> tuple[bool, str, int, str]:
+    """Разобрать хвост callback `<archive>:<sort>:<page>:<source>`.
 
-    Вложение из Telegram отправляем по `file_id` — Telegram сам пришлёт
-    ровно тот файл, который приложил автор. Файл, загруженный из Mini App,
-    `file_id` не имеет: его байты скачиваем с бэкенда и отправляем
-    `BufferedInputFile`.
+    Мусор в callback не должен ломать экран: неизвестные значения
+    откатываются к дефолтам списка.
     """
-    homework_id = int(callback.data.split(":", 1)[1])
+    include_archived = len(parts) > offset and parts[offset] == "1"
+    sort_by = parts[offset + 1] if len(parts) > offset + 1 else SORT_BY_DEADLINE
+    if sort_by not in (SORT_BY_SUBJECT, SORT_BY_DEADLINE):
+        sort_by = SORT_BY_DEADLINE
+    try:
+        page = int(parts[offset + 2]) if len(parts) > offset + 2 else 0
+    except ValueError:
+        page = 0
+    source = parts[offset + 3] if len(parts) > offset + 3 else "list"
+    if source not in ("list", "search"):
+        source = "list"
+    return include_archived, sort_by, max(0, page), source
+
+
+def _card_context(
+    archive: bool, sort_by: str, page: int, source: str
+) -> str:
+    """Хвост контекста для callback карточки и файлов."""
+    return f"{1 if archive else 0}:{sort_by}:{page}:{source}"
+
+
+def _card_callback_for(
+    homework_id: int, archive: bool, sort_by: str, page: int, source: str
+) -> str:
+    return f"{CARD_CALLBACK_PREFIX}{homework_id}:{_card_context(archive, sort_by, page, source)}"
+
+
+async def _load_item_for_callback(
+    callback: CallbackQuery, homework_id: int
+) -> dict | None:
+    """Загрузить задание для карточки; ошибку показать alert'ом."""
     try:
         item = await api_client.get_homework(callback.from_user.id, homework_id)
     except ApiError as error:
         _log_api_error(error, "get_homework")
-        # 404 сюда не доходит (клиент отдаёт None), остальное объясняем тем же
-        # текстом, что и в других местах, — но alert'ом: файлов всё равно нет.
         text, _keyboard = _api_error_text(error)
         await callback.answer(text, show_alert=True)
-        return
+        return None
     except (httpx.ConnectError, httpx.TimeoutException) as error:
         logger.warning("Backend unavailable on get_homework: %s", error)
         await callback.answer(SERVICE_UNAVAILABLE_TEXT, show_alert=True)
-        return
+        return None
+    if item is None:
+        await callback.answer(EDIT_STALE_TEXT, show_alert=True)
+    return item
 
-    attachments = (item or {}).get("attachments") or []
-    if not attachments:
-        # Задание удалили/оно из чужой группы (404 → None) либо файлы убрали.
-        await callback.answer(ATTACHMENTS_NOT_FOUND_TEXT, show_alert=True)
-        return
 
-    for attachment in attachments:
+async def _show_card_message(
+    callback: CallbackQuery,
+    item: dict,
+    archive: bool,
+    sort_by: str,
+    page: int,
+    source: str,
+    *,
+    edit: bool = False,
+) -> None:
+    """Отправить или перерисовать карточку задания."""
+    text, keyboard = format_homework_card(
+        item,
+        callback.from_user.id,
+        archive=archive,
+        sort_by=sort_by,
+        page=page,
+        source=source,
+    )
+    if edit:
+        await callback.message.edit_text(
+            text, parse_mode="HTML", reply_markup=keyboard
+        )
+    else:
+        await callback.message.answer(
+            text, parse_mode="HTML", reply_markup=keyboard
+        )
+
+
+@router.callback_query(F.data.startswith(CARD_CALLBACK_PREFIX))
+async def handle_card(callback: CallbackQuery) -> None:
+    """Открыть карточку задания из списка или результатов поиска."""
+    parts = callback.data.split(":")
+    homework_id = int(parts[1])
+    archive, sort_by, page, source = _parse_list_context(parts, 2)
+    item = await _load_item_for_callback(callback, homework_id)
+    if item is None:
+        return
+    await callback.answer()
+    await _show_card_message(
+        callback, item, archive, sort_by, page, source
+    )
+
+
+@router.callback_query(F.data.startswith(CARD_TOGGLE_CALLBACK_PREFIX))
+async def handle_card_toggle(callback: CallbackQuery) -> None:
+    """Отметить/снять отметку в карточке и перерисовать карточку."""
+    parts = callback.data.split(":")
+    homework_id = int(parts[1])
+    archive, sort_by, page, source = _parse_list_context(parts, 2)
+    try:
+        await api_client.toggle_completion(homework_id, callback.from_user.id)
+    except ApiError as error:
+        if error.status_code == 404:
+            await callback.answer("Задание не найдено", show_alert=True)
+            return
+        logger.warning("Backend returned %s: %s", error.status_code, error.detail)
+        await callback.answer("Не удалось обновить отметку", show_alert=True)
+        return
+    item = await _load_item_for_callback(callback, homework_id)
+    if item is None:
+        return
+    completed = item.get("completed")
+    if not isinstance(completed, bool):
+        completed = callback.from_user.id in (item.get("completed_by") or [])
+    await callback.answer("Отмечено ✅" if completed else "Отметка снята")
+    await _show_card_message(
+        callback, item, archive, sort_by, page, source, edit=True
+    )
+
+
+@router.callback_query(F.data.startswith(CARD_BACK_CALLBACK_PREFIX))
+async def handle_card_back(callback: CallbackQuery, state: FSMContext) -> None:
+    """«◀️ Назад» из карточки — в список-источник с тем же контекстом."""
+    parts = callback.data.split(":")
+    archive, sort_by, page, source = _parse_list_context(parts, 1)
+    await callback.answer()
+    if source == "search":
+        data = await state.get_data()
+        query = data.get("search_query")
+        if query:
+            await _send_search_results(
+                callback.message,
+                query,
+                state,
+                edit=True,
+                user_id=callback.from_user.id,
+            )
+            return
+    await _send_homework_list(
+        callback.message,
+        archive,
+        sort_by=sort_by,
+        user_id=callback.from_user.id,
+        page=page,
+        edit=True,
+    )
+
+
+async def _send_attachment_files(
+    callback: CallbackQuery, item: dict
+) -> None:
+    """Отправить сами файлы задания отдельными сообщениями.
+
+    Вложение из Telegram отправляем по `file_id` — Telegram сам пришлёт ровно
+    тот файл, который приложил автор. Файл, загруженный из Mini App, `file_id`
+    не имеет: его байты скачиваем с бэкенда и отправляем `BufferedInputFile`.
+    """
+    for attachment in item.get("attachments") or []:
         file_id = attachment.get("telegram_file_id")
         if file_id:
             if attachment.get("file_type") == "photo":
@@ -1161,7 +1374,80 @@ async def handle_files(callback: CallbackQuery) -> None:
         else:
             await callback.message.answer_document(file)
 
+
+@router.callback_query(F.data.startswith("files:"))
+async def handle_files(callback: CallbackQuery) -> None:
+    """Экран вложений задания: файлы, «➕ Добавить файл» и «◀️ Назад»."""
+    parts = callback.data.split(":")
+    homework_id = int(parts[1])
+    archive, sort_by, page, source = _parse_list_context(parts, 2)
+    item = await _load_item_for_callback(callback, homework_id)
+    if item is None:
+        return
+
+    await _send_attachment_files(callback, item)
+    text, keyboard = format_homework_attachments_screen(
+        item,
+        back_callback=(
+            f"{FILES_BACK_CALLBACK_PREFIX}{homework_id}:"
+            f"{_card_context(archive, sort_by, page, source)}"
+        ),
+        delete_callback_prefix=FILES_DELETE_CALLBACK_PREFIX,
+    )
     await callback.answer()
+    await callback.message.answer(text, parse_mode="HTML", reply_markup=keyboard)
+
+
+@router.callback_query(F.data.startswith(FILES_BACK_CALLBACK_PREFIX))
+async def handle_files_back(callback: CallbackQuery) -> None:
+    """«◀️ Назад» из вложений — в карточку задания."""
+    parts = callback.data.split(":")
+    homework_id = int(parts[1])
+    archive, sort_by, page, source = _parse_list_context(parts, 2)
+    item = await _load_item_for_callback(callback, homework_id)
+    if item is None:
+        return
+    await callback.answer()
+    await _show_card_message(
+        callback, item, archive, sort_by, page, source, edit=True
+    )
+
+
+@router.callback_query(F.data.startswith(FILES_DELETE_CALLBACK_PREFIX))
+async def handle_files_delete(callback: CallbackQuery) -> None:
+    """Удалить вложение из карточки задания и перерисовать экран файлов."""
+    parts = callback.data.split(":")
+    homework_id = int(parts[1])
+    attachment_id = int(parts[2])
+    item = await _load_item_for_callback(callback, homework_id)
+    if item is None:
+        return
+    if not item.get("can_edit"):
+        await callback.answer(EDIT_NOT_ALLOWED_TEXT, show_alert=True)
+        return
+    try:
+        await api_client.delete_attachment(
+            callback.from_user.id, attachment_id
+        )
+    except ApiError as error:
+        _log_api_error(error, "delete_attachment")
+        text, _keyboard = _api_error_text(error)
+        await callback.answer(text, show_alert=True)
+        return
+    refreshed = await _load_item_for_callback(callback, homework_id)
+    if refreshed is None:
+        return
+    await callback.answer("Вложение удалено")
+    text, keyboard = format_homework_attachments_screen(
+        refreshed,
+        back_callback=_card_callback_for(
+            homework_id, False, SORT_BY_DEADLINE, 0, "list"
+        ),
+        delete_callback_prefix=FILES_DELETE_CALLBACK_PREFIX,
+    )
+    await callback.message.edit_text(
+        text, parse_mode="HTML", reply_markup=keyboard
+    )
 
 
 @router.callback_query(F.data.startswith("toggle:"))
@@ -1620,9 +1906,20 @@ async def handle_delete_confirm(callback: CallbackQuery, state: FSMContext) -> N
 
 @router.callback_query(F.data.startswith(DELETE_CANCEL_CALLBACK_PREFIX))
 async def handle_delete_cancel(callback: CallbackQuery, state: FSMContext) -> None:
-    """`❌ Отмена` на подтверждении удаления — назад в меню правки."""
+    """`❌ Отмена` — назад в карточку (или в меню правки для старого flow)."""
     await state.clear()
-    homework_id = int(callback.data.split(":", 1)[1])
+    parts = callback.data.split(":")
+    homework_id = int(parts[1])
+    if len(parts) > 2:
+        archive, sort_by, page, source = _parse_list_context(parts, 2)
+        item = await _load_item_for_callback(callback, homework_id)
+        if item is None:
+            return
+        await callback.answer()
+        await _show_card_message(
+            callback, item, archive, sort_by, page, source, edit=True
+        )
+        return
     item = await _fetch_editable_item(callback, homework_id)
     if item is None:
         return
@@ -1634,12 +1931,14 @@ async def handle_delete_cancel(callback: CallbackQuery, state: FSMContext) -> No
 @router.callback_query(F.data.startswith(DELETE_CALLBACK_PREFIX))
 async def handle_delete_prompt(callback: CallbackQuery, state: FSMContext) -> None:
     """`🗑 Удалить` — экран подтверждения (удаление необратимо)."""
-    homework_id = int(callback.data.split(":", 1)[1])
+    parts = callback.data.split(":")
+    homework_id = int(parts[1])
     item = await _fetch_editable_item(callback, homework_id)
     if item is None:
         return
     await state.clear()
-    text, keyboard = format_homework_delete_confirm(item)
+    context = ":".join(parts[2:]) if len(parts) > 2 else ""
+    text, keyboard = format_homework_delete_confirm(item, context)
     await callback.answer()
     await _edit_card(callback, text, keyboard)
 

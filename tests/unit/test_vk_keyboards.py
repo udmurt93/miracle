@@ -190,17 +190,117 @@ def test_homework_card_and_edit_keyboards_fit_limits():
     )
 
 
-def test_homework_list_has_no_manual_add_button():
-    """Ручного визарда больше нет: список не предлагает «➕ Добавить»."""
-    markup = keyboards.homework_list_keyboard(_homework_items(2), user_id=100)
+def test_homework_list_has_add_button_and_no_item_actions():
+    """«➕ Добавить» есть, а действий над заданием в списке нет."""
+    markup = keyboards.homework_list_keyboard(_homework_items(4), user_id=100)
 
     _assert_inline_limits(markup)
     labels = [button["action"]["label"] for button in _buttons(markup)]
     payloads = [
         json.loads(button["action"]["payload"]) for button in _buttons(markup)
     ]
-    assert all("Добавить" not in label for label in labels)
-    assert all(not payload["command"].startswith("add:") for payload in payloads)
+    assert any("Добавить" in label for label in labels)
+    assert any(payload["command"] == "hw:add" for payload in payloads)
+
+    item_commands = {
+        payload["command"]
+        for payload in payloads
+        if payload["command"] in {
+            "hw:toggle",
+            "hw:files",
+            "hw:edit",
+            "hw:delete",
+        }
+    }
+    assert item_commands == set()
+    assert sum(payload["command"] == "hw:card" for payload in payloads) == 4
+
+
+def test_homework_list_pagination_keeps_context_and_search_has_nav():
+    items = _homework_items(8)
+
+    markup = keyboards.homework_list_keyboard(
+        items,
+        user_id=100,
+        page=1,
+        include_archived=True,
+        sort_by="subject",
+        source="search",
+        show_controls=False,
+    )
+    payloads = [
+        json.loads(button["action"]["payload"]) for button in _buttons(markup)
+    ]
+
+    _assert_inline_limits(markup)
+    cards = [payload for payload in payloads if payload["command"] == "hw:card"]
+    # 4 результата на страницу; контекст возврата сохраняется.
+    assert len(cards) == 4
+    assert {card["page"] for card in cards} == {1}
+    assert {card["archive"] for card in cards} == {1}
+    assert {card["sort"] for card in cards} == {"subject"}
+    assert {card["source"] for card in cards} == {"search"}
+
+    labels = [button["action"]["label"] for button in _buttons(markup)]
+    commands = [payload["command"] for payload in payloads]
+    assert any("Новый запрос" in label for label in labels)
+    assert "search:new" in commands
+    assert "search:back" in commands
+    # В поиске нет управления архивом/сортировкой.
+    assert "hw:archive" not in commands
+    assert "hw:sort" not in commands
+
+
+def test_homework_card_keyboard_has_five_buttons_and_hides_actions():
+    item = _homework_items(1)[0]
+    item["attachments"] = [
+        {"id": 1, "file_type": "photo", "mime_type": "image/jpeg"}
+    ]
+
+    markup = keyboards.homework_card_keyboard(item, user_id=100)
+    payloads = [
+        json.loads(button["action"]["payload"]) for button in _buttons(markup)
+    ]
+
+    _assert_inline_limits(markup)
+    assert len(_buttons(markup)) == 5
+    assert [payload["command"] for payload in payloads] == [
+        "hw:toggle",
+        "hw:files",
+        "hw:edit",
+        "hw:delete",
+        "hw:back",
+    ]
+
+    read_only_item = _homework_items(1)[0]
+    read_only_item["can_edit"] = False
+    read_only = keyboards.homework_card_keyboard(read_only_item, user_id=100)
+    read_only_commands = [
+        json.loads(button["action"]["payload"])["command"]
+        for button in _buttons(read_only)
+    ]
+    assert "hw:edit" not in read_only_commands
+    assert "hw:delete" not in read_only_commands
+    assert "hw:files" in read_only_commands
+    assert "hw:back" in read_only_commands
+
+
+def test_homework_attachments_keyboard_fits_limits_with_five_files():
+    item = _homework_items(1)[0]
+    item["attachments"] = [
+        {"id": number, "file_type": "photo", "mime_type": "image/jpeg"}
+        for number in range(1, 6)
+    ]
+
+    markup = keyboards.homework_attachments_keyboard(item, from_card=True)
+
+    _assert_inline_limits(markup)
+    payloads = [
+        json.loads(button["action"]["payload"]) for button in _buttons(markup)
+    ]
+    assert sum(payload["command"] == "hw:files_del" for payload in payloads) == 5
+    assert any(payload["command"] == "hw:files_add" for payload in payloads)
+    assert any(payload["command"] == "hw:files_back" for payload in payloads)
 
 
 def test_schedule_keyboards_fit_limits():

@@ -33,7 +33,14 @@ from bot.formatting import (
     EDIT_DESCRIPTION_EMPTY_TEXT,
     EDIT_DEADLINE_INVALID_TEXT,
     EDIT_NOT_ALLOWED_TEXT,
+    EDIT_STALE_TEXT,
     TEXT_EXPECTED_HINT,
+)
+from bot.handlers.start import MENU_HINT_TEXT
+from bot_shared.texts import (
+    SEARCH_EMPTY_QUERY_TEXT,
+    SEARCH_EMPTY_RESULTS_TEXT,
+    SEARCH_PROMPT_TEXT,
 )
 from bot.keyboards import BTN_GROUP, BTN_HOMEWORK, BTN_SCHEDULE, BTN_SEARCH
 from bot.states import HomeworkEditStates, HomeworkStates, SearchStates
@@ -1082,30 +1089,38 @@ async def test_files_button_sends_attachments(
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize(
-    "item",
-    [
-        None,  # 404: задание удалили или оно из чужой группы
-        {"id": 7, "attachments": []},  # задание есть, файлов нет
-    ],
-)
-async def test_files_button_without_attachments_shows_alert(
-    dp, bot, session_fake, monkeypatch, item
+async def test_files_button_without_attachments_shows_empty_screen(
+    dp, bot, session_fake, monkeypatch
 ) -> None:
     async def fake_get(*args, **kwargs):
-        return item
+        return {"id": 7, "attachments": []}
 
     _patch(monkeypatch, get_homework=fake_get)
 
     await feed_callback(dp, bot, "files:7", 2068)
 
-    assert session_fake.answered[-1]["text"] == "Вложения не найдены"
-    assert session_fake.answered[-1]["show_alert"] is True
+    # Вложения — это отдельный экран с пустым состоянием, а не alert.
+    assert "Вложений нет" in session_fake.sent[-1]["text"]
     assert [
         entry
         for entry in session_fake.sent
         if entry["method"] in ("SendPhoto", "SendDocument")
     ] == []
+
+
+@pytest.mark.anyio
+async def test_files_button_for_missing_item_shows_alert(
+    dp, bot, session_fake, monkeypatch
+) -> None:
+    async def fake_get(*args, **kwargs):
+        return None
+
+    _patch(monkeypatch, get_homework=fake_get)
+
+    await feed_callback(dp, bot, "files:7", 2068)
+
+    assert session_fake.answered[-1]["text"] == EDIT_STALE_TEXT
+    assert session_fake.answered[-1]["show_alert"] is True
 
 
 @pytest.mark.anyio
@@ -1455,7 +1470,7 @@ async def test_search_without_argument_asks_query_and_next_text_searches(
 
     assert (
         session_fake.sent[-1]["text"]
-        == "Введите слово или фразу для поиска по заданиям:"
+        == SEARCH_PROMPT_TEXT
     )
     assert _buttons(session_fake.sent[-1]["reply_markup"]) == ["search:cancel"]
     assert await _state(dp, bot, 2112) == SearchStates.waiting_for_query
@@ -1519,8 +1534,9 @@ async def test_search_nothing_found_message(
 
     await feed_message(dp, bot, "/search зебра", 2115)
 
-    assert session_fake.sent[-1]["text"] == "По запросу «зебра» ничего не найдено."
-    assert session_fake.sent[-1]["reply_markup"] is None
+    assert session_fake.sent[-1]["text"] == SEARCH_EMPTY_RESULTS_TEXT
+    callbacks = _buttons(session_fake.sent[-1]["reply_markup"])
+    assert callbacks == ["search:new", "search:back"]
 
 
 @pytest.mark.anyio
@@ -1536,7 +1552,7 @@ async def test_search_empty_query_400_asks_for_text(
 
     await feed_message(dp, bot, "/search 7", 2116)
 
-    assert session_fake.sent[-1]["text"] == "Введите непустой запрос: слово или фразу."
+    assert session_fake.sent[-1]["text"] == SEARCH_EMPTY_QUERY_TEXT
 
 
 @pytest.mark.anyio
@@ -1553,8 +1569,9 @@ async def test_search_cancel_clears_state_and_edits_message(
 
     await feed_callback(dp, bot, "search:cancel", 2117, update_id=3)
 
-    assert session_fake.edits[-1]["text"] == "Поиск отменён."
-    assert session_fake.edits[-1]["reply_markup"].inline_keyboard == []
+    assert session_fake.sent[-1]["text"] == MENU_HINT_TEXT
+    # «Отмена» возвращает в главное меню, а не оставляет пустое сообщение.
+    assert session_fake.sent[-1]["reply_markup"] is not None
     assert await _state(dp, bot, 2117) is None
 
 
@@ -2208,7 +2225,7 @@ async def test_edit_attachment_delete_calls_api(
     await feed_callback(dp, bot, "hw_ed_att_del:7:3", 2112, update_id=3)
 
     assert editable_api["delete_attachment"] == [(2112, 3)]
-    assert "Вложения (1/5)" in session_fake.edits[-1]["text"]
+    assert "Файлов: 1/5" in session_fake.edits[-1]["text"]
 
 
 @pytest.mark.anyio
@@ -2324,7 +2341,7 @@ async def test_toggle_in_archive_reloads_archive_not_actual(
     callbacks = _buttons(session_fake.edits[-1]["reply_markup"])
     # Кнопка возврата ведёт к актуальным, значит показан именно архив.
     assert "list:archive:0:subject" in callbacks
-    assert "toggle:7:1:subject" in callbacks
+    assert "hw_card:7:1:subject:0:list" in callbacks
 
 
 @pytest.mark.anyio

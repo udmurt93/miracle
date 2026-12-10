@@ -77,6 +77,7 @@ class ActionID(StrEnum):
 
     # Домашние задания
     HOMEWORK_OPEN = "homework.open"
+    HOMEWORK_CARD_BACK = "homework.card.back"
     HOMEWORK_TOGGLE = "homework.toggle"
     HOMEWORK_FILES = "homework.files"
     HOMEWORK_FILES_ADD = "homework.files.add"
@@ -102,6 +103,7 @@ class ActionID(StrEnum):
     LIST_NEXT_PAGE = "list.next_page"
     SEARCH_SUBMIT = "search.submit"
     SEARCH_CANCEL = "search.cancel"
+    SEARCH_NEW = "search.new"
 
     # Уведомления
     NOTIFICATIONS_TOGGLE_ENABLED = "notifications.toggle.enabled"

@@ -25,6 +25,7 @@ BTN_DELETE = "🗑 Удалить"
 BTN_DELETE_CONFIRM = "✅ Удалить"
 BTN_ADD_CONFIRM = "✅ Добавить"
 BTN_FILES = "📎 Файлы"
+BTN_ADD_FILE = "➕ Добавить файл"
 
 # --- Группа ---
 BTN_MEMBERS = "👥 Участники"
@@ -40,6 +41,7 @@ BTN_SORT = "🔄 Сортировка"
 BTN_MARK_DONE = "✅ Отметить выполненным"
 BTN_UNMARK = "↩️ Снять отметку"
 BTN_OPEN_HOMEWORK = "📋 Открыть задания"
+BTN_OPEN = "📋 Открыть"
 
 # --- Расписание ---
 BTN_SETUP = "⚙️ Настроить"
@@ -69,6 +71,7 @@ BTN_SCOPE_PERSONAL = "👤 Личное"
 
 # --- Поиск ---
 BTN_FIND = "Найти"
+BTN_NEW_SEARCH = "🔍 Новый запрос"
 
 # --- Уведомления ---
 BTN_ENTER_MANUALLY = "✏️ Ввести вручную"

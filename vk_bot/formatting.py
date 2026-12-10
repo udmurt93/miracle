@@ -21,6 +21,26 @@ from vk_bot.keyboards import (
     format_timezone_label,
     vk_invite_link,
 )
+from bot_shared.texts import (
+    EMPTY_ACTUAL_LIST_TEXT,
+    EMPTY_ARCHIVE_LIST_TEXT,
+    EMPTY_FILES_TEXT,
+    HOMEWORK_CARD_HEADER as HOMEWORK_CARD_HEADER_SHARED,
+    HOMEWORK_DELETE_CONFIRM_TEXT,
+    HOMEWORK_FILES_DELETE_HINT,
+    HOMEWORK_FILES_HEADER,
+    HOMEWORK_NO_DEADLINE_TEXT,
+    HOMEWORK_NO_SUBJECT_TEXT,
+    HOMEWORK_OVERDUE_TEXT,
+    HOMEWORK_SCOPE_GROUP_TEXT,
+    HOMEWORK_SCOPE_PERSONAL_TEXT,
+    HOMEWORK_STATUS_DONE_TEXT,
+    HOMEWORK_STATUS_PENDING_TEXT,
+    SEARCH_EMPTY_RESULTS_TEXT,
+    SEARCH_PROMPT_TEXT,
+    format_attachment_line,
+    format_file_size,
+)
 
 GROUP_CARD_HEADER = "👥 Группа"
 GROUP_NAME_FALLBACK = "без названия"
@@ -236,9 +256,10 @@ def format_qr_caption(status: dict, vk_app_id: int | None = None) -> str:
 
 # --- Шаг 27.4: задания, расписание и уведомления ---
 
-NO_SUBJECT_TEXT = "Без предмета"
+NO_SUBJECT_TEXT = HOMEWORK_NO_SUBJECT_TEXT
 HOMEWORK_EMPTY_TEXT = "Заданий пока нет."
-HOMEWORK_EMPTY_ACTUAL_TEXT = "Актуальных заданий нет."
+HOMEWORK_EMPTY_ACTUAL_TEXT = EMPTY_ACTUAL_LIST_TEXT
+HOMEWORK_EMPTY_ARCHIVE_TEXT = EMPTY_ARCHIVE_LIST_TEXT
 HOMEWORK_OVERDUE_MARK = " ⚠️ (просрочено)"
 HOMEWORK_OVERDUE_URGENT_MARK = " 🔴 просрочено"
 HOMEWORK_ATTACHMENT_MARK_TEMPLATE = " 📎{count}"
@@ -250,13 +271,14 @@ HOMEWORK_SORT_SUBJECT = "subject"
 HOMEWORK_SORT_TO_SUBJECT_TEXT = "📚 По предметам"
 HOMEWORK_SORT_TO_DEADLINE_TEXT = "🔥 По срочности"
 MAX_HOMEWORK_ATTACHMENTS = 5
-HOMEWORK_CARD_HEADER = "📋 Задание"
-HOMEWORK_DELETE_CONFIRM_HEADER = "🗑 Удалить задание?"
-HOMEWORK_DELETE_CONFIRM_HINT = "Прикреплённые файлы также будут удалены."
+HOMEWORK_CARD_HEADER = HOMEWORK_CARD_HEADER_SHARED
+HOMEWORK_DELETE_CONFIRM_HEADER = HOMEWORK_DELETE_CONFIRM_TEXT
+HOMEWORK_DELETE_CONFIRM_HINT = ""
 HOMEWORK_EDIT_MENU_HEADER = "✏️ Изменить задание"
 HOMEWORK_EDIT_SCOPE_GROUP = "👥 Групповое"
 HOMEWORK_EDIT_SCOPE_PERSONAL = "🔒 Личное"
-HOMEWORK_ATTACHMENTS_EMPTY_TEXT = "Вложений нет."
+HOMEWORK_ATTACHMENTS_EMPTY_TEXT = EMPTY_FILES_TEXT
+HOMEWORK_ATTACHMENTS_HEADER = HOMEWORK_FILES_HEADER
 
 # Черновик ДЗ свободным текстом (Шаг 28.2): те же подписи, что в TG, но без
 # HTML — сравнение экранов идёт по тексту, поэтому формулировки совпадают.
@@ -454,7 +476,7 @@ def format_homework_list(
         sort_by = HOMEWORK_SORT_DEADLINE
     total = len(items)
     if not items:
-        return HOMEWORK_EMPTY_TEXT if include_archived else HOMEWORK_EMPTY_ACTUAL_TEXT
+        return HOMEWORK_EMPTY_ARCHIVE_TEXT if include_archived else HOMEWORK_EMPTY_ACTUAL_TEXT
 
     pages = max(1, (total + HOMEWORK_PAGE_SIZE - 1) // HOMEWORK_PAGE_SIZE)
     page = max(0, min(page, pages - 1))
@@ -487,22 +509,13 @@ def format_homework_list(
 
 
 def _attachment_line(number: int, attachment: dict) -> str:
-    kind = "фото" if attachment.get("file_type") == "photo" else "файл"
-    mime = attachment.get("mime_type")
-    size = attachment.get("file_size")
-    details = [part for part in (mime, _format_size(size)) if part]
-    suffix = f" ({', '.join(details)})" if details else ""
-    return f"{number}. {kind}{suffix}"
+    """Строка вложения — общий формат с TG."""
+    return format_attachment_line(number, attachment)
 
 
 def _format_size(size: object) -> str | None:
-    if not isinstance(size, int) or size <= 0:
-        return None
-    if size >= 1024 * 1024:
-        return f"{size / (1024 * 1024):.1f} МБ"
-    if size >= 1024:
-        return f"{size / 1024:.0f} КБ"
-    return f"{size} Б"
+    """Размер файла — общий формат с TG."""
+    return format_file_size(size)
 
 
 def format_homework_card(
@@ -512,19 +525,26 @@ def format_homework_card(
     today = today or date.today()
     completed = is_homework_completed(item, user_id)
     deadline = _deadline_as_date(item.get("deadline"))
-    deadline_text = format_deadline(deadline, with_year=True) or "не указан"
+    deadline_text = format_deadline(deadline, with_year=True) or HOMEWORK_NO_DEADLINE_TEXT
     if item.get("deadline_from_schedule") and deadline is not None:
         deadline_text += " (по расписанию)"
     if deadline is not None and not completed and deadline < today:
-        deadline_text += " ⏰ просрочено"
+        deadline_text += HOMEWORK_OVERDUE_TEXT
 
     lines = [
         HOMEWORK_CARD_HEADER,
         f"Предмет: {subject_label(item)}",
-        f"Описание: {item.get('description') or '—'}",
+        f"Описание: {item.get('description') or ''}",
         f"Срок: {deadline_text}",
-        f"Область: {'👤 личное' if item.get('is_personal') else '👥 групповое'}",
-        f"Статус: {'✅ выполнено' if completed else '⏳ не выполнено'}",
+        (
+            f"Область: "
+            f"{HOMEWORK_SCOPE_PERSONAL_TEXT if item.get('is_personal') else HOMEWORK_SCOPE_GROUP_TEXT}"
+        ),
+        (
+            f"Статус: "
+            f"{HOMEWORK_STATUS_DONE_TEXT if completed else HOMEWORK_STATUS_PENDING_TEXT}"
+        ),
+        f"Вложения: {len(item.get('attachments') or [])}/{MAX_HOMEWORK_ATTACHMENTS}",
     ]
     attachments = item.get("attachments") or []
     if attachments:
@@ -578,26 +598,30 @@ def format_homework_deadline_menu(item: dict) -> str:
 
 def format_homework_attachments_screen(item: dict) -> str:
     attachments = item.get("attachments") or []
-    lines = ["📎 Вложения задания"]
+    lines = [
+        HOMEWORK_ATTACHMENTS_HEADER,
+        f"Файлов: {len(attachments)}/{MAX_HOMEWORK_ATTACHMENTS}",
+    ]
     if not attachments:
         lines.append(HOMEWORK_ATTACHMENTS_EMPTY_TEXT)
     else:
         for number, attachment in enumerate(attachments, start=1):
             lines.append(_attachment_line(number, attachment))
-        lines.append("")
-        lines.append("Нажмите «❌», чтобы удалить файл.")
+        if item.get("can_edit"):
+            lines.append("")
+            lines.append(HOMEWORK_FILES_DELETE_HINT)
     return "\n".join(lines)
 
 
 def format_homework_delete_confirm(item: dict) -> str:
     """Подтверждение удаления слово в слово как в TG."""
     description = item.get("description") or ""
-    lines = [
-        HOMEWORK_DELETE_CONFIRM_HEADER,
-        f"«{_truncate_plain(description, HOMEWORK_DESCRIPTION_TEXT_LIMIT)}»",
-        HOMEWORK_DELETE_CONFIRM_HINT,
-    ]
-    return "\n".join(lines)
+    return "\n".join(
+        [
+            HOMEWORK_DELETE_CONFIRM_HEADER,
+            f"«{_truncate_plain(description, HOMEWORK_DESCRIPTION_TEXT_LIMIT)}»",
+        ]
+    )
 
 
 def _truncate_plain(text: object, limit: int) -> str:
@@ -676,7 +700,7 @@ def format_saved_draft(result: dict) -> str:
 
 
 def format_search_prompt() -> str:
-    return "🔍 Введите слово или фразу для поиска по заданиям:"
+    return SEARCH_PROMPT_TEXT
 
 
 def format_search_results(
@@ -684,7 +708,7 @@ def format_search_results(
 ) -> str:
     """Результаты поиска: заголовок TG + тот же список заданий."""
     if not items:
-        return f"По запросу «{query}» ничего не найдено."
+        return SEARCH_EMPTY_RESULTS_TEXT
     body = format_homework_list(
         items,
         user_id,

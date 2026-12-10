@@ -10,7 +10,53 @@ SERVICE_UNAVAILABLE_TEXT = "Сервис временно недоступен, 
 GENERIC_ERROR_TEXT = "Что-то пошло не так. Попробуйте позже."
 
 # Пустой список актуальных заданий (`docs/BOT_UX.md`, раздел 13.3).
-EMPTY_ACTUAL_LIST_TEXT = "Актуальных заданий нет."
+EMPTY_ACTUAL_LIST_TEXT = "Актуальных заданий нет. Добавьте первое."
+# Пустой архив — отдельное состояние, это не ошибка (раздел 13.3).
+EMPTY_ARCHIVE_LIST_TEXT = "В архиве пусто."
+
+# --- Экраны заданий: карточка, файлы, поиск (разделы 7.1–7.4, 8.3) ---
+HOMEWORK_NO_SUBJECT_TEXT = "Без предмета"
+HOMEWORK_CARD_HEADER = "📋 Задание"
+HOMEWORK_STATUS_DONE_TEXT = "✅ выполнено"
+HOMEWORK_STATUS_PENDING_TEXT = "⏳ не выполнено"
+HOMEWORK_SCOPE_GROUP_TEXT = "👥 групповое"
+HOMEWORK_SCOPE_PERSONAL_TEXT = "👤 личное"
+HOMEWORK_NO_DEADLINE_TEXT = "не указан"
+HOMEWORK_OVERDUE_TEXT = " ⏰ просрочено"
+HOMEWORK_FILES_HEADER = "📎 Вложения задания"
+EMPTY_FILES_TEXT = "Вложений нет."
+HOMEWORK_FILES_DELETE_HINT = "Нажмите «❌», чтобы удалить файл."
+# Подсказка к primary «➕ Добавить»: свободный текст — тот же draft-flow.
+HOMEWORK_ADD_PROMPT_TEXT = (
+    "Отправьте задание свободным текстом — я разберу его сам."
+)
+
+HOMEWORK_DELETE_CONFIRM_TEXT = "Удалить задание? Это действие нельзя отменить."
+
+SEARCH_PROMPT_TEXT = "🔍 Введите слово или фразу для поиска:"
+SEARCH_EMPTY_QUERY_TEXT = "Введите слово или фразу для поиска."
+SEARCH_EMPTY_RESULTS_TEXT = "Ничего не найдено. Попробуйте другие слова."
+
+
+def format_file_size(size: object) -> str | None:
+    """Размер вложения по-человечески; None — размера нет."""
+    if not isinstance(size, int) or size <= 0:
+        return None
+    if size >= 1024 * 1024:
+        return f"{size / (1024 * 1024):.1f} МБ"
+    if size >= 1024:
+        return f"{size / 1024:.0f} КБ"
+    return f"{size} Б"
+
+
+def format_attachment_line(number: int, attachment: dict) -> str:
+    """Строка вложения, одинаковая в TG и VK: «1. файл (mime, 2.0 КБ)»."""
+    kind = "фото" if attachment.get("file_type") == "photo" else "файл"
+    mime = attachment.get("mime_type")
+    size = attachment.get("file_size")
+    details = [part for part in (mime, format_file_size(size)) if part]
+    suffix = f" ({', '.join(details)})" if details else ""
+    return f"{number}. {kind}{suffix}"
 
 # Пустые состояния расписания (`docs/BOT_UX.md`, раздел 6.4):
 # область без пар и день без пар при настроенном расписании.

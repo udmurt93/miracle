@@ -19,7 +19,12 @@ import httpx
 
 from bot import api_client
 from bot.api_client import ApiError
+from bot_shared.texts import (
+    HOMEWORK_ADD_PROMPT_TEXT,
+    SEARCH_EMPTY_QUERY_TEXT,
+)
 from vk_bot import formatting, media
+from vk_bot.formatting import MENU_HINT_TEXT
 
 logger = logging.getLogger("miracle.vk_bot.homework")
 
@@ -498,6 +503,7 @@ async def _show_list(
         page=page,
         include_archived=include_archived,
         sort_by=sort_by,
+        source="list",
     )
     await _show(bot, event, text, keyboard)
 
@@ -508,24 +514,29 @@ async def handle_search(bot, event, query: str | None = None) -> None:
     if query is None:
         bot.fsm.clear(user_id)
         bot.fsm.set_state(user_id, STATE_SEARCH)
-        from vk_bot.keyboards import cancel_keyboard
+        from vk_bot.keyboards import search_cancel_keyboard
 
         await _show(
             bot,
             event,
             formatting.format_search_prompt(),
-            cancel_keyboard(),
+            search_cancel_keyboard(),
         )
         return
     await _send_search_results(bot, event, query)
 
 
-async def _send_search_results(bot, event, query: str) -> None:
+async def _send_search_results(
+    bot, event, query: str, *, page: int = 0
+) -> None:
     user_id = _user_id(event)
     text = (query or "").strip()
     if not text:
-        await _show(bot, event, "Введите непустой запрос.")
+        await _show(bot, event, SEARCH_EMPTY_QUERY_TEXT)
         return
+    # Запрос храним в FSM: карточка из результатов должна вернуть «Назад»
+    # в те же результаты, а callback запрос не несёт.
+    bot.fsm.update_data(user_id, search_query=text)
     try:
         items = await api_client.search_homework(user_id, text, platform="vk")
     except ApiError as error:
@@ -544,14 +555,15 @@ async def _send_search_results(bot, event, query: str) -> None:
     await _show(
         bot,
         event,
-        formatting.format_search_results(items, user_id, text),
+        formatting.format_search_results(items, user_id, text, page=page),
         homework_list_keyboard(
             items,
             user_id=user_id,
-            page=0,
+            page=page,
             include_archived=False,
             sort_by="subject",
             show_controls=False,
+            source="search",
         ),
     )
 
@@ -577,6 +589,7 @@ async def _show_card(
     archive: int = 0,
     sort_by: str = "deadline",
     page: int = 0,
+    source: str = "list",
 ) -> None:
     from vk_bot.keyboards import homework_card_keyboard
 
@@ -590,6 +603,7 @@ async def _show_card(
             archive=archive,
             sort_by=sort_by,
             page=page,
+            source=source,
         ),
     )
 
@@ -600,6 +614,7 @@ async def _card_from_payload(bot, event, payload: dict) -> None:
     if item is None:
         await _show(bot, event, STALE_TEXT)
         return
+    source = str(payload.get("source") or "list")
     await _show_card(
         bot,
         event,
@@ -607,6 +622,7 @@ async def _card_from_payload(bot, event, payload: dict) -> None:
         archive=int(payload.get("archive") or 0),
         sort_by=str(payload.get("sort") or "deadline"),
         page=int(payload.get("page") or 0),
+        source="search" if source == "search" else "list",
     )
 
 
@@ -774,18 +790,37 @@ async def _show_deadline_menu(bot, event, item: dict) -> None:
     )
 
 
-async def _show_attachments(bot, event, item: dict) -> None:
+async def _show_attachments(
+    bot,
+    event,
+    item: dict,
+    *,
+    from_card: bool = False,
+    archive: int = 0,
+    sort_by: str = "deadline",
+    page: int = 0,
+    source: str = "list",
+) -> None:
     from vk_bot.keyboards import homework_attachments_keyboard
 
     await _show(
         bot,
         event,
         formatting.format_homework_attachments_screen(item),
-        homework_attachments_keyboard(item),
+        homework_attachments_keyboard(
+            item,
+            from_card=from_card,
+            archive=archive,
+            sort_by=sort_by,
+            page=page,
+            source=source,
+        ),
     )
 
 
-async def _add_attachment_to_item(bot, message, homework_id: int) -> None:
+async def _add_attachment_to_item(
+    bot, message, homework_id: int, *, from_card: bool = False
+) -> None:
     """Добавить вложения сообщения к существующему заданию."""
     incoming_list = media.extract_attachments(message.raw)
     if not incoming_list:
@@ -839,7 +874,9 @@ async def _add_attachment_to_item(bot, message, homework_id: int) -> None:
     await bot.send(
         _peer_id(message),
         formatting.format_homework_attachments_screen(refreshed),
-        keyboard=homework_attachments_keyboard(refreshed),
+        keyboard=homework_attachments_keyboard(
+            refreshed, from_card=from_card
+        ),
     )
 
 
@@ -873,6 +910,65 @@ async def handle_callback(bot, callback) -> dict | None:
         )
         return None
 
+    if command == "hw:add":
+        bot.fsm.clear(user_id)
+        await _show(bot, callback, HOMEWORK_ADD_PROMPT_TEXT)
+        return None
+
+    if command == "hw:back":
+        source = str(payload.get("source") or "list")
+        if source == "search":
+            query = bot.fsm.get_data(user_id).get("search_query")
+            if query:
+                await _send_search_results(
+                    bot, callback, str(query), page=int(payload.get("page") or 0)
+                )
+                return None
+        await _show_list(
+            bot,
+            callback,
+            page=int(payload.get("page") or 0),
+            include_archived=bool(int(payload.get("archive") or 0)),
+            sort_by=str(payload.get("sort") or "deadline"),
+        )
+        return None
+
+    if command in ("search:new", "search:cancel"):
+        bot.fsm.clear(user_id)
+        if command == "search:cancel":
+            await _send_menu(bot, callback, MENU_HINT_TEXT)
+            return None
+        bot.fsm.set_state(user_id, STATE_SEARCH)
+        from vk_bot.keyboards import search_cancel_keyboard
+
+        await _show(
+            bot,
+            callback,
+            formatting.format_search_prompt(),
+            search_cancel_keyboard(),
+        )
+        return None
+
+    if command == "search:back":
+        bot.fsm.set_state(user_id, STATE_SEARCH)
+        from vk_bot.keyboards import search_cancel_keyboard
+
+        await _show(
+            bot,
+            callback,
+            formatting.format_search_prompt(),
+            search_cancel_keyboard(),
+        )
+        return None
+
+    if command == "search:page":
+        query = bot.fsm.get_data(user_id).get("search_query")
+        if query:
+            await _send_search_results(
+                bot, callback, str(query), page=int(payload.get("page") or 0)
+            )
+        return None
+
     if command == "hw:sort":
         await _show_list(
             bot,
@@ -890,11 +986,77 @@ async def handle_callback(bot, callback) -> dict | None:
         return await _toggle(bot, callback, payload)
 
     if command == "hw:files":
-        return await _send_files(bot, callback, payload)
+        item = await _load_item(user_id, int(payload.get("id") or 0))
+        if item is None:
+            return {"type": "show_snackbar", "text": STALE_TEXT}
+        snackbar = await _send_files(bot, callback, payload)
+        await _show_attachments(
+            bot,
+            callback,
+            item,
+            from_card=True,
+            archive=int(payload.get("archive") or 0),
+            sort_by=str(payload.get("sort") or "deadline"),
+            page=int(payload.get("page") or 0),
+            source=str(payload.get("source") or "list"),
+        )
+        return snackbar
+
+    if command == "hw:files_back":
+        await _card_from_payload(bot, callback, payload)
+        return None
+
+    if command == "hw:files_del":
+        item = await _fetch_editable(bot, callback, int(payload.get("id") or 0))
+        if item is None:
+            return None
+        try:
+            await api_client.delete_attachment(
+                user_id, int(payload.get("att") or 0), platform="vk"
+            )
+        except ApiError as error:
+            _log_error(error, "delete_attachment")
+            return {"type": "show_snackbar", "text": _api_error_text(error)}
+        except httpx.HTTPError as error:
+            _log_error(error, "delete_attachment")
+            return {"type": "show_snackbar", "text": SERVICE_UNAVAILABLE_TEXT}
+        refreshed = await _load_item(user_id, int(item["id"]))
+        if refreshed is not None:
+            await _show_attachments(
+                bot,
+                callback,
+                refreshed,
+                from_card=True,
+                archive=int(payload.get("archive") or 0),
+                sort_by=str(payload.get("sort") or "deadline"),
+                page=int(payload.get("page") or 0),
+                source=str(payload.get("source") or "list"),
+            )
+        return {"type": "show_snackbar", "text": "Вложение удалено"}
+
+    if command == "hw:files_add":
+        item = await _fetch_editable(bot, callback, int(payload.get("id") or 0))
+        if item is None:
+            return None
+        if len(item.get("attachments") or []) >= MAX_ATTACHMENTS:
+            return {
+                "type": "show_snackbar",
+                "text": "К заданию можно прикрепить не больше 5 файлов.",
+            }
+        bot.fsm.set_state(user_id, STATE_EDIT_ATTACHMENT)
+        bot.fsm.update_data(
+            user_id,
+            edit_homework_id=int(item["id"]),
+            attachments_from_card=True,
+        )
+        from vk_bot.keyboards import cancel_keyboard
+
+        await _show(bot, callback, EDIT_ATTACHMENT_PROMPT, cancel_keyboard())
+        return None
 
     if command == "hw:search_cancel":
         bot.fsm.clear(user_id)
-        await _show_list(bot, callback)
+        await _send_menu(bot, callback, MENU_HINT_TEXT)
         return None
 
     homework_id = int(payload.get("id") or 0)
@@ -1024,7 +1186,14 @@ async def handle_callback(bot, callback) -> dict | None:
                 bot,
                 callback,
                 formatting.format_homework_delete_confirm(item),
-                homework_delete_keyboard(homework_id),
+                homework_delete_keyboard(
+                    homework_id,
+                    archive=int(payload.get("archive") or 0),
+                    sort_by=str(payload.get("sort") or "deadline"),
+                    page=int(payload.get("page") or 0),
+                    source=str(payload.get("source") or "list"),
+                    with_context=True,
+                ),
             )
         return None
 
@@ -1043,12 +1212,16 @@ async def handle_callback(bot, callback) -> dict | None:
         await _show_list(
             bot,
             callback,
+            page=int(payload.get("page") or 0),
             include_archived=bool(int(payload.get("archive") or 0)),
             sort_by=str(payload.get("sort") or "deadline"),
         )
         return {"type": "show_snackbar", "text": "Задание удалено"}
 
     if command == "hw:delete_no":
+        if payload.get("source") is not None:
+            await _card_from_payload(bot, callback, payload)
+            return None
         item = await _fetch_editable(bot, callback, homework_id)
         if item is not None:
             await _show_edit(bot, callback, item)
@@ -1076,7 +1249,9 @@ async def handle_state_text(bot, message) -> bool:
         return False
     text = (message.text or "").strip()
     if state == STATE_SEARCH:
-        bot.fsm.clear(user_id)
+        # Состояние снимаем, данные с запросом не чистим: они нужны
+        # карточке, чтобы «Назад» вернул в эти же результаты.
+        bot.fsm.set_state(user_id, None)
         await _send_search_results(bot, message, text)
         return True
     if state == STATE_DRAFT_CLARIFY:
@@ -1157,7 +1332,10 @@ async def handle_state_media(bot, message) -> bool:
     if state == STATE_EDIT_ATTACHMENT:
         data = bot.fsm.get_data(user_id)
         await _add_attachment_to_item(
-            bot, message, int(data.get("edit_homework_id") or 0)
+            bot,
+            message,
+            int(data.get("edit_homework_id") or 0),
+            from_card=bool(data.get("attachments_from_card")),
         )
         return True
     if state in HOMEWORK_STATES:

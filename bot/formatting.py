@@ -20,15 +20,43 @@ from datetime import date, datetime, timedelta
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from bot_shared.labels import (
+    BTN_ACTUAL,
+    BTN_ADD,
+    BTN_ADD_FILE,
     BTN_ADD_LESSON,
+    BTN_ARCHIVE,
     BTN_BACK,
+    BTN_CANCEL,
     BTN_COPY_FROM_GROUP,
     BTN_CREATE_OWN,
+    BTN_DELETE,
+    BTN_EDIT,
+    BTN_FILES,
     BTN_FILL_DAY,
+    BTN_MARK_DONE,
+    BTN_NEW_SEARCH,
+    BTN_OPEN,
     BTN_SCOPE_GROUP,
     BTN_SCOPE_PERSONAL,
+    BTN_SORT,
+    BTN_UNMARK,
+    BTN_YES_DELETE,
 )
 from bot_shared.texts import (
+    EMPTY_ACTUAL_LIST_TEXT,
+    EMPTY_ARCHIVE_LIST_TEXT,
+    EMPTY_FILES_TEXT,
+    HOMEWORK_CARD_HEADER,
+    HOMEWORK_DELETE_CONFIRM_TEXT,
+    HOMEWORK_FILES_HEADER,
+    HOMEWORK_FILES_DELETE_HINT,
+    HOMEWORK_NO_DEADLINE_TEXT,
+    HOMEWORK_NO_SUBJECT_TEXT,
+    HOMEWORK_OVERDUE_TEXT,
+    HOMEWORK_SCOPE_GROUP_TEXT,
+    HOMEWORK_SCOPE_PERSONAL_TEXT,
+    HOMEWORK_STATUS_DONE_TEXT,
+    HOMEWORK_STATUS_PENDING_TEXT,
     SCHEDULE_DAY_FILL_PREVIEW_EMPTY,
     SCHEDULE_DAY_FILL_PREVIEW_TITLE,
     SCHEDULE_DELETE_PAIR_CONFIRM_TEMPLATE,
@@ -49,21 +77,20 @@ from bot_shared.texts import (
     SCHEDULE_WEEK_EVEN_HEADER,
     SCHEDULE_WEEK_EVERY_HEADER,
     SCHEDULE_WEEK_ODD_HEADER,
+    SEARCH_EMPTY_RESULTS_TEXT,
+    format_attachment_line,
 )
 
 # Подпись для заданий без определённого предмета (LLM не смогла его найти).
-NO_SUBJECT_LABEL = "Без предмета"
+NO_SUBJECT_LABEL = HOMEWORK_NO_SUBJECT_TEXT
 EMPTY_LIST_TEXT = "Заданий пока нет."
-# Вариант текста, когда актуальных заданий нет, но архив доступен по кнопке:
-# иначе пользователь прочитал бы «заданий нет», хотя они есть в архиве.
-EMPTY_ACTUAL_LIST_TEXT = "Актуальных заданий нет."
 
 # Пометка просроченного задания: срок уже прошёл, а пользователь его не сдал.
 OVERDUE_MARK = " ⚠️ (просрочено)"
 
-# Переключатель архива и сортировки внизу списка (Шаг 11.2 / 19).
-ARCHIVE_SHOW_BUTTON_TEXT = "📦 Показать архив"
-ARCHIVE_HIDE_BUTTON_TEXT = "📋 Только актуальные"
+# Переключатель архива внизу списка: подписи из раздела 13.1 UX-контракта.
+ARCHIVE_SHOW_BUTTON_TEXT = BTN_ARCHIVE
+ARCHIVE_HIDE_BUTTON_TEXT = BTN_ACTUAL
 ARCHIVE_SHOW_CALLBACK = "list:archive:1"
 ARCHIVE_HIDE_CALLBACK = "list:archive:0"
 
@@ -174,6 +201,18 @@ EDIT_ATTACHMENT_DELETE_CALLBACK_PREFIX = "hw_ed_att_del:"
 EDIT_ATTACHMENT_ADD_CALLBACK_PREFIX = "hw_ed_att_add:"
 EDIT_CANCEL_CALLBACK_PREFIX = "hw_ed_cancel:"
 
+# --- Карточка задания и вложения (Шаг 29.5a) ---
+# Контекст списка в callback: `<archive>:<sort>:<page>:<source>`; source — list
+# или search, чтобы «Назад» вернул в список-источник.
+CARD_CALLBACK_PREFIX = "hw_card:"
+CARD_BACK_CALLBACK_PREFIX = "hw_back:"
+CARD_TOGGLE_CALLBACK_PREFIX = "hw_toggle:"
+FILES_BACK_CALLBACK_PREFIX = "hw_files_back:"
+FILES_DELETE_CALLBACK_PREFIX = "hw_files_del:"
+ADD_START_CALLBACK = "hw_add"
+SEARCH_NEW_CALLBACK = "search:new"
+SEARCH_BACK_CALLBACK = "search:back"
+
 EDIT_MENU_HEADER = "✏️ <b>Изменить задание</b>"
 EDIT_SCOPE_GROUP = "👥 Групповое"
 EDIT_SCOPE_PERSONAL = "🔒 Личное"
@@ -204,9 +243,9 @@ EDIT_NOT_ALLOWED_TEXT = "Нет прав на изменение этого за
 EDIT_STALE_TEXT = "Задание не найдено или недоступно."
 EDIT_SAVED_TEXT = "✅ Задание обновлено"
 EDIT_CANCELLED_TEXT = "Изменения отменены."
-EDIT_DELETE_CONFIRM_HEADER = "🗑 <b>Удалить задание?</b>"
-EDIT_DELETE_CONFIRM_HINT = "Прикреплённые файлы также будут удалены."
-EDIT_DELETE_CONFIRM_BUTTON_TEXT = "🗑 Да, удалить"
+EDIT_DELETE_CONFIRM_HEADER = HOMEWORK_DELETE_CONFIRM_TEXT
+EDIT_DELETE_CONFIRM_HINT = ""
+EDIT_DELETE_CONFIRM_BUTTON_TEXT = BTN_YES_DELETE
 EDIT_DELETE_DONE_TEXT = "✅ Задание удалено"
 EDIT_DEADLINE_MENU_HEADER = "📅 <b>Срок задания</b>"
 EDIT_DEADLINE_SCHEDULE_BUTTON_TEXT = "📆 По расписанию"
@@ -448,75 +487,51 @@ def _group_by_subject(
     return [(subject, groups[subject]) for subject in order]
 
 
-def _toggle_callback(
-    item: dict, archive_context: tuple[bool, str] | None
+def _context_suffix(
+    archive_context: tuple[bool, str] | None,
+    page: int = 0,
+    source: str = "list",
 ) -> str:
-    """Callback отметки выполнения с сохранением контекста списка.
+    """Контекст списка для callback карточки: архив, сортировка, страница."""
+    include_archived, sort_by = archive_context or (False, SORT_BY_DEADLINE)
+    return f"{1 if include_archived else 0}:{sort_by}:{page}:{source}"
 
-    Старый формат `toggle:<id>` означает «актуальные задания» и остаётся
-    рабочим. Суффикс `:<archive>:<sort>` добавляется только для архива:
-    тогда после переключения бот перерисует именно архивный список, а не
-    выбросит пользователя в актуальные задания.
-    """
-    callback = f"toggle:{item['id']}"
-    if archive_context is not None:
-        include_archived, sort_by = archive_context
-        if include_archived:
-            callback += f":{1 if include_archived else 0}:{sort_by}"
-    return callback
+
+def _card_callback(
+    item: dict,
+    archive_context: tuple[bool, str] | None,
+    page: int = 0,
+    source: str = "list",
+) -> str:
+    """Callback открытия карточки с сохранением контекста списка."""
+    suffix = _context_suffix(archive_context, page, source)
+    return f"{CARD_CALLBACK_PREFIX}{item['id']}:{suffix}"
 
 
 def _item_buttons(
     number: int,
     item: dict,
-    completed: bool,
-    attachments_count: int,
     archive_context: tuple[bool, str] | None = None,
+    page: int = 0,
+    source: str = "list",
 ) -> list[list[InlineKeyboardButton]]:
-    """Ряды кнопок одного задания: отметка, файлы и (если можно) правка.
+    """Одна кнопка на задание: строка списка открывает карточку.
 
-    Общий для обоих видов списка (по предметам и по срочности), чтобы нумерация
-    и действия не разъезжались между ними.
-
-    Кнопки `✏️ Изменить` / `🗑 Удалить` появляются ТОЛЬКО когда бэкенд сказал
-    `can_edit=True` (Шаг 23.2): матрица прав живёт на бэкенде, бот её не
-    дублирует. Подделанный callback всё равно проверит право и ответит 403/404.
+    Действия (отметка, файлы, правка, удаление) живут только в карточке —
+    в списке их нет (раздел 7.1 UX-контракта).
     """
     raw_description = item.get("description") or ""
-    marker = "↩️" if completed else "✅"
     # В подписи кнопки HTML не экранируем: Telegram не разбирает разметку в
     # тексте инлайн-кнопок, поэтому «&amp;» показался бы пользователю буквально.
     button_label = _truncate(raw_description, DESCRIPTION_BUTTON_LIMIT)
-    row = [
-        InlineKeyboardButton(
-            text=f"{marker} {number}. {button_label}",
-            callback_data=_toggle_callback(item, archive_context),
-        )
-    ]
-    if attachments_count:
-        # Вторая кнопка в ТОМ ЖЕ ряду: иначе список с вложениями растягивается
-        # вдвое по высоте и кнопки-переключатели соседних заданий разъезжаются.
-        row.append(
+    return [
+        [
             InlineKeyboardButton(
-                text=ATTACHMENT_BUTTON_TEMPLATE.format(count=attachments_count),
-                callback_data=f"{ATTACHMENT_FILES_CALLBACK_PREFIX}{item['id']}",
+                text=f"📋 {number}. {button_label}",
+                callback_data=_card_callback(item, archive_context, page, source),
             )
-        )
-    rows = [row]
-    if item.get("can_edit"):
-        rows.append(
-            [
-                InlineKeyboardButton(
-                    text=EDIT_BUTTON_TEXT,
-                    callback_data=f"{EDIT_CALLBACK_PREFIX}{item['id']}",
-                ),
-                InlineKeyboardButton(
-                    text=DELETE_BUTTON_TEXT,
-                    callback_data=f"{DELETE_CALLBACK_PREFIX}{item['id']}",
-                ),
-            ]
-        )
-    return rows
+        ]
+    ]
 
 
 def _render(
@@ -526,6 +541,8 @@ def _render(
     total: int,
     reference_date: date,
     archive_context: tuple[bool, str] | None = None,
+    page: int = 0,
+    source: str = "list",
 ) -> tuple[str, InlineKeyboardMarkup | None]:
     """Собрать текст и клавиатуру для первых `shown` заданий.
 
@@ -567,13 +584,7 @@ def _render(
                 line += f" {PERSONAL_MARK}"
             lines.append(line)
             rows.extend(
-                _item_buttons(
-                    number,
-                    item,
-                    completed,
-                    attachments_count,
-                    archive_context,
-                )
+                _item_buttons(number, item, archive_context, page, source)
             )
 
     if shown < total:
@@ -591,6 +602,8 @@ def _render_urgent(
     total: int,
     reference_date: date,
     archive_context: tuple[bool, str] | None = None,
+    page: int = 0,
+    source: str = "list",
 ) -> tuple[str, InlineKeyboardMarkup | None]:
     """Список в порядке необходимости (по сроку) + кнопки действий.
 
@@ -629,13 +642,7 @@ def _render_urgent(
             line += f" {PERSONAL_MARK}"
         lines.append(line)
         rows.extend(
-            _item_buttons(
-                number,
-                item,
-                completed,
-                attachments_count,
-                archive_context,
-            )
+            _item_buttons(number, item, archive_context, page, source)
         )
 
     if shown < total:
@@ -683,6 +690,11 @@ def _archive_toggle_row(
     return [InlineKeyboardButton(text=text, callback_data=callback)]
 
 
+def _add_row() -> list[InlineKeyboardButton]:
+    """Primary «➕ Добавить»: открывает существующий ввод свободного текста."""
+    return [InlineKeyboardButton(text=BTN_ADD, callback_data=ADD_START_CALLBACK)]
+
+
 def format_homework_list(
     items: list[dict],
     telegram_user_id: int,
@@ -692,45 +704,54 @@ def format_homework_list(
     show_archive_toggle: bool = False,
     sort_by: str = SORT_BY_SUBJECT,
     show_sort_toggle: bool = False,
+    show_add: bool = False,
+    page: int = 0,
+    source: str = "list",
 ) -> tuple[str, InlineKeyboardMarkup | None]:
-    """Отформатировать список ДЗ: текст (HTML) и клавиатуру отметок.
+    """Отформатировать список ДЗ: текст (HTML) и клавиатуру.
 
-    Возвращает `(text, keyboard)`. Для пустого списка — сообщение об
-    отсутствии заданий и `None` вместо клавиатуры. Если заданий больше
-    `limit`, показываем первые `limit` и подписываем, сколько всего. Если
-    даже урезанный текст не влезает в лимит Telegram (4096), показываем
-    меньше заданий и обновляем подпись «Показаны первые N из M».
+    Каждая строка списка — одна кнопка «📋 N. …», которая открывает карточку
+    задания (`docs/BOT_UX.md`, 7.1). Действий над заданием в списке нет:
+    отметка, файлы, правка и удаление живут в карточке.
+
+    Возвращает `(text, keyboard)`. Для пустого списка — текст пустого
+    состояния; управляющие кнопки (добавить/сортировка/архив) остаются, иначе
+    из пустого архива было бы не выбраться. Если заданий больше `limit`,
+    показываем первые `limit` и подписываем, сколько всего. Если даже урезанный
+    текст не влезает в лимит Telegram (4096), показываем меньше заданий и
+    обновляем подпись «Показаны первые N из M».
 
     `today` — «сегодня» для пометки просрочки: инъектируется, чтобы тест на
     границу не зависел от календаря (как `today` в `crud.list_homework`).
-    `include_archived`/`show_archive_toggle` описывают активный фильтр списка:
-    при `show_archive_toggle=True` внизу клавиатуры появляется кнопка
-    переключения архива, и она остаётся даже на пустом списке — иначе из
-    группы, где все задания старше 7 дней, архив было бы не открыть.
-
-    `sort_by` (Шаг 19) — вид списка: `deadline` (по срочности, дефолт бота) или
-    `subject` (группировка по предметам, прежнее поведение форматтера).
-    `show_sort_toggle=True` добавляет компактную кнопку переключения вида рядом
-    с фильтром архива. По умолчанию выключено: старые вызовы (поиск, тесты)
-    получают прежний контракт.
+    `include_archived`/`show_archive_toggle` описывают активный фильтр списка.
+    `sort_by` — `deadline` (по срочности) или `subject` (по предметам).
+    `show_add` — primary «➕ Добавить» (список заданий, не поиск).
+    `page`/`source` попадают в callback карточки, чтобы «Назад» вернул в тот же
+    список: страницу, сортировку, фильтр архива и источник (`list`/`search`).
     """
     reference_date = today or date.today()
     render = _render_urgent if sort_by == SORT_BY_DEADLINE else _render
 
-    if not items:
-        if not show_archive_toggle:
-            return EMPTY_LIST_TEXT, None
-        # Архив показан, но и он пуст — «Заданий пока нет» честнее.
-        text = EMPTY_LIST_TEXT if include_archived else EMPTY_ACTUAL_LIST_TEXT
-        rows = []
+    def control_rows() -> list[list[InlineKeyboardButton]]:
+        rows: list[list[InlineKeyboardButton]] = []
+        if show_add:
+            rows.append(_add_row())
         if show_sort_toggle:
             rows.append(_sort_toggle_row(sort_by, include_archived))
-        rows.append(
-            _archive_toggle_row(
-                include_archived, sort_by if show_sort_toggle else None
+        if show_archive_toggle:
+            rows.append(
+                _archive_toggle_row(
+                    include_archived, sort_by if show_sort_toggle else None
+                )
             )
-        )
-        return text, InlineKeyboardMarkup(inline_keyboard=rows)
+        return rows
+
+    if not items:
+        if not (show_archive_toggle or show_add):
+            return EMPTY_LIST_TEXT, None
+        # Архив показан, но и он пуст — говорим об этом отдельным текстом.
+        text = EMPTY_ARCHIVE_LIST_TEXT if include_archived else EMPTY_ACTUAL_LIST_TEXT
+        return text, InlineKeyboardMarkup(inline_keyboard=control_rows())
 
     total = len(items)
     shown = max(1, min(total, limit))
@@ -742,21 +763,16 @@ def format_homework_list(
             total,
             reference_date,
             archive_context=(include_archived, sort_by),
+            page=page,
+            source=source,
         )
         if len(text) <= TEXT_LIMIT or shown <= 1:
             break
         shown -= 1
 
-    if show_archive_toggle or show_sort_toggle:
-        rows = list(keyboard.inline_keyboard) if keyboard is not None else []
-        if show_sort_toggle:
-            rows.append(_sort_toggle_row(sort_by, include_archived))
-        if show_archive_toggle:
-            rows.append(
-                _archive_toggle_row(
-                    include_archived, sort_by if show_sort_toggle else None
-                )
-            )
+    rows = control_rows()
+    if rows:
+        rows = list(keyboard.inline_keyboard) + rows if keyboard is not None else rows
         keyboard = InlineKeyboardMarkup(inline_keyboard=rows)
 
     return text, keyboard
@@ -769,14 +785,23 @@ def format_search_results(
     limit: int = 20,
     today: date | None = None,
 ) -> tuple[str, InlineKeyboardMarkup | None]:
-    """Собрать результаты поиска по заданиям: заголовок с запросом + список.
+    """Собрать результаты поиска: заголовок с запросом + тот же список.
 
-    Тело списка рисует `format_homework_list`, чтобы кнопки отметки выполнения
-    и нумерация были ровно такими же, как в `/list`. Переключателя архива здесь
-    нет: поиск и так смотрит все задания группы, включая архивные.
+    Строки результаты используют общий список (`format_homework_list`), поэтому
+    строка открывает ту же карточку, что и `homework.list` (раздел 8.3).
+    Отдельных «поисковых» действий у заданий нет; внизу — только «🔍 Новый
+    запрос» и «◀️ Назад» в `search.prompt`.
     """
+    navigation = [
+        [
+            InlineKeyboardButton(text=BTN_NEW_SEARCH, callback_data=SEARCH_NEW_CALLBACK),
+            InlineKeyboardButton(text=BTN_BACK, callback_data=SEARCH_BACK_CALLBACK),
+        ]
+    ]
     if not items:
-        return SEARCH_EMPTY_TEMPLATE.format(query=_escape(query)), None
+        return SEARCH_EMPTY_RESULTS_TEXT, InlineKeyboardMarkup(
+            inline_keyboard=navigation
+        )
 
     list_text, keyboard = format_homework_list(
         items,
@@ -784,9 +809,13 @@ def format_search_results(
         limit=limit,
         today=today,
         show_archive_toggle=False,
+        show_add=False,
+        source="search",
     )
+    rows = list(keyboard.inline_keyboard) if keyboard is not None else []
+    rows.extend(navigation)
     header = f"🔍 <b>Найдено по запросу «{_escape(query)}»:</b>\n\n"
-    return header + list_text, keyboard
+    return header + list_text, InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def format_homework_draft(
@@ -981,88 +1010,228 @@ def _attachment_label(attachment: dict, number: int) -> str:
 
 def format_homework_attachments_screen(
     item: dict,
+    *,
+    back_callback: str | None = None,
+    delete_callback_prefix: str = EDIT_ATTACHMENT_DELETE_CALLBACK_PREFIX,
+    can_edit: bool | None = None,
 ) -> tuple[str, InlineKeyboardMarkup]:
-    """Экран управления вложениями: список файлов и кнопки удаления/добавления.
+    """Экран вложений: список файлов и кнопки удаления/добавления.
 
-    `callback_data` несёт и id задания, и id вложения: удалять можно только
-    файл ИМЕННО этого задания, а после удаления экран перерисовывается тем же
-    обработчиком.
+    `back_callback` — куда вернуть «◀️ Назад»: по умолчанию в меню правки
+    (прежний edit-flow), из карточки передаётся callback карточки.
+    `delete_callback_prefix` позволяет использовать отдельный набор callback
+    для карточки, не ломая старые `hw_ed_att_del:*`.
     """
     homework_id = item["id"]
     attachments = list(item.get("attachments") or [])
+    editable = item.get("can_edit", False) if can_edit is None else can_edit
     lines = [
-        EDIT_ATTACHMENTS_HEADER_TEMPLATE.format(
-            count=len(attachments), limit=MAX_HOMEWORK_ATTACHMENTS
-        )
+        f"<b>{HOMEWORK_FILES_HEADER}</b>",
+        f"Файлов: {len(attachments)}/{MAX_HOMEWORK_ATTACHMENTS}",
     ]
     if not attachments:
-        lines.append(EDIT_ATTACHMENTS_EMPTY_TEXT)
+        lines.append(EMPTY_FILES_TEXT)
+    else:
+        lines.extend(
+            _escape(format_attachment_line(number, attachment))
+            for number, attachment in enumerate(attachments, start=1)
+        )
+        if editable:
+            lines.append("")
+            lines.append(HOMEWORK_FILES_DELETE_HINT)
 
     rows: list[list[InlineKeyboardButton]] = []
-    for number, attachment in enumerate(attachments, start=1):
-        label = _attachment_label(attachment, number)
-        rows.append(
-            [
-                InlineKeyboardButton(
-                    text=EDIT_ATTACHMENT_DELETE_BUTTON_TEMPLATE.format(
-                        name=_truncate(label, EDIT_ATTACHMENT_BUTTON_NAME_LIMIT)
-                    ),
-                    callback_data=(
-                        f"{EDIT_ATTACHMENT_DELETE_CALLBACK_PREFIX}"
-                        f"{homework_id}:{attachment['id']}"
-                    ),
-                )
-            ]
-        )
+    if editable:
+        delete_buttons = [
+            InlineKeyboardButton(
+                text=EDIT_ATTACHMENT_DELETE_BUTTON_TEMPLATE.format(
+                    name=_truncate(
+                        _attachment_label(attachment, number),
+                        EDIT_ATTACHMENT_BUTTON_NAME_LIMIT,
+                    )
+                ),
+                callback_data=(
+                    f"{delete_callback_prefix}{homework_id}:{attachment['id']}"
+                ),
+            )
+            for number, attachment in enumerate(attachments, start=1)
+        ]
+        # По два файла в ряд: экран не разрастается в длинную лесенку.
+        for index in range(0, len(delete_buttons), 2):
+            rows.append(delete_buttons[index : index + 2])
 
-    if len(attachments) < MAX_HOMEWORK_ATTACHMENTS:
-        rows.append(
-            [
-                InlineKeyboardButton(
-                    text=EDIT_ATTACHMENT_ADD_BUTTON_TEXT,
-                    callback_data=(
-                        f"{EDIT_ATTACHMENT_ADD_CALLBACK_PREFIX}{homework_id}"
-                    ),
-                )
-            ]
-        )
+        if len(attachments) < MAX_HOMEWORK_ATTACHMENTS:
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        text=BTN_ADD_FILE,
+                        callback_data=(
+                            f"{EDIT_ATTACHMENT_ADD_CALLBACK_PREFIX}{homework_id}"
+                        ),
+                    )
+                ]
+            )
     rows.append(
         [
             InlineKeyboardButton(
-                text=EDIT_BACK_BUTTON_TEXT,
-                callback_data=f"{EDIT_CALLBACK_PREFIX}{homework_id}",
+                text=BTN_BACK,
+                callback_data=back_callback or f"{EDIT_CALLBACK_PREFIX}{homework_id}",
             )
         ]
     )
     return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
 
 
+def format_homework_card(
+    item: dict,
+    telegram_user_id: int,
+    today: date | None = None,
+    *,
+    archive: bool = False,
+    sort_by: str = SORT_BY_DEADLINE,
+    page: int = 0,
+    source: str = "list",
+) -> tuple[str, InlineKeyboardMarkup]:
+    """Общая карточка задания: поля + действия, одинаковые с VK.
+
+    Контекст (`archive`, `sort_by`, `page`, `source`) кладётся в callback
+    действий, чтобы «Назад» и переключение статуса вернули пользователя в тот
+    же список — с тем же фильтром, сортировкой и страницей (раздел 7.2).
+    """
+    reference_date = today or date.today()
+    subject = item.get("subject")
+    description = item.get("description") or ""
+    deadline_date = _deadline_as_date(item.get("deadline"))
+    if deadline_date is None:
+        deadline_text = HOMEWORK_NO_DEADLINE_TEXT
+    else:
+        deadline_text = _format_deadline_with_year(deadline_date)
+        if item.get("deadline_from_schedule"):
+            deadline_text += DRAFT_DEADLINE_FROM_SCHEDULE_SUFFIX
+        if (
+            not _item_completed(item, telegram_user_id)
+            and deadline_date < reference_date
+        ):
+            deadline_text += HOMEWORK_OVERDUE_TEXT
+
+    completed = _item_completed(item, telegram_user_id)
+    attachments = list(item.get("attachments") or [])
+    scope_text = (
+        HOMEWORK_SCOPE_PERSONAL_TEXT
+        if item.get("is_personal")
+        else HOMEWORK_SCOPE_GROUP_TEXT
+    )
+    lines = [
+        f"<b>{HOMEWORK_CARD_HEADER}</b>",
+        f"Предмет: {_escape(subject) if subject else HOMEWORK_NO_SUBJECT_TEXT}",
+        f"Описание: {_escape(description)}",
+        f"Срок: {_escape(deadline_text)}",
+        f"Область: {scope_text}",
+        f"Статус: {HOMEWORK_STATUS_DONE_TEXT if completed else HOMEWORK_STATUS_PENDING_TEXT}",
+        f"Вложения: {len(attachments)}/{MAX_HOMEWORK_ATTACHMENTS}",
+    ]
+    if attachments:
+        lines.append("")
+        lines.append(f"Вложения ({len(attachments)}):")
+        lines.extend(
+            _escape(format_attachment_line(number, attachment))
+            for number, attachment in enumerate(attachments, start=1)
+        )
+
+    homework_id = item["id"]
+    context = _context_suffix(
+        (archive, sort_by), page=page, source=source
+    )
+    rows = [
+        [
+            InlineKeyboardButton(
+                text=BTN_UNMARK if completed else BTN_MARK_DONE,
+                callback_data=f"{CARD_TOGGLE_CALLBACK_PREFIX}{homework_id}:{context}",
+            )
+        ]
+    ]
+    editable = bool(item.get("can_edit"))
+    secondary = [
+        InlineKeyboardButton(
+            text=BTN_FILES,
+            callback_data=f"{ATTACHMENT_FILES_CALLBACK_PREFIX}{homework_id}:{context}",
+        )
+    ]
+    if editable:
+        secondary.append(
+            InlineKeyboardButton(
+                text=BTN_EDIT,
+                callback_data=f"{EDIT_CALLBACK_PREFIX}{homework_id}",
+            )
+        )
+    rows.append(secondary)
+
+    trailing = []
+    if editable:
+        trailing.append(
+            InlineKeyboardButton(
+                text=BTN_DELETE,
+                callback_data=f"{DELETE_CALLBACK_PREFIX}{homework_id}:{context}",
+            )
+        )
+    trailing.append(
+        InlineKeyboardButton(
+            text=BTN_BACK,
+            callback_data=f"{CARD_BACK_CALLBACK_PREFIX}{context}",
+        )
+    )
+    rows.append(trailing)
+
+    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def _item_completed(item: dict, telegram_user_id: int) -> bool:
+    """Статус задания для пользователя: флаг `completed` важнее списка."""
+    completed = item.get("completed")
+    if isinstance(completed, bool):
+        return completed
+    return telegram_user_id in (item.get("completed_by") or [])
+
+
+def _format_deadline_with_year(value: date) -> str:
+    """Срок в карточке: день.месяц.год (в списке достаточно дня и месяца)."""
+    return value.strftime("%d.%m.%Y")
+
+
 def format_homework_delete_confirm(
     item: dict,
+    context: str = "",
 ) -> tuple[str, InlineKeyboardMarkup]:
     """Подтверждение удаления: описание задания и две кнопки.
 
-    Удаление необратимо (файлы уходят с диска), поэтому спрашиваем отдельным
-    экраном, а не удаляем по первому тапу.
+    `context` — хвост `<archive>:<sort>:<page>:<source>`; по нему «Отмена»
+    возвращает в карточку из того же списка. Без контекста (старый edit-flow)
+    отмена ведёт обратно в меню правки.
     """
     description = item.get("description") or ""
     lines = [
         EDIT_DELETE_CONFIRM_HEADER,
         f"«{_escape(_truncate(description, DESCRIPTION_TEXT_LIMIT))}»",
-        EDIT_DELETE_CONFIRM_HINT,
     ]
+    if EDIT_DELETE_CONFIRM_HINT:
+        lines.append(EDIT_DELETE_CONFIRM_HINT)
     homework_id = item["id"]
+    suffix = f":{context}" if context else ""
     rows = [
         [
             InlineKeyboardButton(
                 text=EDIT_DELETE_CONFIRM_BUTTON_TEXT,
-                callback_data=f"{DELETE_CONFIRM_CALLBACK_PREFIX}{homework_id}",
+                callback_data=(
+                    f"{DELETE_CONFIRM_CALLBACK_PREFIX}{homework_id}{suffix}"
+                ),
             )
         ],
         [
             InlineKeyboardButton(
-                text=EDIT_CANCEL_BUTTON_TEXT,
-                callback_data=f"{DELETE_CANCEL_CALLBACK_PREFIX}{homework_id}",
+                text=BTN_CANCEL,
+                callback_data=(
+                    f"{DELETE_CANCEL_CALLBACK_PREFIX}{homework_id}{suffix}"
+                ),
             )
         ],
     ]

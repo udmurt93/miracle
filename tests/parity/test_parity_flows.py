@@ -309,12 +309,21 @@ async def test_homework_list_text_identical(tg, vk, backend):
 
 
 @pytest.mark.anyio
-async def test_homework_list_exposes_toggle_inline(tg, vk, backend):
+async def test_homework_list_rows_open_card(tg, vk, backend):
+    """Строка списка ведёт в карточку; действий над заданием в списке нет."""
     tg_list = _last(await tg.message("/list"))
     vk_list = _last(await vk.message("/list"))
 
-    assert "homework.toggle" in tg_list.actions
-    assert "homework.toggle" in vk_list.actions
+    assert ActionID.HOMEWORK_OPEN in tg_list.actions
+    assert ActionID.HOMEWORK_OPEN in vk_list.actions
+    not_in_list = {
+        ActionID.HOMEWORK_TOGGLE,
+        ActionID.HOMEWORK_FILES,
+        ActionID.HOMEWORK_EDIT_START,
+        ActionID.HOMEWORK_DELETE_START,
+    }
+    assert not (not_in_list & tg_list.actions)
+    assert not (not_in_list & vk_list.actions)
 
 
 @pytest.mark.anyio
@@ -364,7 +373,9 @@ async def test_homework_sort_toggle_identical(tg, vk, backend):
 
 @pytest.mark.anyio
 async def test_homework_toggle_from_list_identical(tg, vk, backend):
+    """Старые callback'и отметки в списке остаются рабочими алиасами."""
     tg_list = _last(await tg.callback("toggle:5"))
+    backend.reset_items()
     vk_list = _last(
         await vk.callback(
             "hw:toggle", id=5, view="list", archive=0, sort="deadline", page=0
@@ -372,54 +383,124 @@ async def test_homework_toggle_from_list_identical(tg, vk, backend):
     )
 
     assert tg_list.lines == vk_list.lines
-    assert "homework.toggle" in vk_list.actions
+    # Отметка сохраняется, но действие в списке больше не показывается.
+    assert "✅" in tg_list.text
+    assert ActionID.HOMEWORK_TOGGLE not in tg_list.actions
+    assert ActionID.HOMEWORK_TOGGLE not in vk_list.actions
 
 
 # --- 6. Карточка ДЗ ---------------------------------------------------------
 
 
 @pytest.mark.anyio
+async def test_homework_list_to_card_and_back_identical(tg, vk, backend):
+    """Список → карточка → назад возвращает в тот же список."""
+    tg_card = _last(await tg.callback("hw_card:5:1:subject:0:list"))
+    vk_card = _last(
+        await vk.callback(
+            "hw:card", id=5, archive=1, sort="subject", page=0, source="list"
+        )
+    )
+
+    assert tg_card.lines == vk_card.lines
+    assert tg_card.actions == vk_card.actions
+    assert DONE_ITEM_ACTIONS <= vk_card.actions
+
+    tg_back = _last(await tg.callback("hw_back:1:subject:0:list"))
+    vk_back = _last(
+        await vk.callback(
+            "hw:back", archive=1, sort="subject", page=0, source="list"
+        )
+    )
+
+    assert tg_back.lines == vk_back.lines
+    assert (
+        ActionID.HOMEWORK_ARCHIVE_TOGGLE in tg_back.actions
+        and ActionID.HOMEWORK_ARCHIVE_TOGGLE in vk_back.actions
+    )
+    assert (
+        ActionID.HOMEWORK_SORT_TOGGLE in tg_back.actions
+        and ActionID.HOMEWORK_SORT_TOGGLE in vk_back.actions
+    )
+
+
+@pytest.mark.anyio
+async def test_homework_card_toggle_identical(tg, vk, backend):
+    tg_card = _last(
+        await tg.callback("hw_toggle:5:0:deadline:0:list")
+    )
+    backend.reset_items()
+    vk_card = _last(
+        await vk.callback(
+            "hw:toggle",
+            id=5,
+            view="card",
+            archive=0,
+            sort="deadline",
+            page=0,
+            source="list",
+        )
+    )
+
+    assert tg_card.lines == vk_card.lines
+    assert "homework.toggle" in tg_card.actions
+    assert "homework.toggle" in vk_card.actions
+
+
+@pytest.mark.anyio
+async def test_homework_files_screen_identical(tg, vk, backend):
+    tg_files = _last(await tg.callback("files:5:0:deadline:0:list"))
+    vk_files = _last(
+        await vk.callback(
+            "hw:files", id=5, archive=0, sort="deadline", page=0, source="list"
+        )
+    )
+
+    assert tg_files.lines == vk_files.lines
+    assert ActionID.HOMEWORK_FILES_ADD in tg_files.actions
+    assert ActionID.HOMEWORK_FILES_ADD in vk_files.actions
+    assert ActionID.NAV_BACK in tg_files.actions
+    assert ActionID.NAV_BACK in vk_files.actions
+
+
+@pytest.mark.anyio
 async def test_homework_item_exposes_same_actions(tg, vk, backend):
-    tg_list = _last(await tg.message("/list"))
+    tg_card = _last(await tg.callback("hw_card:5:0:deadline:0:list"))
     vk_card = _last(await vk.callback("hw:card", id=5))
 
-    for screen in (tg_list, vk_card):
+    for screen in (tg_card, vk_card):
         contains(screen, "математика", "параграф 12, задачи 3-5")
 
-    assert DONE_ITEM_ACTIONS <= tg_list.actions
+    assert DONE_ITEM_ACTIONS <= tg_card.actions
     assert DONE_ITEM_ACTIONS <= vk_card.actions
 
 
 @pytest.mark.anyio
-async def test_homework_item_card_is_vk_only_addition(tg, vk, backend):
-    """Отдельная карточка — разрешённое platform-only дополнение VK.
-
-    TG правит/удаляет задание из меню правки, VK держит для этого карточку.
-    Факты и действия карточки те же; вход в неё есть только в VK-списке.
-    """
+async def test_homework_card_is_shared_between_bots(tg, vk, backend):
+    """Карточка больше не VK-only: вход в неё есть в списках обоих ботов."""
     tg_list = _last(await tg.message("/list"))
     vk_list = _last(await vk.message("/list"))
+    tg_card = _last(await tg.callback("hw_card:5:0:deadline:0:list"))
     vk_card = _last(await vk.callback("hw:card", id=5))
 
-    contains(vk_card, "математика", "параграф 12, задачи 3-5")
-    assert DONE_ITEM_ACTIONS <= vk_card.actions
+    contains(tg_card, "математика", "параграф 12, задачи 3-5")
+    assert tg_card.lines == vk_card.lines
+    assert "homework.open" in tg_list.actions
     assert "homework.open" in vk_list.actions
-    assert "homework.open" not in tg_list.actions
 
 
 @pytest.mark.anyio
 async def test_homework_add_is_free_text_only(tg, vk, backend):
-    """Добавление ДЗ — только свободным текстом, как в TG (Шаг 28.8).
-
-    Кнопки `homework.add` нет ни в одном боте, а старый callback ручного
-    визарда VK ничего не открывает.
-    """
+    """Добавление ДЗ — свободным текстом: кнопка ведёт в существующий flow."""
     tg_list = _last(await tg.message("/list"))
     vk_list = _last(await vk.message("/list"))
 
-    assert ActionID.HOMEWORK_ADD_START not in tg_list.actions
-    assert ActionID.HOMEWORK_ADD_START not in vk_list.actions
-    assert await vk.callback("add:start") == []
+    assert ActionID.HOMEWORK_ADD_START in tg_list.actions
+    assert ActionID.HOMEWORK_ADD_START in vk_list.actions
+
+    tg_prompt = _last(await tg.callback("hw_add"))
+    vk_prompt = _last(await vk.callback("hw:add"))
+    assert tg_prompt.lines == vk_prompt.lines
 
     text = "Математика: параграф 12, задачи 3-5"
     tg_draft = _last(await tg.message(text))
@@ -445,11 +526,48 @@ async def test_homework_edit_menu_identical(tg, vk, backend):
 
 @pytest.mark.anyio
 async def test_homework_delete_confirm_identical(tg, vk, backend):
-    tg_confirm = _last(await tg.callback("hw_del:5"))
-    vk_confirm = _last(await vk.callback("hw:delete", id=5))
+    tg_confirm = _last(await tg.callback("hw_del:5:0:deadline:0:list"))
+    vk_confirm = _last(
+        await vk.callback(
+            "hw:delete", id=5, archive=0, sort="deadline", page=0, source="list"
+        )
+    )
 
     assert tg_confirm.lines == vk_confirm.lines
     assert tg_confirm.actions == vk_confirm.actions
+    contains(tg_confirm, "удалить задание", "нельзя отменить")
+
+
+@pytest.mark.anyio
+async def test_homework_delete_cancel_returns_to_card(tg, vk, backend):
+    tg_card = _last(await tg.callback("hw_del_cancel:5:0:deadline:0:list"))
+    vk_card = _last(
+        await vk.callback(
+            "hw:delete_no", id=5, archive=0, sort="deadline", page=0, source="list"
+        )
+    )
+
+    assert tg_card.lines == vk_card.lines
+    assert DONE_ITEM_ACTIONS <= vk_card.actions
+
+
+@pytest.mark.anyio
+async def test_homework_empty_states_identical(tg, vk, backend):
+    backend.items = []
+
+    tg_empty = _last(await tg.message("/list"))
+    vk_empty = _last(await vk.message("/list"))
+    assert tg_empty.lines == vk_empty.lines
+    contains(tg_empty, "актуальных заданий нет", "добавьте первое")
+    assert ActionID.HOMEWORK_ADD_START in tg_empty.actions
+    assert ActionID.HOMEWORK_ADD_START in vk_empty.actions
+
+    tg_archive = _last(await tg.callback("list:archive:1:deadline"))
+    vk_archive = _last(
+        await vk.callback("hw:archive", archive=1, sort="deadline", page=0)
+    )
+    assert tg_archive.lines == vk_archive.lines
+    contains(tg_archive, "в архиве пусто")
 
 
 # --- 7. Расписание: просмотр ------------------------------------------------
@@ -1254,12 +1372,51 @@ async def test_search_screen_text_identical(tg, vk, backend):
 
 @pytest.mark.anyio
 async def test_search_uses_list_actions(tg, vk, backend):
+    """Результаты поиска — тот же список: строка открывает карточку."""
     tg_screen = _last(await tg.message("/search пара"))
     vk_screen = _last(await vk.message("/search пара"))
 
-    assert "homework.toggle" in tg_screen.actions
-    assert "homework.toggle" in vk_screen.actions
-    assert "homework.open" in vk_screen.actions
+    assert ActionID.HOMEWORK_OPEN in tg_screen.actions
+    assert ActionID.HOMEWORK_OPEN in vk_screen.actions
+    assert ActionID.SEARCH_NEW in tg_screen.actions
+    assert ActionID.SEARCH_NEW in vk_screen.actions
+    assert ActionID.HOMEWORK_ARCHIVE_TOGGLE not in tg_screen.actions
+    assert ActionID.HOMEWORK_ARCHIVE_TOGGLE not in vk_screen.actions
+
+
+@pytest.mark.anyio
+async def test_search_results_card_and_back_identical(tg, vk, backend):
+    await tg.message("/search пара")
+    await vk.message("/search пара")
+
+    tg_card = _last(await tg.callback("hw_card:5:0:subject:0:search"))
+    vk_card = _last(
+        await vk.callback(
+            "hw:card", id=5, archive=0, sort="subject", page=0, source="search"
+        )
+    )
+    assert tg_card.lines == vk_card.lines
+
+    tg_back = _last(await tg.callback("hw_back:0:subject:0:search"))
+    vk_back = _last(
+        await vk.callback(
+            "hw:back", archive=0, sort="subject", page=0, source="search"
+        )
+    )
+    assert tg_back.lines == vk_back.lines
+    assert ActionID.SEARCH_NEW in tg_back.actions
+    assert ActionID.SEARCH_NEW in vk_back.actions
+
+
+@pytest.mark.anyio
+async def test_search_empty_state_identical(tg, vk, backend):
+    tg_screen = _last(await tg.message("/search ничего-нет"))
+    vk_screen = _last(await vk.message("/search ничего-нет"))
+
+    assert tg_screen.lines == vk_screen.lines
+    contains(tg_screen, "ничего не найдено", "другие слова")
+    assert ActionID.SEARCH_NEW in tg_screen.actions
+    assert ActionID.SEARCH_NEW in vk_screen.actions
 
 
 # --- 9. Ошибка API ----------------------------------------------------------
