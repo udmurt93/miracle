@@ -77,3 +77,14 @@ class SubjectMatchCandidate(BaseModel):
 
 class SubjectMatchResult(BaseModel):
     matches: list[SubjectMatchCandidate] = []
+
+
+class HomeworkSearchRanking(BaseModel):
+    """Переранжирование результатов поиска: только id кандидатов (Шаг 29.7).
+
+    ordered_ids — id кандидатов, которые реально подходят запросу по смыслу,
+    в порядке убывания релевантности. Пустой список — ничего не подошло.
+    id вне списка кандидатов, дубли и выдуманные id отбрасываются кодом.
+    """
+
+    ordered_ids: list[int] = []

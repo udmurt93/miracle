@@ -24,10 +24,12 @@ from backend.app.llm.parser import (
     parse_schedule_image,
     parse_schedule_sources,
     parse_schedule_text,
+    rerank_homework_search,
 )
 from backend.app.llm.schemas import (
     DuplicateCheckResult,
     HomeworkEditPatch,
+    HomeworkSearchRanking,
     ParsedHomework,
     ParsedSchedule,
     ParsedScheduleSlot,
@@ -1951,6 +1953,93 @@ def test_match_homework_subjects_drops_hallucinations() -> None:
     # Галлюцинированный предмет не перетёр верное совпадение, чужой id
     # и matched_subject=None в словарь не попали.
     assert result == {1: "Математический анализ"}
+
+
+# --- Шаг 29.7: семантический поиск (LLM rerank) ---------------------------
+
+
+def test_rerank_homework_search_empty_inputs_skip_llm() -> None:
+    """Пустой запрос или пустые кандидаты — [] без вызова LLM."""
+
+    class _ExplodingClient:
+        @property
+        def models(self):
+            raise AssertionError("LLM must not be called for empty rerank inputs")
+
+    candidates = [{"id": 1, "subject": "История", "description": "параграф 12"}]
+    assert rerank_homework_search("", candidates, client=_ExplodingClient()) == []
+    assert rerank_homework_search("   ", candidates, client=_ExplodingClient()) == []
+    assert rerank_homework_search("параграф", [], client=_ExplodingClient()) == []
+
+
+def test_rerank_homework_search_returns_ids_in_model_order() -> None:
+    client = _FakeClient(json.dumps({"ordered_ids": [3, 1]}))
+    candidates = [
+        {"id": 1, "subject": "История", "description": "Параграф 12"},
+        {"id": 2, "subject": "Литература", "description": "Сочинение по картине"},
+        {"id": 3, "subject": "История", "description": "Параграф 13"},
+    ]
+
+    result = rerank_homework_search("история параграфы", candidates, client=client)
+
+    assert result == [3, 1]
+    call = client.models.calls[0]
+    assert call["contents"] == "история параграфы"
+    config = call["config"]
+    assert config.response_schema is HomeworkSearchRanking
+    assert "история параграфы" in config.system_instruction
+    assert "id=1" in config.system_instruction
+    assert "id=2" in config.system_instruction
+    assert "id=3" in config.system_instruction
+    assert "Не придумывай id" in config.system_instruction
+    assert "пустой ordered_ids" in config.system_instruction
+
+
+def test_rerank_homework_search_drops_unknown_and_duplicate_ids() -> None:
+    """Выдуманный id и повтор отбрасываются, порядок модели сохраняется."""
+    client = _FakeClient(json.dumps({"ordered_ids": [1, 999, 1, 2]}))
+    candidates = [
+        {"id": 1, "subject": "История", "description": "параграф 12"},
+        {"id": 2, "subject": "История", "description": "параграф 13"},
+    ]
+
+    assert rerank_homework_search("параграф", candidates, client=client) == [1, 2]
+
+
+def test_rerank_homework_search_only_unknown_ids_is_parsing_error() -> None:
+    """Все id выдуманы — это мусор, а не «ничего не нашлось»."""
+    client = _FakeClient(json.dumps({"ordered_ids": [999]}))
+    candidates = [
+        {"id": 1, "subject": "История", "description": "параграф 12"},
+    ]
+
+    with pytest.raises(LLMParsingError):
+        rerank_homework_search("параграф", candidates, client=client)
+
+
+def test_rerank_homework_search_truncates_long_description() -> None:
+    """Длинное описание обрезается, чтобы не раздувать prompt."""
+    long_text = "а" * 500
+    client = _FakeClient(json.dumps({"ordered_ids": []}))
+    candidates = [{"id": 1, "subject": "История", "description": long_text}]
+
+    assert rerank_homework_search("параграф", candidates, client=client) == []
+
+    prompt = client.models.calls[0]["config"].system_instruction
+    assert "а" * 400 not in prompt
+    assert "а" * 300 + "…" in prompt
+
+
+def test_rerank_homework_search_wraps_transport_error_after_retries() -> None:
+    candidates = [
+        {"id": 1, "subject": "История", "description": "параграф 12"},
+    ]
+    client = _ScriptedClient([httpx.ReadTimeout("timed out")] * 3)
+
+    with pytest.raises(LLMUnavailableError):
+        rerank_homework_search("параграф", candidates, client=client)
+
+    assert len(client.models.calls) == 3
 
 
 def _httpx2_remote_protocol_error():

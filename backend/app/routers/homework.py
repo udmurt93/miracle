@@ -25,6 +25,7 @@ from backend.app.llm.parser import (
     check_duplicate,
     parse_homework_edit,
     parse_homework_text,
+    rerank_homework_search,
 )
 from backend.app.llm.schemas import HomeworkEditPatch, ParsedHomework
 from backend.app.models import Attachment, Group, HomeworkItem, Subject, User
@@ -648,6 +649,77 @@ def list_homework_endpoint(
     ]
 
 
+def _rerank_search_items(
+    items: list[HomeworkItem], query: str
+) -> list[HomeworkItem]:
+    """Переранжировать keyword-кандидатов поиска по смыслу (Шаг 29.7).
+
+    Кандидаты уже отфильтрованы SQL по группе и видимости (групповые + свои
+    личные), поэтому чужие личные задания не уходят в промпт. Модель только
+    переставляет и отбрасывает кандидатов; она не может добавить задание.
+    Любой сбой LLM — не ошибка поиска: возвращаем исходный keyword-порядок.
+    """
+    candidates = [
+        {
+            "id": item.id,
+            "subject": item.subject.name if item.subject is not None else None,
+            "description": item.description or "",
+        }
+        for item in items
+    ]
+    try:
+        ordered_ids = rerank_homework_search(query, candidates)
+    except LLMUnavailableError as exc:
+        logger.warning(
+            "Search rerank fallback: LLM unavailable; query=%r candidates=%d "
+            "reason=%s",
+            query,
+            len(candidates),
+            exc.reason,
+        )
+        return items
+    except LLMParsingError as exc:
+        logger.warning(
+            "Search rerank fallback: unparsable LLM response; query=%r "
+            "candidates=%d reason=%s",
+            query,
+            len(candidates),
+            exc.reason,
+        )
+        return items
+    except Exception as exc:  # LLM-сбой не должен ронять поиск в 5xx
+        logger.warning(
+            "Search rerank fallback: LLM error; query=%r candidates=%d reason=%s",
+            query,
+            len(candidates),
+            f"{type(exc).__name__}: {exc}",
+        )
+        return items
+
+    by_id = {item.id: item for item in items}
+    reranked: list[HomeworkItem] = []
+    seen: set[int] = set()
+    for homework_id in ordered_ids:
+        if homework_id in seen:
+            continue
+        seen.add(homework_id)
+        item = by_id.get(homework_id)
+        if item is not None:
+            reranked.append(item)
+
+    # Пустой ordered_ids — законный ответ «ничего не подходит по смыслу». Если
+    # же модель вернула id, но ни один не относится к кандидатам, это мусор:
+    # показываем keyword-результаты вместо пустого экрана.
+    if not reranked and ordered_ids:
+        logger.warning(
+            "Search rerank fallback: no valid ids from LLM; query=%r candidates=%d",
+            query,
+            len(candidates),
+        )
+        return items
+    return reranked
+
+
 # Статический путь `/search` объявлен ПЕРЕД динамическим `/{homework_id}`:
 # иначе `GET /homework/search` попал бы в динамический роут и вернул бы 422
 # «search не является int». Порядок «от частного к общему» важен, поэтому
@@ -660,13 +732,25 @@ def search_homework_endpoint(
     session: Session = Depends(get_db),
     bearer: BearerIdentity = None,
 ) -> list[HomeworkOut]:
-    """Поиск по предмету и описанию всех заданий группы, включая архивные."""
+    """Поиск по предмету и описанию всех заданий группы, включая архивные.
+
+    Keyword/fuzzy отбирает кандидатов с запасом, LLM переранжирует их по
+    смыслу (Шаг 29.7). Пустой запрос и отсутствие кандидатов — без LLM.
+    """
     if not q.strip():
         raise HTTPException(status_code=400, detail="Search query is empty")
 
     identity = resolve_user_identity(telegram_user_id, vk_user_id, bearer)
     user, group = _resolve_group_for_user(session, identity)
-    items = crud.search_homework(session, group.id, q, user_id=user.id)
+    candidates = crud.search_homework(
+        session,
+        group.id,
+        q,
+        limit=crud.SEARCH_CANDIDATE_LIMIT,
+        user_id=user.id,
+    )
+    items = _rerank_search_items(candidates, q) if candidates else []
+    items = items[: crud.SEARCH_LIMIT]
     deadlines = crud.resolve_homework_deadlines(
         session, group.id, items, user_id=user.id
     )

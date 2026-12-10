@@ -35,6 +35,7 @@ from backend.app.llm.client import get_llm_client
 from backend.app.llm.schemas import (
     DuplicateCheckResult,
     HomeworkEditPatch,
+    HomeworkSearchRanking,
     ParsedHomework,
     ParsedSchedule,
     ParsedScheduleSlot,
@@ -1080,6 +1081,99 @@ def match_homework_subjects(
             continue
         matches[match.homework_id] = exact_name
     return matches
+
+
+# --- Семантический поиск: переранжирование кандидатов (Шаг 29.7) -----------
+
+# Сколько символов описания кандидата отправлять в промпт. Без обрезки 30
+# длинных заданий раздувают prompt, а смысла в хвосте описания обычно нет.
+SEARCH_RERANK_MAX_DESCRIPTION = 300
+
+
+def _format_search_candidates(candidates: list[dict]) -> str:
+    """Кандидаты для промпта: id, предмет и обрезанное описание — по строке."""
+    lines: list[str] = []
+    for candidate in candidates:
+        subject = " ".join((candidate.get("subject") or "").split()) or "(не указан)"
+        description = " ".join((candidate.get("description") or "").split())
+        if len(description) > SEARCH_RERANK_MAX_DESCRIPTION:
+            description = description[:SEARCH_RERANK_MAX_DESCRIPTION].rstrip() + "…"
+        lines.append(
+            f"id={candidate['id']} | предмет={subject} | описание={description!r}"
+        )
+    return "\n".join(lines)
+
+
+def _build_search_rerank_prompt(query: str, candidates: list[dict]) -> str:
+    """Системный промпт семантического переранжирования результатов поиска."""
+    return (
+        "Ты упорядочиваешь уже найденные домашние задания по СМЫСЛОВОЙ "
+        "релевантности запросу пользователя. "
+        f"Запрос пользователя: {query!r}. "
+        "Кандидаты (id, предмет, описание):\n"
+        f"{_format_search_candidates(candidates)}\n"
+        "Верни ordered_ids — ТОЛЬКО id кандидатов, которые действительно "
+        "подходят запросу по смыслу (синонимы, тема, суть задания), в порядке "
+        "убывания релевантности. Случайное совпадение одного слова — не "
+        "повод включать кандидата. Если кандидат не относится к запросу — "
+        "не включай его. Не придумывай id: бери только id из списка выше. "
+        "Не повторяй id дважды. Если ни один кандидат не подходит — верни "
+        "пустой ordered_ids."
+    )
+
+
+def rerank_homework_search(
+    query: str,
+    candidates: list[dict],
+    *,
+    client: genai.Client | None = None,
+    model: str | None = None,
+) -> list[int]:
+    """Переранжировать keyword/fuzzy-кандидатов поиска по смыслу через LLM.
+
+    candidates — список {"id": int, "subject": str | None, "description": str}
+    (уже отфильтрованный по видимости: чужие личные задания сюда не попадают).
+    Возвращает id подходящих кандидатов в порядке убывания релевантности;
+    пустой список — ничего не подошло.
+
+    Один вызов модели. Ответ проверяется кодом: выдуманные id, дубли и id вне
+    candidates отбрасываются, порядок модели сохраняется. Если модель вернула
+    непустой список, но в нём нет ни одного валидного id, — LLMParsingError
+    (роутер откатывается на keyword-порядок). Пустой запрос или пустые
+    кандидаты — [] без вызова LLM.
+    """
+    if not query.strip() or not candidates:
+        return []
+
+    if client is None:
+        client = get_llm_client()
+
+    result = _call_llm_and_parse(
+        client,
+        contents=query,
+        system_instruction=_build_search_rerank_prompt(query, candidates),
+        response_schema=HomeworkSearchRanking,
+        model=model,
+    )
+
+    known_ids = {candidate["id"] for candidate in candidates}
+    ordered: list[int] = []
+    seen: set[int] = set()
+    for homework_id in result.ordered_ids:
+        if homework_id not in known_ids or homework_id in seen:
+            continue
+        seen.add(homework_id)
+        ordered.append(homework_id)
+
+    # Модель вернула только выдуманные id — это мусор, а не «ничего не нашлось»:
+    # роутер по этому сигналу откатывается на keyword-порядок. Пустой ответ
+    # модели сюда не попадает и остаётся законным «ничего не подходит».
+    if not ordered and result.ordered_ids:
+        raise LLMParsingError(
+            raw_response=str(result.ordered_ids),
+            reason="LLM returned only unknown homework ids",
+        )
+    return ordered
 
 
 # --- Расписание: текст, таблицы, изображения -------------------------------

@@ -32,11 +32,18 @@ PARSED = ParsedHomework(
 
 @pytest.fixture(autouse=True)
 def _no_real_llm(monkeypatch):
-    """По умолчанию замокать проверку дубликатов: без этого запрос уходит в сеть.
+    """По умолчанию замокать вызовы LLM: без этого запрос уходит в сеть.
 
-    Тесты, которым нужен конкретный результат, переопределяют мок сами.
+    Дубликаты — «не дубликат», переранжирование поиска (Шаг 29.7) — исходный
+    keyword-порядок (как при недоступной LLM). Тесты, которым нужен конкретный
+    результат, переопределяют моки сами.
     """
     monkeypatch.setattr(homework_router, "check_duplicate", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        homework_router,
+        "rerank_homework_search",
+        lambda query, candidates, **kwargs: [c["id"] for c in candidates],
+    )
 
 
 @pytest.fixture
@@ -850,6 +857,181 @@ def test_search_unknown_user_returns_404(client) -> None:
         "/homework/search", params={"telegram_user_id": 123456, "q": "параграф"}
     )
     assert response.status_code == 404
+
+
+# --- семантический поиск: LLM rerank (Шаг 29.7) ---
+
+
+def _search_ids(
+    client: TestClient, query: str, telegram_user_id: int = OWNER_TG_ID
+) -> list[int]:
+    response = client.get(
+        "/homework/search",
+        params={"telegram_user_id": telegram_user_id, "q": query},
+    )
+    assert response.status_code == 200, response.text
+    return [item["id"] for item in response.json()]
+
+
+def test_search_llm_rerank_changes_order(owner_client, monkeypatch) -> None:
+    first = _confirm_item(owner_client, "История", "Параграф 12", None)
+    second = _confirm_item(owner_client, "История", "Параграф 13", None)
+    keyword_order = _search_ids(owner_client, "параграф")
+    assert set(keyword_order) == {first["id"], second["id"]}
+
+    monkeypatch.setattr(
+        homework_router,
+        "rerank_homework_search",
+        lambda query, candidates, **kwargs: [second["id"], first["id"]],
+    )
+
+    assert _search_ids(owner_client, "параграф") == [second["id"], first["id"]]
+
+
+def test_search_llm_rerank_drops_irrelevant_candidates(
+    owner_client, monkeypatch
+) -> None:
+    relevant = _confirm_item(owner_client, "История", "Параграф 12", None)
+    _confirm_item(owner_client, "История", "Параграф про восстание", None)
+
+    monkeypatch.setattr(
+        homework_router,
+        "rerank_homework_search",
+        lambda query, candidates, **kwargs: [relevant["id"]],
+    )
+
+    assert _search_ids(owner_client, "параграф") == [relevant["id"]]
+
+
+def test_search_llm_empty_result_returns_nothing(owner_client, monkeypatch) -> None:
+    _confirm_item(owner_client, "История", "Параграф 12", None)
+    monkeypatch.setattr(
+        homework_router,
+        "rerank_homework_search",
+        lambda query, candidates, **kwargs: [],
+    )
+
+    assert _search_ids(owner_client, "параграф") == []
+
+
+def test_search_llm_invalid_ids_fall_back_to_keyword_order(
+    owner_client, monkeypatch
+) -> None:
+    first = _confirm_item(owner_client, "История", "Параграф 12", None)
+    second = _confirm_item(owner_client, "История", "Параграф 13", None)
+    keyword_order = _search_ids(owner_client, "параграф")
+    assert set(keyword_order) == {first["id"], second["id"]}
+
+    monkeypatch.setattr(
+        homework_router,
+        "rerank_homework_search",
+        lambda query, candidates, **kwargs: [999999],
+    )
+
+    assert _search_ids(owner_client, "параграф") == keyword_order
+
+
+@pytest.mark.parametrize(
+    "error",
+    [
+        LLMUnavailableError("Gemini API error 503 UNAVAILABLE"),
+        LLMParsingError("[]", "LLM returned only unknown homework ids"),
+        RuntimeError("GOOGLE_API_KEY is not set"),
+    ],
+)
+def test_search_llm_failure_falls_back_to_keyword(
+    owner_client, monkeypatch, error
+) -> None:
+    first = _confirm_item(owner_client, "История", "Параграф 12", None)
+    second = _confirm_item(owner_client, "История", "Параграф 13", None)
+    keyword_order = _search_ids(owner_client, "параграф")
+    assert set(keyword_order) == {first["id"], second["id"]}
+
+    def boom(*args, **kwargs):
+        raise error
+
+    monkeypatch.setattr(homework_router, "rerank_homework_search", boom)
+
+    # Не 5xx: поиск отдаёт keyword-результаты в исходном порядке.
+    assert _search_ids(owner_client, "параграф") == keyword_order
+
+
+def test_search_empty_query_skips_llm(owner_client, monkeypatch) -> None:
+    def boom(*args, **kwargs):
+        raise AssertionError("LLM must not be called for an empty query")
+
+    monkeypatch.setattr(homework_router, "rerank_homework_search", boom)
+
+    for query in ("", "   "):
+        response = owner_client.get(
+            "/homework/search",
+            params={"telegram_user_id": OWNER_TG_ID, "q": query},
+        )
+        assert response.status_code == 400
+
+
+def test_search_without_candidates_skips_llm(owner_client, monkeypatch) -> None:
+    _confirm_item(owner_client, "История", "Параграф 12", None)
+
+    def boom(*args, **kwargs):
+        raise AssertionError("LLM must not be called without candidates")
+
+    monkeypatch.setattr(homework_router, "rerank_homework_search", boom)
+
+    assert _search_ids(owner_client, "квантовая хромодинамика") == []
+
+
+def test_search_rerank_candidates_exclude_foreign_personal(owner_client, monkeypatch) -> None:
+    _join_member(owner_client)
+    group_item = _confirm_item(owner_client, "История", "Параграф 12", None)
+    personal = _confirm_as(
+        owner_client,
+        MEMBER_TG_ID,
+        scope="personal",
+        subject="История",
+        description="Параграф 12 личное",
+        deadline=None,
+    )
+
+    seen: list[int] = []
+
+    def fake(query, candidates, **kwargs):
+        seen.extend(candidate["id"] for candidate in candidates)
+        return [candidate["id"] for candidate in candidates]
+
+    monkeypatch.setattr(homework_router, "rerank_homework_search", fake)
+
+    # Владелец группы не видит чужое личное ни в кандидатах, ни в результате.
+    owner_ids = _search_ids(owner_client, "параграф", OWNER_TG_ID)
+    assert personal["id"] not in seen
+    assert personal["id"] not in owner_ids
+    assert group_item["id"] in owner_ids
+
+    # Своё личное задание владелец видит и в кандидатах, и в результате.
+    seen.clear()
+    member_ids = _search_ids(owner_client, "параграф", MEMBER_TG_ID)
+    assert personal["id"] in seen
+    assert personal["id"] in member_ids
+
+
+def test_search_rerank_respects_candidate_and_result_limits(
+    owner_client, monkeypatch
+) -> None:
+    for index in range(35):
+        _confirm_item(owner_client, "История", f"Параграф {index}", None)
+
+    captured: dict[str, int] = {}
+
+    def fake(query, candidates, **kwargs):
+        captured["count"] = len(candidates)
+        return [candidate["id"] for candidate in candidates]
+
+    monkeypatch.setattr(homework_router, "rerank_homework_search", fake)
+
+    ids = _search_ids(owner_client, "параграф")
+
+    assert captured["count"] == crud.SEARCH_CANDIDATE_LIMIT == 30
+    assert len(ids) == crud.SEARCH_LIMIT == 20
 
 
 # --- вложения (Шаг 12.1) ---
