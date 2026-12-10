@@ -169,6 +169,8 @@ async def dispatch_callback(bot, callback) -> dict | None:
 
     if command.startswith("hw:"):
         return await homework.handle_callback(bot, callback)
+    if command.startswith("homework.add."):
+        return await homework.handle_callback(bot, callback)
     if command.startswith("search:"):
         return await homework.handle_callback(bot, callback)
     if command.startswith("sched:"):

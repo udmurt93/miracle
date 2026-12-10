@@ -43,8 +43,12 @@ DRAFT_ACTIONS = {
     ActionID.HOMEWORK_ADD_PREVIEW_CLARIFY,
     ActionID.HOMEWORK_ADD_PREVIEW_CANCEL,
 }
-DRAFT_DUPLICATE_ACTIONS = DRAFT_ACTIONS | {
-    ActionID.HOMEWORK_ADD_PREVIEW_DUPLICATE_SKIP
+# У дубликата вместо «Подтвердить» — «Добавить всё равно»: отдельный Action ID.
+DRAFT_DUPLICATE_ACTIONS = (
+    DRAFT_ACTIONS - {ActionID.HOMEWORK_ADD_PREVIEW_CONFIRM}
+) | {
+    ActionID.HOMEWORK_ADD_PREVIEW_DUPLICATE_FORCE,
+    ActionID.HOMEWORK_ADD_PREVIEW_DUPLICATE_SKIP,
 }
 
 
@@ -1506,8 +1510,10 @@ async def test_free_text_duplicate_skip_does_not_save(tg, vk, backend):
     tg_screen = _last(await tg.callback("hw:dup_skip", message_id=1))
     vk_screen = _last(await vk.callback("hw:draft_dup_skip"))
 
+    # «Не добавлять» возвращает к списку, а не оставляет тупиковый текст.
     for screen in (tg_screen, vk_screen):
-        contains(screen, "дубликат не создан")
+        contains(screen, "параграф 12", "физика")
+        assert ActionID.HOMEWORK_ADD_PREVIEW_CONFIRM not in screen.actions
     assert tg_screen.lines == vk_screen.lines
     assert backend.saved == []
 
@@ -1545,8 +1551,10 @@ async def test_free_text_confirm_saves_identical(tg, vk, backend):
     tg_screen = _last(await tg.callback("hw:confirm", message_id=1))
     vk_screen = _last(await vk.callback("hw:draft_confirm"))
 
+    # После сохранения открывается карточка нового задания (раздел 2.2).
     for screen in (tg_screen, vk_screen):
-        contains(screen, "записал", "[математика]", "параграф 12", f"срок: {DEADLINE_LABEL}")
+        contains(screen, "задание", "математика", "параграф 12", f"срок: {DEADLINE_LABEL}")
+        assert ActionID.HOMEWORK_CARD_BACK in screen.actions
     assert tg_screen.lines == vk_screen.lines
 
     assert len(backend.saved) == 2
@@ -1564,8 +1572,10 @@ async def test_free_text_cancel_does_not_save(tg, vk, backend):
     tg_screen = _last(await tg.callback("hw:cancel", message_id=1))
     vk_screen = _last(await vk.callback("hw:draft_cancel"))
 
+    # «Отмена» возвращает к списку и ничего не сохраняет.
     for screen in (tg_screen, vk_screen):
-        contains(screen, "отменено, задание не записано")
+        contains(screen, "параграф 12", "физика")
+        assert ActionID.HOMEWORK_ADD_PREVIEW_CONFIRM not in screen.actions
     assert tg_screen.lines == vk_screen.lines
     assert backend.saved == []
 
@@ -1606,5 +1616,107 @@ async def test_free_text_api_error_identical(tg, vk, backend):
     tg_screen = _last(await tg.message("Математика параграф 12"))
     vk_screen = _last(await vk.message("Математика параграф 12"))
 
+    # Ошибка LLM не тупик: открывается ручное заполнение с уже введённым
+    # текстом, а не общее «сервис недоступен».
+    for screen in (tg_screen, vk_screen):
+        contains(
+            screen,
+            "не удалось распознать задание. заполните поля вручную.",
+            "математика параграф 12",
+        )
+        assert ActionID.HOMEWORK_ADD_MANUAL_DESCRIPTION in screen.actions
+        assert ActionID.HOMEWORK_ADD_PREVIEW_CONFIRM in screen.actions
     assert tg_screen.plain.strip() == vk_screen.plain.strip()
-    assert "сервис временно недоступен" in tg_screen.plain.casefold()
+
+
+# --- 11. Ручное заполнение без LLM (Шаг 29.5b) -------------------------------
+
+
+@pytest.mark.anyio
+async def test_free_text_manual_fallback_fill_and_confirm(tg, vk, backend):
+    """503 от LLM: тот же экран, правка описания текстом и сохранение."""
+    backend.fail("draft_homework", 503)
+
+    await tg.message("матан №5")
+    await vk.message("матан №5")
+
+    await tg.callback("homework.add.manual.description", message_id=1)
+    await vk.callback("homework.add.manual.description")
+
+    tg_screen = _last(await tg.message("№5, стр. 12"))
+    vk_screen = _last(await vk.message("№5, стр. 12"))
+    for screen in (tg_screen, vk_screen):
+        contains(
+            screen,
+            "не удалось распознать задание. заполните поля вручную.",
+            "№5, стр. 12",
+        )
+        assert ActionID.HOMEWORK_ADD_MANUAL_DEADLINE in screen.actions
+    assert tg_screen.lines == vk_screen.lines
+
+    tg_card = _last(
+        await tg.callback("homework.add.preview.confirm", message_id=1)
+    )
+    vk_card = _last(await vk.callback("homework.add.preview.confirm"))
+    for screen in (tg_card, vk_card):
+        contains(screen, "задание", "№5, стр. 12")
+        assert ActionID.HOMEWORK_CARD_BACK in screen.actions
+    assert tg_card.lines == vk_card.lines
+
+    assert len(backend.saved) == 2
+    assert backend.saved[-1]["platform"] == "vk"
+    assert backend.saved[-1]["description"] == "№5, стр. 12"
+
+
+@pytest.mark.anyio
+async def test_free_text_manual_fallback_keeps_attachment(tg, vk, backend):
+    backend.fail("draft_homework", 503)
+
+    tg_screen = _last(
+        await tg.message(None, photo=photo_sizes(), caption="матан №5")
+    )
+    vk_screen = _last(await vk.message("матан №5", raw=_vk_photo()))
+
+    for screen in (tg_screen, vk_screen):
+        contains(screen, "вложения: 1 шт.", "матан №5")
+    assert tg_screen.lines == vk_screen.lines
+
+
+@pytest.mark.anyio
+async def test_free_text_duplicate_force_saves_new_item(tg, vk, backend):
+    """«Добавить всё равно» создаёт новое задание без duplicate_of_id."""
+    text = "Математика дубликат"
+    await tg.message(text)
+    await vk.message(text)
+
+    tg_card = _last(
+        await tg.callback(
+            "homework.add.preview.duplicate.force", message_id=1
+        )
+    )
+    vk_card = _last(
+        await vk.callback("homework.add.preview.duplicate.force")
+    )
+
+    for screen in (tg_card, vk_card):
+        contains(screen, "задание", "математика дубликат")
+    assert tg_card.lines == vk_card.lines
+
+    save_calls = [call for name, call in backend.calls if name == "save_homework"]
+    assert len(save_calls) == 2
+    assert all(call["duplicate_of_id"] is None for call in save_calls)
+
+
+@pytest.mark.anyio
+async def test_free_text_scope_toggle_saves_selected_scope(tg, vk, backend):
+    text = "Математика: параграф 12"
+    await tg.message(text)
+    await vk.message(text)
+
+    await tg.callback("homework.add.preview.scope", message_id=1)
+    await vk.callback("homework.add.preview.scope")
+
+    await tg.callback("homework.add.preview.confirm", message_id=1)
+    await vk.callback("homework.add.preview.confirm")
+
+    assert [item["scope"] for item in backend.saved] == ["personal", "personal"]

@@ -21,6 +21,11 @@ from bot import api_client
 from bot.api_client import ApiError
 from bot_shared.texts import (
     HOMEWORK_ADD_PROMPT_TEXT,
+    HOMEWORK_MANUAL_DEADLINE_INVALID_TEXT,
+    HOMEWORK_MANUAL_DEADLINE_PROMPT,
+    HOMEWORK_MANUAL_DESCRIPTION_PROMPT,
+    HOMEWORK_MANUAL_DESCRIPTION_REQUIRED_TEXT,
+    HOMEWORK_MANUAL_SUBJECT_PROMPT,
     SEARCH_EMPTY_QUERY_TEXT,
 )
 from vk_bot import formatting, media
@@ -36,6 +41,9 @@ STATE_EDIT_ATTACHMENT = "hw_edit_attachment"
 STATE_SEARCH = "hw_search"
 STATE_DRAFT_CONFIRM = "hw_draft_confirm"
 STATE_DRAFT_CLARIFY = "hw_draft_clarify"
+STATE_MANUAL_SUBJECT = "hw_manual_subject"
+STATE_MANUAL_DESCRIPTION = "hw_manual_description"
+STATE_MANUAL_DEADLINE = "hw_manual_deadline"
 
 HOMEWORK_STATES = frozenset(
     {
@@ -46,6 +54,9 @@ HOMEWORK_STATES = frozenset(
         STATE_SEARCH,
         STATE_DRAFT_CONFIRM,
         STATE_DRAFT_CLARIFY,
+        STATE_MANUAL_SUBJECT,
+        STATE_MANUAL_DESCRIPTION,
+        STATE_MANUAL_DEADLINE,
     }
 )
 
@@ -69,13 +80,6 @@ EDIT_ATTACHMENT_PROMPT = "📎 Пришлите фото или файл (не �
 MAX_CLARIFICATION_ROUNDS = 5
 STALE_DRAFT_TEXT = "Это подтверждение устарело, отправьте задание заново"
 CLARIFICATION_PROMPT_TEXT = "Напишите уточнение: предмет, дату или что уточнить."
-DRAFT_CANCELLED_TEXT = "Отменено, задание не записано"
-DUPLICATE_SKIPPED_TEXT = (
-    "Ок, дубликат не создан — оставлено существующее задание."
-)
-CLARIFICATION_LIMIT_TEXT = (
-    "Слишком много уточнений. Подтвердите черновик или отправьте задание заново."
-)
 ATTACHMENT_CAPTION_PROMPT_TEXT = (
     "Добавьте к файлу подпись с предметом и заданием "
     "(или сначала отправьте текст задания, а затем прикрепите файл к черновику)."
@@ -169,10 +173,37 @@ def _draft_error_text(error: ApiError) -> tuple[str, dict | None]:
     return GENERIC_ERROR_TEXT, None
 
 
+def _manual_draft_from(raw_text: str, fallback: dict | None = None) -> dict:
+    """Ручной черновик без LLM: сохраняем уже введённые поля и вложения."""
+    draft = dict(fallback or {})
+    if not (draft.get("description") or "").strip():
+        draft["description"] = raw_text
+    if "subject" not in draft:
+        draft["subject"] = None
+    if "deadline" not in draft:
+        draft["deadline"] = None
+    draft["deadline_from_schedule"] = False
+    draft["needs_clarification"] = False
+    draft["clarification_question"] = None
+    draft["is_duplicate"] = False
+    draft["duplicate_of_id"] = None
+    draft["duplicate_description"] = None
+    draft["manual"] = True
+    return draft
+
+
 def _draft_keyboard(data: dict) -> dict:
-    from vk_bot.keyboards import homework_draft_keyboard
+    from vk_bot.keyboards import (
+        homework_draft_keyboard,
+        homework_manual_keyboard,
+    )
 
     draft = data.get("draft") or {}
+    if draft.get("manual"):
+        return homework_manual_keyboard(
+            scope=data.get("draft_scope") or "group",
+            can_toggle_scope=bool(data.get("draft_can_post")),
+        )
     return homework_draft_keyboard(
         bool(draft.get("is_duplicate")),
         scope=data.get("draft_scope") or "group",
@@ -181,12 +212,47 @@ def _draft_keyboard(data: dict) -> dict:
 
 
 def _draft_text(data: dict) -> str:
-    return formatting.format_homework_draft(
-        data.get("draft") or {},
+    draft = data.get("draft") or {}
+    formatter = (
+        formatting.format_homework_manual_draft
+        if draft.get("manual")
+        else formatting.format_homework_draft
+    )
+    return formatter(
+        draft,
         attachments_count=len(data.get("draft_attachments") or []),
         scope=data.get("draft_scope") or "group",
         can_toggle_scope=bool(data.get("draft_can_post")),
     )
+
+
+async def _start_manual_draft(
+    bot,
+    event,
+    raw_text: str,
+    clarifications: list[str],
+    attachments: list[dict],
+    scope: str,
+    can_post: bool,
+    *,
+    fallback_draft: dict | None = None,
+) -> dict:
+    """Открыть ручное заполнение, не теряя текст, вложения и область."""
+    user_id = _user_id(event)
+    draft = _manual_draft_from(raw_text, fallback_draft)
+    data = {
+        "draft": draft,
+        "draft_raw_text": raw_text,
+        "draft_clarifications": list(clarifications),
+        "draft_attachments": list(attachments),
+        "draft_scope": scope,
+        "draft_can_post": can_post,
+        "draft_token": uuid.uuid4().hex[:8],
+    }
+    await _show(bot, event, _draft_text(data), _draft_keyboard(data))
+    bot.fsm.set_state(user_id, STATE_DRAFT_CONFIRM)
+    bot.fsm.update_data(user_id, **data)
+    return data
 
 
 def _is_stale_draft(data: dict, payload: dict) -> bool:
@@ -209,13 +275,14 @@ async def _start_draft(
     clarifications: list[str],
     attachments: list[dict] | None = None,
     scope: str | None = None,
+    fallback_draft: dict | None = None,
 ) -> None:
     """Разобрать свободный текст и показать предпросмотр (Шаг 28.2).
 
     Состояние выставляется только при успешном разборе: иначе после ошибки
     пользователь залип бы в подтверждении без черновика. Как и в TG,
     область по умолчанию — групповая для участника с правом публикации,
-    иначе личная.
+    иначе личная. При недоступности LLM открываем ручное заполнение.
     """
     user_id = _user_id(event)
     attachments = list(attachments or [])
@@ -246,13 +313,35 @@ async def _start_draft(
             platform="vk",
         )
     except ApiError as error:
+        if error.status_code >= 500:
+            _log_error(error, "draft_homework")
+            await _start_manual_draft(
+                bot,
+                event,
+                raw_text,
+                clarifications,
+                attachments,
+                scope,
+                can_post,
+                fallback_draft=fallback_draft,
+            )
+            return
         _log_error(error, "draft_homework")
         text, keyboard = _draft_error_text(error)
         await _show(bot, event, text, keyboard)
         return
     except httpx.HTTPError as error:
         _log_error(error, "draft_homework")
-        await _show(bot, event, SERVICE_UNAVAILABLE_TEXT)
+        await _start_manual_draft(
+            bot,
+            event,
+            raw_text,
+            clarifications,
+            attachments,
+            scope,
+            can_post,
+            fallback_draft=fallback_draft,
+        )
         return
 
     data = {
@@ -361,22 +450,43 @@ async def _add_draft_attachment(bot, message) -> None:
     )
 
 
+_DRAFT_COMMAND_ALIASES = {
+    "homework.add.preview.confirm": "hw:draft_confirm",
+    "homework.add.preview.duplicate.force": "hw:draft_confirm",
+    "homework.add.preview.duplicate.skip": "hw:draft_dup_skip",
+    "homework.add.preview.clarify": "hw:draft_clarify",
+    "homework.add.preview.cancel": "hw:draft_cancel",
+    "homework.add.preview.scope": "hw:draft_scope",
+    "homework.add.manual.subject": "hw:manual_subject",
+    "homework.add.manual.description": "hw:manual_description",
+    "homework.add.manual.deadline": "hw:manual_deadline",
+    "homework.add.manual.deadline.none": "hw:manual_deadline_none",
+}
+
+
 async def _handle_draft_callback(bot, callback, command: str, payload: dict):
-    """Подтверждение, уточнение, отмена и дубликат черновика."""
+    """Подтверждение, уточнение, отмена, дубликат и ручное заполнение."""
+    command = _DRAFT_COMMAND_ALIASES.get(command, command)
     user_id = _user_id(callback)
     data = bot.fsm.get_data(user_id)
     draft = data.get("draft")
     raw_text = data.get("draft_raw_text")
-    if (
-        draft is None
-        or raw_text is None
-        or _is_stale_draft(data, payload)
-    ):
+    if draft is None or raw_text is None or _is_stale_draft(data, payload):
+        if command == "hw:draft_cancel":
+            # «Отмена» на приглашении «➕ Добавить»: черновика ещё нет.
+            bot.fsm.clear(user_id)
+            await _show_list(bot, callback)
+            return None
         return {"type": "show_snackbar", "text": STALE_DRAFT_TEXT}
 
-    from vk_bot.keyboards import empty_inline_keyboard
+    from vk_bot.keyboards import homework_manual_cancel_keyboard
 
     if command == "hw:draft_confirm":
+        if draft.get("manual") and not (draft.get("description") or "").strip():
+            return {
+                "type": "show_snackbar",
+                "text": HOMEWORK_MANUAL_DESCRIPTION_REQUIRED_TEXT,
+            }
         scope = data.get("draft_scope") or "group"
         try:
             result = await api_client.save_homework(
@@ -402,18 +512,26 @@ async def _handle_draft_callback(bot, callback, command: str, payload: dict):
             _log_error(error, "save_homework")
             return {"type": "show_snackbar", "text": SERVICE_UNAVAILABLE_TEXT}
         bot.fsm.clear(user_id)
-        await _show(
-            bot,
-            callback,
-            formatting.format_saved_draft(result),
-            empty_inline_keyboard(),
-        )
+        # После сохранения — карточка нового задания (раздел 2.2).
+        await _show_card(bot, callback, result)
         return None
 
     if command == "hw:draft_clarify":
         clarifications = list(data.get("draft_clarifications") or [])
         if len(clarifications) >= MAX_CLARIFICATION_ROUNDS:
-            return {"type": "show_snackbar", "text": CLARIFICATION_LIMIT_TEXT}
+            # Лимит исчерпан: переходим к ручному заполнению, а не крутим
+            # уточнения бесконечно.
+            await _start_manual_draft(
+                bot,
+                callback,
+                raw_text,
+                clarifications,
+                list(data.get("draft_attachments") or []),
+                data.get("draft_scope") or "group",
+                bool(data.get("draft_can_post")),
+                fallback_draft=draft,
+            )
+            return None
         bot.fsm.set_state(user_id, STATE_DRAFT_CLARIFY)
         from vk_bot.keyboards import cancel_keyboard
 
@@ -424,14 +542,9 @@ async def _handle_draft_callback(bot, callback, command: str, payload: dict):
         )
         return None
 
-    if command == "hw:draft_dup_skip":
+    if command in ("hw:draft_dup_skip", "hw:draft_cancel"):
         bot.fsm.clear(user_id)
-        await _show(bot, callback, DUPLICATE_SKIPPED_TEXT, empty_inline_keyboard())
-        return None
-
-    if command == "hw:draft_cancel":
-        bot.fsm.clear(user_id)
-        await _show(bot, callback, DRAFT_CANCELLED_TEXT, empty_inline_keyboard())
+        await _show_list(bot, callback)
         return None
 
     if command == "hw:draft_scope":
@@ -443,6 +556,41 @@ async def _handle_draft_callback(bot, callback, command: str, payload: dict):
         current = data.get("draft_scope") or "group"
         scope = "personal" if current == "group" else "group"
         updated = bot.fsm.update_data(user_id, draft_scope=scope)
+        await _show(bot, callback, _draft_text(updated), _draft_keyboard(updated))
+        return None
+
+    if command == "hw:manual_subject":
+        bot.fsm.set_state(user_id, STATE_MANUAL_SUBJECT)
+        await bot.send(
+            _peer_id(callback),
+            HOMEWORK_MANUAL_SUBJECT_PROMPT,
+            keyboard=homework_manual_cancel_keyboard(),
+        )
+        return None
+
+    if command == "hw:manual_description":
+        bot.fsm.set_state(user_id, STATE_MANUAL_DESCRIPTION)
+        await bot.send(
+            _peer_id(callback),
+            HOMEWORK_MANUAL_DESCRIPTION_PROMPT,
+            keyboard=homework_manual_cancel_keyboard(),
+        )
+        return None
+
+    if command == "hw:manual_deadline":
+        bot.fsm.set_state(user_id, STATE_MANUAL_DEADLINE)
+        await bot.send(
+            _peer_id(callback),
+            HOMEWORK_MANUAL_DEADLINE_PROMPT,
+            keyboard=homework_manual_cancel_keyboard(),
+        )
+        return None
+
+    if command == "hw:manual_deadline_none":
+        updated_draft = dict(draft)
+        updated_draft["deadline"] = None
+        updated_draft["deadline_from_schedule"] = False
+        updated = bot.fsm.update_data(user_id, draft=updated_draft)
         await _show(bot, callback, _draft_text(updated), _draft_keyboard(updated))
         return None
 
@@ -888,7 +1036,9 @@ async def handle_callback(bot, callback) -> dict | None:
     payload = callback.payload
     user_id = _user_id(callback)
 
-    if command.startswith("hw:draft_"):
+    if command.startswith("hw:draft_") or (
+        command.startswith("homework.add.") and command != "homework.add.start"
+    ):
         return await _handle_draft_callback(bot, callback, command, payload)
 
     if command == "hw:list":
@@ -910,9 +1060,16 @@ async def handle_callback(bot, callback) -> dict | None:
         )
         return None
 
-    if command == "hw:add":
+    if command in {"hw:add", "homework.add.start"}:
         bot.fsm.clear(user_id)
-        await _show(bot, callback, HOMEWORK_ADD_PROMPT_TEXT)
+        from vk_bot.keyboards import homework_add_prompt_keyboard
+
+        await _show(
+            bot,
+            callback,
+            HOMEWORK_ADD_PROMPT_TEXT,
+            homework_add_prompt_keyboard(),
+        )
         return None
 
     if command == "hw:back":
@@ -1283,6 +1440,46 @@ async def handle_state_text(bot, message) -> bool:
             clarifications,
             attachments=data.get("draft_attachments") or [],
             scope=data.get("draft_scope"),
+            fallback_draft=data.get("draft"),
+        )
+        return True
+    if state in (STATE_MANUAL_SUBJECT, STATE_MANUAL_DESCRIPTION, STATE_MANUAL_DEADLINE):
+        from vk_bot.keyboards import homework_manual_cancel_keyboard
+
+        data = bot.fsm.get_data(user_id)
+        draft = data.get("draft")
+        if draft is None:
+            bot.fsm.clear(user_id)
+            return True
+        updated = dict(draft)
+        if state == STATE_MANUAL_SUBJECT:
+            updated["subject"] = None if text in {"-", "—", "–"} else text
+        elif state == STATE_MANUAL_DESCRIPTION:
+            if not text:
+                await bot.send(
+                    _peer_id(message),
+                    HOMEWORK_MANUAL_DESCRIPTION_REQUIRED_TEXT,
+                    keyboard=homework_manual_cancel_keyboard(),
+                )
+                return True
+            updated["description"] = text
+        else:
+            parsed = formatting.parse_deadline_input(text)
+            if parsed is None:
+                await bot.send(
+                    _peer_id(message),
+                    HOMEWORK_MANUAL_DEADLINE_INVALID_TEXT,
+                    keyboard=homework_manual_cancel_keyboard(),
+                )
+                return True
+            updated["deadline"] = parsed.isoformat()
+            updated["deadline_from_schedule"] = False
+        bot.fsm.set_state(user_id, STATE_DRAFT_CONFIRM)
+        data = bot.fsm.update_data(user_id, draft=updated)
+        await bot.send(
+            _peer_id(message),
+            _draft_text(data),
+            keyboard=_draft_keyboard(data),
         )
         return True
     if state == STATE_DRAFT_CONFIRM:

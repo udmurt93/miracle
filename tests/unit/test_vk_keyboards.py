@@ -200,7 +200,7 @@ def test_homework_list_has_add_button_and_no_item_actions():
         json.loads(button["action"]["payload"]) for button in _buttons(markup)
     ]
     assert any("Добавить" in label for label in labels)
-    assert any(payload["command"] == "hw:add" for payload in payloads)
+    assert any(payload["command"] == "homework.add.start" for payload in payloads)
 
     item_commands = {
         payload["command"]
@@ -214,6 +214,50 @@ def test_homework_list_has_add_button_and_no_item_actions():
     }
     assert item_commands == set()
     assert sum(payload["command"] == "hw:card" for payload in payloads) == 4
+
+
+def test_homework_draft_keyboard_uses_canonical_actions_and_limits():
+    markup = keyboards.homework_draft_keyboard(
+        is_duplicate=True, scope="group", can_toggle_scope=True
+    )
+
+    _assert_inline_limits(markup)
+    commands = [
+        json.loads(button["action"]["payload"])["command"]
+        for button in _buttons(markup)
+    ]
+    labels = [button["action"]["label"] for button in _buttons(markup)]
+
+    assert commands == [
+        "homework.add.preview.scope",
+        "homework.add.preview.duplicate.skip",
+        "homework.add.preview.duplicate.force",
+        "homework.add.preview.clarify",
+        "homework.add.preview.cancel",
+    ]
+    assert "Не добавлять" in labels
+    assert "Добавить всё равно" in labels
+
+
+def test_homework_manual_keyboard_fits_limits_and_keeps_scope_toggle():
+    markup = keyboards.homework_manual_keyboard(
+        scope="personal", can_toggle_scope=True
+    )
+
+    _assert_inline_limits(markup)
+    commands = [
+        json.loads(button["action"]["payload"])["command"]
+        for button in _buttons(markup)
+    ]
+    assert commands == [
+        "homework.add.preview.scope",
+        "homework.add.manual.subject",
+        "homework.add.manual.description",
+        "homework.add.manual.deadline",
+        "homework.add.manual.deadline.none",
+        "homework.add.preview.confirm",
+        "homework.add.preview.cancel",
+    ]
 
 
 def test_homework_list_pagination_keeps_context_and_search_has_nav():

@@ -19,11 +19,15 @@ from bot_shared.labels import (
     BTN_ARCHIVE,
     BTN_BACK,
     BTN_CANCEL,
+    BTN_CLARIFY,
+    BTN_CONFIRM,
     BTN_COPY_FROM_GROUP,
     BTN_CREATE_OWN,
     BTN_DELETE,
     BTN_DELETE_CONFIRM,
     BTN_DISCARD_CONFIRM,
+    BTN_DUPLICATE_FORCE,
+    BTN_DUPLICATE_SKIP,
     BTN_EDIT,
     BTN_EDIT_LESSONS,
     BTN_FILES,
@@ -33,6 +37,10 @@ from bot_shared.labels import (
     BTN_IMPORT,
     BTN_IMPORT_SAVE,
     BTN_LEAVE_GROUP,
+    BTN_MANUAL_DEADLINE,
+    BTN_MANUAL_DESCRIPTION,
+    BTN_MANUAL_NO_DEADLINE,
+    BTN_MANUAL_SUBJECT,
     BTN_MARK_DONE,
     BTN_MEMBERS,
     BTN_MODE_BIWEEKLY,
@@ -447,7 +455,7 @@ def homework_list_keyboard(
             [
                 callback_button(
                     BTN_ADD,
-                    "hw:add",
+                    "homework.add.start",
                 ),
                 callback_button(
                     sort_label,
@@ -719,9 +727,9 @@ def homework_draft_keyboard(
 ) -> dict:
     """Подтверждение черновика свободного текста (Шаг 28.2).
 
-    Набор повторяет TG: для дубликата — «не создавать» и «всё равно», для
-    обычного черновика — «всё верно» и «отменить». Переключатель области
-    виден только участнику с правом публикации.
+    Набор повторяет TG: для дубликата — «Не добавлять» и «Добавить всё равно»,
+    для обычного черновика — «✅ Подтвердить» и «❌ Отмена». Переключатель
+    области виден только участнику с правом публикации.
     """
     rows: list[list[dict]] = []
     if can_toggle_scope:
@@ -730,33 +738,109 @@ def homework_draft_keyboard(
             if scope == HOMEWORK_SCOPE_PERSONAL
             else "👤 Сделать личным"
         )
-        rows.append([callback_button(label, "hw:draft_scope")])
+        rows.append([callback_button(label, "homework.add.preview.scope")])
 
     if is_duplicate:
         rows.append(
             [
                 callback_button(
-                    "🔁 Это то же самое (не создавать)",
-                    "hw:draft_dup_skip",
+                    BTN_DUPLICATE_SKIP,
+                    "homework.add.preview.duplicate.skip",
                 )
             ]
         )
-        rows.append([callback_button("➕ Добавить всё равно", "hw:draft_confirm")])
         rows.append(
             [
-                callback_button("🔄 Уточнить", "hw:draft_clarify"),
-                callback_button("❌ Отмена", "hw:draft_cancel"),
+                callback_button(
+                    BTN_DUPLICATE_FORCE,
+                    "homework.add.preview.duplicate.force",
+                )
+            ]
+        )
+        rows.append(
+            [
+                callback_button(BTN_CLARIFY, "homework.add.preview.clarify"),
+                callback_button(BTN_CANCEL, "homework.add.preview.cancel"),
             ]
         )
     else:
         rows.append(
             [
-                callback_button("✅ Всё верно", "hw:draft_confirm"),
-                callback_button("❌ Отменить", "hw:draft_cancel"),
+                callback_button(BTN_CONFIRM, "homework.add.preview.confirm"),
+                callback_button(BTN_CANCEL, "homework.add.preview.cancel"),
             ]
         )
-        rows.append([callback_button("🔄 Уточнить", "hw:draft_clarify")])
+        rows.append(
+            [callback_button(BTN_CLARIFY, "homework.add.preview.clarify")]
+        )
     return keyboard(rows, inline=True)
+
+
+def homework_manual_keyboard(
+    *,
+    scope: str = "group",
+    can_toggle_scope: bool = False,
+) -> dict:
+    """Ручное заполнение нового ДЗ: 6 кнопок, 4 ряда — в лимите VK 10/6."""
+    rows: list[list[dict]] = []
+    if can_toggle_scope:
+        label = (
+            "👥 Сделать групповым"
+            if scope == HOMEWORK_SCOPE_PERSONAL
+            else "👤 Сделать личным"
+        )
+        rows.append([callback_button(label, "homework.add.preview.scope")])
+    rows.append(
+        [
+            callback_button(BTN_MANUAL_SUBJECT, "homework.add.manual.subject"),
+            callback_button(
+                BTN_MANUAL_DESCRIPTION, "homework.add.manual.description"
+            ),
+        ]
+    )
+    rows.append(
+        [
+            callback_button(BTN_MANUAL_DEADLINE, "homework.add.manual.deadline"),
+            callback_button(
+                BTN_MANUAL_NO_DEADLINE, "homework.add.manual.deadline.none"
+            ),
+        ]
+    )
+    rows.append(
+        [
+            callback_button(BTN_CONFIRM, "homework.add.preview.confirm"),
+            callback_button(BTN_CANCEL, "homework.add.preview.cancel"),
+        ]
+    )
+    return keyboard(rows, inline=True)
+
+
+def homework_add_prompt_keyboard() -> dict:
+    """«❌ Отмена» на приглашении прислать задание — выход в список."""
+    return keyboard(
+        [
+            [
+                callback_button(
+                    BTN_CANCEL, "homework.add.preview.cancel"
+                )
+            ]
+        ],
+        inline=True,
+    )
+
+
+def homework_manual_cancel_keyboard() -> dict:
+    """«❌ Отмена» на шаге ввода поля ручного черновика."""
+    return keyboard(
+        [
+            [
+                callback_button(
+                    BTN_CANCEL, "homework.add.preview.cancel"
+                )
+            ]
+        ],
+        inline=True,
+    )
 
 
 SCHEDULE_NAV_TODAY = "today"

@@ -33,6 +33,27 @@ HOMEWORK_ADD_PROMPT_TEXT = (
 
 HOMEWORK_DELETE_CONFIRM_TEXT = "Удалить задание? Это действие нельзя отменить."
 
+# --- Ручное заполнение нового ДЗ (раздел 7.3, fallback без LLM) ---
+HOMEWORK_MANUAL_PREVIEW_TITLE = (
+    "Не удалось распознать задание. Заполните поля вручную."
+)
+HOMEWORK_MANUAL_NO_SUBJECT_TEXT = "не указан"
+HOMEWORK_MANUAL_NO_DESCRIPTION_TEXT = "не заполнено"
+HOMEWORK_MANUAL_DESCRIPTION_REQUIRED_TEXT = (
+    "Добавьте описание задания — без него сохранить нельзя."
+)
+HOMEWORK_MANUAL_SUBJECT_PROMPT = (
+    "📚 Напишите предмет одним сообщением. "
+    "Чтобы убрать предмет, отправьте «-»."
+)
+HOMEWORK_MANUAL_DESCRIPTION_PROMPT = "📝 Напишите описание задания:"
+HOMEWORK_MANUAL_DEADLINE_PROMPT = (
+    "📅 Введите срок: ДД.ММ.ГГГГ, ДД.ММ или ГГГГ-ММ-ДД."
+)
+HOMEWORK_MANUAL_DEADLINE_INVALID_TEXT = (
+    "Не понял дату. Введите её как ДД.ММ.ГГГГ, ДД.ММ или ГГГГ-ММ-ДД."
+)
+
 SEARCH_PROMPT_TEXT = "🔍 Введите слово или фразу для поиска:"
 SEARCH_EMPTY_QUERY_TEXT = "Введите слово или фразу для поиска."
 SEARCH_EMPTY_RESULTS_TEXT = "Ничего не найдено. Попробуйте другие слова."

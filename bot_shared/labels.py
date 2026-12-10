@@ -26,6 +26,10 @@ BTN_DELETE_CONFIRM = "✅ Удалить"
 BTN_ADD_CONFIRM = "✅ Добавить"
 BTN_FILES = "📎 Файлы"
 BTN_ADD_FILE = "➕ Добавить файл"
+# Дубликат при добавлении: primary «Не добавлять», secondary «Добавить всё равно»
+# (docs/BOT_UX.md, раздел 7.3).
+BTN_DUPLICATE_SKIP = "Не добавлять"
+BTN_DUPLICATE_FORCE = "Добавить всё равно"
 
 # --- Группа ---
 BTN_MEMBERS = "👥 Участники"
@@ -42,6 +46,12 @@ BTN_MARK_DONE = "✅ Отметить выполненным"
 BTN_UNMARK = "↩️ Снять отметку"
 BTN_OPEN_HOMEWORK = "📋 Открыть задания"
 BTN_OPEN = "📋 Открыть"
+
+# Ручное заполнение нового ДЗ (раздел 7.3, fallback при недоступной LLM).
+BTN_MANUAL_SUBJECT = "📚 Предмет"
+BTN_MANUAL_DESCRIPTION = "📝 Описание"
+BTN_MANUAL_DEADLINE = "📅 Срок"
+BTN_MANUAL_NO_DEADLINE = "🚫 Без срока"
 
 # --- Расписание ---
 BTN_SETUP = "⚙️ Настроить"

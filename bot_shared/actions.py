@@ -97,6 +97,10 @@ class ActionID(StrEnum):
     HOMEWORK_ADD_PREVIEW_CANCEL = "homework.add.preview.cancel"
     HOMEWORK_ADD_PREVIEW_DUPLICATE_SKIP = "homework.add.preview.duplicate.skip"
     HOMEWORK_ADD_PREVIEW_DUPLICATE_FORCE = "homework.add.preview.duplicate.force"
+    HOMEWORK_ADD_MANUAL_SUBJECT = "homework.add.manual.subject"
+    HOMEWORK_ADD_MANUAL_DESCRIPTION = "homework.add.manual.description"
+    HOMEWORK_ADD_MANUAL_DEADLINE = "homework.add.manual.deadline"
+    HOMEWORK_ADD_MANUAL_DEADLINE_NONE = "homework.add.manual.deadline.none"
 
     # Постраничные списки и поиск
     LIST_PREV_PAGE = "list.prev_page"
@@ -154,8 +158,14 @@ LEGACY_ALIASES: dict[str, ActionID] = {
     "homework.draft.clarify": ActionID.HOMEWORK_ADD_PREVIEW_CLARIFY,
     "homework.draft.cancel": ActionID.HOMEWORK_ADD_PREVIEW_CANCEL,
     "homework.draft.duplicate_skip": ActionID.HOMEWORK_ADD_PREVIEW_DUPLICATE_SKIP,
+    "homework.draft.duplicate_force": ActionID.HOMEWORK_ADD_PREVIEW_DUPLICATE_FORCE,
     "homework.draft.scope": ActionID.HOMEWORK_ADD_PREVIEW_SCOPE,
     "homework.scope": ActionID.HOMEWORK_ADD_PREVIEW_SCOPE,
+    # Ручное заполнение нового ДЗ: старые callback'и остаются алиасами.
+    "homework.manual.subject": ActionID.HOMEWORK_ADD_MANUAL_SUBJECT,
+    "homework.manual.description": ActionID.HOMEWORK_ADD_MANUAL_DESCRIPTION,
+    "homework.manual.deadline": ActionID.HOMEWORK_ADD_MANUAL_DEADLINE,
+    "homework.manual.deadline.none": ActionID.HOMEWORK_ADD_MANUAL_DEADLINE_NONE,
     # Группа
     "group.qr": ActionID.GROUP_QR,
     "group.settings": ActionID.GROUP_SETTINGS_OPEN,

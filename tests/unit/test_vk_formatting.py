@@ -317,3 +317,43 @@ def test_split_text_respects_limit():
     assert len(parts) > 1
     assert all(len(part) <= 100 for part in parts)
     assert "".join(part + "\n" for part in parts).count("строка") >= 1000
+
+
+def _manual_draft(**overrides):
+    draft = {
+        "subject": "Математика",
+        "description": "№5, стр. 12",
+        "deadline": "2026-10-05",
+    }
+    draft.update(overrides)
+    return draft
+
+
+def test_manual_draft_text_matches_telegram_fields():
+    text = formatting.format_homework_manual_draft(_manual_draft())
+
+    assert "Не удалось распознать задание. Заполните поля вручную." in text
+    assert "Предмет: Математика" in text
+    assert "Задание: №5, стр. 12" in text
+    assert "Срок: 05.10" in text
+    assert "<b>" not in text
+
+
+def test_manual_draft_placeholders_and_attachments():
+    text = formatting.format_homework_manual_draft(
+        _manual_draft(subject=None, description="", deadline=None),
+        attachments_count=2,
+    )
+
+    assert "Предмет: не указан" in text
+    assert "Задание: не заполнено" in text
+    assert "Срок: не указан" in text
+    assert "Вложения: 2 шт." in text
+
+
+def test_manual_draft_personal_scope_without_toggle():
+    text = formatting.format_homework_manual_draft(
+        _manual_draft(), scope="personal", can_toggle_scope=False
+    )
+
+    assert "личное задание (видно только вам)" in text.casefold()

@@ -21,7 +21,6 @@ from bot.handlers.homework import (
     ATTACHMENTS_LIMIT_TEXT,
     ATTACHMENT_CAPTION_PROMPT_TEXT,
     ATTACHMENT_TOO_LARGE_TEXT,
-    CLARIFICATION_LIMIT_TEXT,
     MAX_ATTACHMENTS,
     MAX_ATTACHMENT_SIZE,
     MAX_CLARIFICATION_ROUNDS,
@@ -38,6 +37,9 @@ from bot.formatting import (
 )
 from bot.handlers.start import MENU_HINT_TEXT
 from bot_shared.texts import (
+    HOMEWORK_MANUAL_DEADLINE_INVALID_TEXT,
+    HOMEWORK_MANUAL_DESCRIPTION_REQUIRED_TEXT,
+    HOMEWORK_MANUAL_SUBJECT_PROMPT,
     SEARCH_EMPTY_QUERY_TEXT,
     SEARCH_EMPTY_RESULTS_TEXT,
     SEARCH_PROMPT_TEXT,
@@ -115,6 +117,17 @@ def _default_group(monkeypatch: pytest.MonkeyPatch):
         }
 
     _patch(monkeypatch, get_my_group=fake_group)
+
+    async def fake_list(
+        user_id: int,
+        include_archived: bool = False,
+        sort_by: str | None = None,
+        scope: str | None = None,
+        **kwargs,
+    ) -> list[dict]:
+        return HOMEWORK_ITEMS
+
+    _patch(monkeypatch, list_homework=fake_list)
     return fake_group
 
 
@@ -202,10 +215,10 @@ async def test_text_shows_draft_preview_and_saves_nothing(
     assert "№5, стр. 12" in last["text"]
     assert "05.10" in last["text"]
     assert _buttons(last["reply_markup"]) == [
-        "hw_scope:toggle",
-        "hw:confirm",
-        "hw:cancel",
-        "hw:clarify",
+        "homework.add.preview.scope",
+        "homework.add.preview.confirm",
+        "homework.add.preview.cancel",
+        "homework.add.preview.clarify",
     ]
     # Перед разбором бот показывает «печатает».
     assert session_fake.actions and session_fake.actions[-1]["action"] == "typing"
@@ -265,11 +278,11 @@ async def test_draft_duplicate_warns_about_existing(
     assert "Похоже, это уже было: Стр. 10, №5" in session_fake.sent[-1]["text"]
     # У дубликата — явный выбор: пропустить или добавить ещё одно.
     assert _buttons(session_fake.sent[-1]["reply_markup"]) == [
-        "hw_scope:toggle",
-        "hw:dup_skip",
-        "hw:confirm",
-        "hw:clarify",
-        "hw:cancel",
+        "homework.add.preview.scope",
+        "homework.add.preview.duplicate.skip",
+        "homework.add.preview.duplicate.force",
+        "homework.add.preview.clarify",
+        "homework.add.preview.cancel",
     ]
 
 
@@ -295,8 +308,9 @@ async def test_dup_skip_does_not_call_backend_and_clears_state(
 
     assert save_calls == []
     assert await _state(dp, bot, 2014) is None
-    assert "дубликат не создан" in session_fake.edits[-1]["text"]
-    assert session_fake.edits[-1]["reply_markup"].inline_keyboard == []
+    # «Не добавлять» уводит в список, а не оставляет тупиковый текст.
+    assert "Математика" in session_fake.edits[-1]["text"]
+    assert "дубликат" not in session_fake.edits[-1]["text"].casefold()
 
 
 # --- подтверждение ---
@@ -326,12 +340,13 @@ async def test_confirm_saves_draft_fields_and_clears_state(
         )
     ]
     assert await _state(dp, bot, 2005) is None
-    assert (
-        session_fake.edits[-1]["text"]
-        == "Записал: [Математика] №5, стр. 12. Срок: 05.10"
-    )
-    # Кнопки подтверждения убираются: нажать «Всё верно» второй раз не на что.
-    assert session_fake.edits[-1]["reply_markup"].inline_keyboard == []
+    # После сохранения открывается карточка нового задания.
+    card = session_fake.edits[-1]["text"]
+    assert "📋 Задание" in card
+    assert "Предмет: Математика" in card
+    assert "Описание: №5, стр. 12" in card
+    assert "05.10.2026" in card
+    assert session_fake.edits[-1]["reply_markup"].inline_keyboard != []
 
 
 @pytest.mark.anyio
@@ -371,10 +386,9 @@ async def test_confirm_reports_existing_homework(
         dp, bot, "hw:confirm", 2006, message_id=_draft_message_id(session_fake)
     )
 
-    assert (
-        session_fake.edits[-1]["text"]
-        == "Это задание уже есть: [Математика] №5, стр. 12. Срок: 05.10"
-    )
+    # Карточка остаётся карточкой и для уже существующего задания.
+    assert "📋 Задание" in session_fake.edits[-1]["text"]
+    assert "Описание: №5, стр. 12" in session_fake.edits[-1]["text"]
 
 
 @pytest.mark.anyio
@@ -487,8 +501,11 @@ async def test_draft_error_during_clarification_does_not_stick(
     )
     await feed_message(dp, bot, "это математика", 2010, update_id=3)
 
-    assert "Сервис временно недоступен" in session_fake.sent[-1]["text"]
-    assert await _state(dp, bot, 2010) is None
+    # Ошибка LLM на уточнении не тупик: открывается ручное заполнение с уже
+    # разобранными полями, состояние остаётся рабочим.
+    assert "Не удалось распознать задание" in session_fake.sent[-1]["text"]
+    assert "Предмет: Математика" in session_fake.sent[-1]["text"]
+    assert await _state(dp, bot, 2010) == HomeworkStates.confirming
 
 
 # --- отмена ---
@@ -507,15 +524,16 @@ async def test_cancel_clears_state_and_saves_nothing(
 
     assert save_calls == []
     assert await _state(dp, bot, 2011) is None
-    assert session_fake.edits[-1]["text"] == "Отменено, задание не записано"
-    assert session_fake.edits[-1]["reply_markup"].inline_keyboard == []
+    # «Отмена» возвращает к списку, ничего не записывая.
+    assert "Математика" in session_fake.edits[-1]["text"]
+    assert "Отменено" not in session_fake.edits[-1]["text"]
 
 
 # --- устаревшие кнопки ---
 
 
 @pytest.mark.anyio
-@pytest.mark.parametrize("action", ["confirm", "clarify", "cancel"])
+@pytest.mark.parametrize("action", ["confirm", "clarify"])
 async def test_stale_button_shows_alert(
     dp, bot, session_fake, draft_and_save, action: str
 ) -> None:
@@ -534,6 +552,255 @@ async def test_stale_button_shows_alert(
     assert session_fake.answered[-1]["show_alert"] is True
     assert session_fake.edits == []
     assert save_calls == []
+
+
+@pytest.mark.anyio
+async def test_cancel_without_draft_opens_list(
+    dp, bot, session_fake, draft_and_save
+) -> None:
+    """«Отмена» без черновика (приглашение «Добавить») выводит в список."""
+    _draft_calls, save_calls = draft_and_save
+
+    await feed_callback(dp, bot, "hw:cancel", 2015)
+
+    assert save_calls == []
+    assert "Математика" in session_fake.edits[-1]["text"]
+
+
+# --- ручное заполнение без LLM (Шаг 29.5b) ---
+
+
+async def _open_manual_fallback(dp, bot, session_fake, user_id: int) -> int:
+    """Отправить задание при недоступной LLM и вернуть id предпросмотра."""
+    await feed_message(dp, bot, "матан №5", user_id)
+    assert await _state(dp, bot, user_id) == HomeworkStates.confirming
+    assert "Не удалось распознать задание" in session_fake.sent[-1]["text"]
+    return _draft_message_id(session_fake)
+
+
+@pytest.mark.anyio
+async def test_manual_fallback_fill_fields_and_confirm(
+    dp, bot, session_fake, monkeypatch
+) -> None:
+    """Ручной режим: поля правятся, затем задание сохраняется без LLM."""
+    user_id = 2201
+    save_calls: list[tuple] = []
+
+    async def failing_draft(*args, **kwargs) -> dict:
+        raise ApiError(503, "llm is down")
+
+    async def fake_save(
+        user_id,
+        raw_text,
+        subject,
+        description,
+        deadline,
+        duplicate_of_id=None,
+        attachments=None,
+        deadline_from_schedule=False,
+        scope="group",
+    ):
+        save_calls.append(
+            (
+                subject,
+                description,
+                deadline,
+                duplicate_of_id,
+                list(attachments or []),
+            )
+        )
+        return SAVED
+
+    _patch(
+        monkeypatch, draft_homework=failing_draft, save_homework=fake_save
+    )
+    preview_id = await _open_manual_fallback(dp, bot, session_fake, user_id)
+
+    await feed_callback(
+        dp,
+        bot,
+        "homework.add.manual.subject",
+        user_id,
+        update_id=3,
+        message_id=preview_id,
+    )
+    assert await _state(dp, bot, user_id) == HomeworkStates.manual_subject
+    assert session_fake.sent[-1]["text"] == HOMEWORK_MANUAL_SUBJECT_PROMPT
+
+    await feed_message(dp, bot, "Физика", user_id, update_id=4)
+    assert "Предмет: Физика" in session_fake.edits[-1]["text"]
+    assert await _state(dp, bot, user_id) == HomeworkStates.confirming
+
+    await feed_callback(
+        dp,
+        bot,
+        "homework.add.manual.deadline",
+        user_id,
+        update_id=5,
+        message_id=preview_id,
+    )
+    await feed_message(dp, bot, "01.11.2026", user_id, update_id=6)
+    assert "Срок: 01.11" in session_fake.edits[-1]["text"]
+
+    await feed_callback(
+        dp,
+        bot,
+        "homework.add.manual.deadline.none",
+        user_id,
+        update_id=7,
+        message_id=preview_id,
+    )
+    assert "Срок: не указан" in session_fake.edits[-1]["text"]
+    assert await _state(dp, bot, user_id) == HomeworkStates.confirming
+
+    await feed_callback(
+        dp,
+        bot,
+        "homework.add.preview.confirm",
+        user_id,
+        update_id=8,
+        message_id=preview_id,
+    )
+
+    assert save_calls == [("Физика", "матан №5", None, None, [])]
+    assert await _state(dp, bot, user_id) is None
+    assert "📋 Задание" in session_fake.edits[-1]["text"]
+
+
+@pytest.mark.anyio
+async def test_manual_description_input_rejects_empty_text(
+    dp, bot, session_fake, monkeypatch
+) -> None:
+    async def failing_draft(*args, **kwargs) -> dict:
+        raise ApiError(503, "llm is down")
+
+    _patch(monkeypatch, draft_homework=failing_draft)
+    user_id = 2202
+    preview_id = await _open_manual_fallback(dp, bot, session_fake, user_id)
+
+    await feed_callback(
+        dp,
+        bot,
+        "homework.add.manual.description",
+        user_id,
+        update_id=3,
+        message_id=preview_id,
+    )
+    await feed_message(dp, bot, "   ", user_id, update_id=4)
+
+    assert (
+        session_fake.sent[-1]["text"]
+        == HOMEWORK_MANUAL_DESCRIPTION_REQUIRED_TEXT
+    )
+    assert await _state(dp, bot, user_id) == HomeworkStates.manual_description
+
+
+@pytest.mark.anyio
+async def test_manual_deadline_invalid_text_keeps_step(
+    dp, bot, session_fake, monkeypatch
+) -> None:
+    async def failing_draft(*args, **kwargs) -> dict:
+        raise ApiError(503, "llm is down")
+
+    _patch(monkeypatch, draft_homework=failing_draft)
+    user_id = 2203
+    preview_id = await _open_manual_fallback(dp, bot, session_fake, user_id)
+
+    await feed_callback(
+        dp,
+        bot,
+        "homework.add.manual.deadline",
+        user_id,
+        update_id=3,
+        message_id=preview_id,
+    )
+    await feed_message(dp, bot, "не дата", user_id, update_id=4)
+
+    assert (
+        session_fake.sent[-1]["text"] == HOMEWORK_MANUAL_DEADLINE_INVALID_TEXT
+    )
+    assert await _state(dp, bot, user_id) == HomeworkStates.manual_deadline
+
+
+@pytest.mark.anyio
+async def test_manual_confirm_without_description_does_not_save(
+    dp, bot, session_fake, monkeypatch
+) -> None:
+    """Пустое описание — понятная подсказка и никакой частичной записи."""
+    save_calls: list = []
+
+    async def failing_draft(*args, **kwargs) -> dict:
+        raise ApiError(503, "llm is down")
+
+    async def fake_save(*args, **kwargs) -> dict:
+        save_calls.append(args)
+        return SAVED
+
+    _patch(
+        monkeypatch, draft_homework=failing_draft, save_homework=fake_save
+    )
+    user_id = 2204
+    preview_id = await _open_manual_fallback(dp, bot, session_fake, user_id)
+
+    key = StorageKey(bot_id=bot.id, chat_id=user_id, user_id=user_id)
+    data = await dp.fsm.storage.get_data(key)
+    await dp.fsm.storage.set_data(
+        key,
+        {**data, "draft": {**data["draft"], "description": ""}},
+    )
+
+    await feed_callback(
+        dp,
+        bot,
+        "homework.add.preview.confirm",
+        user_id,
+        update_id=3,
+        message_id=preview_id,
+    )
+
+    assert save_calls == []
+    assert (
+        session_fake.answered[-1]["text"]
+        == HOMEWORK_MANUAL_DESCRIPTION_REQUIRED_TEXT
+    )
+    assert session_fake.answered[-1]["show_alert"] is True
+    assert await _state(dp, bot, user_id) == HomeworkStates.confirming
+
+
+@pytest.mark.anyio
+async def test_manual_fallback_keeps_attachment_and_saves_it(
+    dp, bot, session_fake, monkeypatch
+) -> None:
+    attachments_seen: list[list] = []
+
+    async def failing_draft(*args, **kwargs) -> dict:
+        raise ApiError(503, "llm is down")
+
+    async def fake_save(*args, **kwargs) -> dict:
+        attachments_seen.append(list(kwargs.get("attachments") or []))
+        return SAVED
+
+    _patch(
+        monkeypatch, draft_homework=failing_draft, save_homework=fake_save
+    )
+    user_id = 2205
+
+    await feed_message(
+        dp, bot, None, user_id, photo=photo_sizes(), caption="матан №5"
+    )
+    assert "Вложения: 1 шт." in session_fake.sent[-1]["text"]
+    preview_id = _draft_message_id(session_fake)
+
+    await feed_callback(
+        dp,
+        bot,
+        "homework.add.preview.confirm",
+        user_id,
+        update_id=3,
+        message_id=preview_id,
+    )
+
+    assert attachments_seen == [[PHOTO_ATTACHMENT]]
 
 
 @pytest.mark.anyio
@@ -613,7 +880,8 @@ async def test_clarification_rounds_are_capped(
         for number in range(1, MAX_CLARIFICATION_ROUNDS + 1)
     ]
 
-    # Следующий «Уточнить» новый раунд не начинает и черновик не портит.
+    # Следующий «Уточнить» новый раунд не начинает: лимит исчерпан, поэтому
+    # открывается ручное заполнение с уже разобранными полями.
     await feed_callback(
         dp,
         bot,
@@ -623,8 +891,7 @@ async def test_clarification_rounds_are_capped(
         message_id=_draft_message_id(session_fake),
     )
 
-    assert session_fake.answered[-1]["text"] == CLARIFICATION_LIMIT_TEXT
-    assert session_fake.answered[-1]["show_alert"] is True
+    assert "Не удалось распознать задание" in session_fake.edits[-1]["text"]
     assert len(draft_calls) == 1 + MAX_CLARIFICATION_ROUNDS
     assert await _state(dp, bot, user_id) == HomeworkStates.confirming
 
@@ -650,7 +917,6 @@ async def test_clarification_rounds_are_capped(
         (404, "Сначала нажмите /start"),
         (400, "Вы ещё не в группе."),
         (403, "У вас нет права добавлять задания"),
-        (500, "Сервис временно недоступен"),
     ],
 )
 async def test_draft_api_error_messages(
@@ -672,7 +938,28 @@ async def test_draft_api_error_messages(
 
 
 @pytest.mark.anyio
-async def test_draft_connect_error_reports_service_unavailable(
+async def test_draft_server_error_opens_manual_fallback(
+    dp, bot, session_fake, monkeypatch
+) -> None:
+    """500/502/503 от LLM не теряют текст: открывается ручное заполнение."""
+    async def fake_draft(*args, **kwargs) -> dict:
+        raise ApiError(503, "llm is down")
+
+    _patch(monkeypatch, draft_homework=fake_draft)
+
+    await feed_message(dp, bot, "матан №5", 2031)
+
+    text = session_fake.sent[-1]["text"]
+    assert "Не удалось распознать задание. Заполните поля вручную." in text
+    assert "матан №5" in text
+    buttons = _buttons(session_fake.sent[-1]["reply_markup"])
+    assert "homework.add.manual.description" in buttons
+    assert "homework.add.preview.confirm" in buttons
+    assert await _state(dp, bot, 2031) == HomeworkStates.confirming
+
+
+@pytest.mark.anyio
+async def test_draft_connect_error_opens_manual_fallback(
     dp, bot, session_fake, monkeypatch
 ) -> None:
     async def fake_draft(*args, **kwargs) -> dict:
@@ -682,7 +969,9 @@ async def test_draft_connect_error_reports_service_unavailable(
 
     await feed_message(dp, bot, "матан №5", 2030)
 
-    assert "Сервис временно недоступен" in session_fake.sent[-1]["text"]
+    assert "Не удалось распознать задание" in session_fake.sent[-1]["text"]
+    assert "матан №5" in session_fake.sent[-1]["text"]
+    assert await _state(dp, bot, 2030) == HomeworkStates.confirming
 
 
 @pytest.mark.anyio
@@ -941,10 +1230,10 @@ async def test_media_in_confirming_is_added_to_draft(
     assert "Вложения: 1 шт." in edit["text"]
     # Клавиатура подтверждения остаётся на месте.
     assert _buttons(edit["reply_markup"]) == [
-        "hw_scope:toggle",
-        "hw:confirm",
-        "hw:cancel",
-        "hw:clarify",
+        "homework.add.preview.scope",
+        "homework.add.preview.confirm",
+        "homework.add.preview.cancel",
+        "homework.add.preview.clarify",
     ]
 
     await feed_message(
@@ -1199,8 +1488,8 @@ async def test_confirm_falls_back_to_file_id_when_download_fails(
     )
 
     assert save_calls[0][6] == [PHOTO_ATTACHMENT]
-    # Задание всё равно сохранено.
-    assert "Записал" in session_fake.edits[-1]["text"]
+    # Задание всё равно сохранено: открыта карточка.
+    assert "📋 Задание" in session_fake.edits[-1]["text"]
 
 
 @pytest.mark.anyio
@@ -2042,7 +2331,7 @@ async def test_participant_without_right_gets_personal_draft(
     preview = session_fake.sent[-1]
     assert "👤 Личное задание (видно только вам)" in preview["text"]
     # Переключать нечего: кнопки области нет.
-    assert "hw_scope:toggle" not in _buttons(preview["reply_markup"])
+    assert "homework.add.preview.scope" not in _buttons(preview["reply_markup"])
 
     await feed_callback(
         dp, bot, "hw:confirm", 2101, message_id=preview["message_id"]
@@ -2063,7 +2352,7 @@ async def test_scope_toggle_switches_group_and_personal(
     await feed_callback(
         dp,
         bot,
-        "hw_scope:toggle",
+        "homework.add.preview.scope",
         2102,
         message_id=preview["message_id"],
         update_id=3,
@@ -2076,7 +2365,7 @@ async def test_scope_toggle_switches_group_and_personal(
     await feed_callback(
         dp,
         bot,
-        "hw_scope:toggle",
+        "homework.add.preview.scope",
         2102,
         message_id=preview["message_id"],
         update_id=4,

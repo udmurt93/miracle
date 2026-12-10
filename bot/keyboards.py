@@ -11,6 +11,15 @@ from aiogram.types import (
 from bot.config import settings as bot_settings
 
 from bot.formatting import (
+    ADD_PREVIEW_CANCEL_CALLBACK,
+    ADD_PREVIEW_CLARIFY_CALLBACK,
+    ADD_PREVIEW_CONFIRM_CALLBACK,
+    ADD_PREVIEW_DUPLICATE_FORCE_CALLBACK,
+    ADD_PREVIEW_DUPLICATE_SKIP_CALLBACK,
+    ADD_MANUAL_DEADLINE_CALLBACK,
+    ADD_MANUAL_DEADLINE_NONE_CALLBACK,
+    ADD_MANUAL_DESCRIPTION_CALLBACK,
+    ADD_MANUAL_SUBJECT_CALLBACK,
     NOTIFICATION_TIME_PRESETS,
     NOTIFICATION_TIMEZONE_OFFSETS,
     SCOPE_TOGGLE_CALLBACK,
@@ -48,10 +57,14 @@ from bot_shared.labels import (
     BTN_APPEND,
     BTN_BACK,
     BTN_CANCEL,
+    BTN_CLARIFY,
+    BTN_CONFIRM,
     BTN_COPY_FROM_GROUP,
     BTN_CREATE_OWN,
     BTN_DELETE_CONFIRM,
     BTN_DISCARD_CONFIRM,
+    BTN_DUPLICATE_FORCE,
+    BTN_DUPLICATE_SKIP,
     BTN_EDIT_LESSONS,
     BTN_FILL_DAY,
     BTN_GROUP,
@@ -59,6 +72,10 @@ from bot_shared.labels import (
     BTN_IMPORT,
     BTN_IMPORT_SAVE,
     BTN_LEAVE_GROUP,
+    BTN_MANUAL_DEADLINE,
+    BTN_MANUAL_DESCRIPTION,
+    BTN_MANUAL_NO_DEADLINE,
+    BTN_MANUAL_SUBJECT,
     BTN_MEMBERS,
     BTN_MODE_BIWEEKLY,
     BTN_MODE_PARITY,
@@ -286,22 +303,24 @@ def homework_confirmation_keyboard(
                 *toggle_rows,
                 [
                     InlineKeyboardButton(
-                        text="🔁 Это то же самое (не создавать)",
-                        callback_data="hw:dup_skip",
+                        text=BTN_DUPLICATE_SKIP,
+                        callback_data=ADD_PREVIEW_DUPLICATE_SKIP_CALLBACK,
                     ),
                 ],
                 [
                     InlineKeyboardButton(
-                        text="➕ Добавить всё равно",
-                        callback_data="hw:confirm",
+                        text=BTN_DUPLICATE_FORCE,
+                        callback_data=ADD_PREVIEW_DUPLICATE_FORCE_CALLBACK,
                     ),
                 ],
                 [
                     InlineKeyboardButton(
-                        text="✏️ Уточнить", callback_data="hw:clarify"
+                        text=BTN_CLARIFY,
+                        callback_data=ADD_PREVIEW_CLARIFY_CALLBACK,
                     ),
                     InlineKeyboardButton(
-                        text="❌ Отмена", callback_data="hw:cancel"
+                        text=BTN_CANCEL,
+                        callback_data=ADD_PREVIEW_CANCEL_CALLBACK,
                     ),
                 ],
             ]
@@ -311,12 +330,100 @@ def homework_confirmation_keyboard(
         inline_keyboard=[
             *toggle_rows,
             [
-                InlineKeyboardButton(text="✅ Всё верно", callback_data="hw:confirm"),
-                InlineKeyboardButton(text="❌ Отменить", callback_data="hw:cancel"),
+                InlineKeyboardButton(
+                    text=BTN_CONFIRM,
+                    callback_data=ADD_PREVIEW_CONFIRM_CALLBACK,
+                ),
+                InlineKeyboardButton(
+                    text=BTN_CANCEL,
+                    callback_data=ADD_PREVIEW_CANCEL_CALLBACK,
+                ),
             ],
             [
-                InlineKeyboardButton(text="🔄 Уточнить", callback_data="hw:clarify"),
+                InlineKeyboardButton(
+                    text=BTN_CLARIFY,
+                    callback_data=ADD_PREVIEW_CLARIFY_CALLBACK,
+                ),
             ],
+        ]
+    )
+
+
+def homework_manual_keyboard(
+    *,
+    scope: str = "group",
+    can_toggle_scope: bool = False,
+) -> InlineKeyboardMarkup:
+    """Клавиатура ручного заполнения нового ДЗ (fallback без LLM).
+
+    Пять смысловых кнопок и переключатель области — укладывается в лимит VK
+    10 кнопок / 6 рядов. «Описание» обязательно, но кнопку не скрываем:
+    пользователь должен видеть, чего не хватает.
+    """
+    rows: list[list[InlineKeyboardButton]] = []
+    if can_toggle_scope:
+        toggle_text = (
+            SCOPE_TOGGLE_TO_GROUP_TEXT
+            if scope == "personal"
+            else SCOPE_TOGGLE_TO_PERSONAL_TEXT
+        )
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=toggle_text,
+                    callback_data=SCOPE_TOGGLE_CALLBACK,
+                )
+            ]
+        )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text=BTN_MANUAL_SUBJECT,
+                callback_data=ADD_MANUAL_SUBJECT_CALLBACK,
+            ),
+            InlineKeyboardButton(
+                text=BTN_MANUAL_DESCRIPTION,
+                callback_data=ADD_MANUAL_DESCRIPTION_CALLBACK,
+            ),
+        ]
+    )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text=BTN_MANUAL_DEADLINE,
+                callback_data=ADD_MANUAL_DEADLINE_CALLBACK,
+            ),
+            InlineKeyboardButton(
+                text=BTN_MANUAL_NO_DEADLINE,
+                callback_data=ADD_MANUAL_DEADLINE_NONE_CALLBACK,
+            ),
+        ]
+    )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text=BTN_CONFIRM,
+                callback_data=ADD_PREVIEW_CONFIRM_CALLBACK,
+            ),
+            InlineKeyboardButton(
+                text=BTN_CANCEL,
+                callback_data=ADD_PREVIEW_CANCEL_CALLBACK,
+            ),
+        ]
+    )
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def homework_add_prompt_keyboard() -> InlineKeyboardMarkup:
+    """«❌ Отмена» на приглашении прислать задание — выход в список."""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=BTN_CANCEL,
+                    callback_data=ADD_PREVIEW_CANCEL_CALLBACK,
+                )
+            ]
         ]
     )
 

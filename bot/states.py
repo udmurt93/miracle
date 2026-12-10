@@ -29,6 +29,9 @@ class OnboardingStates(StatesGroup):
 class HomeworkStates(StatesGroup):
     confirming = State()
     waiting_for_clarification = State()
+    manual_subject = State()
+    manual_description = State()
+    manual_deadline = State()
 
 
 class ScheduleStates(StatesGroup):

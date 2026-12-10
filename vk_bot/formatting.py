@@ -29,6 +29,9 @@ from bot_shared.texts import (
     HOMEWORK_DELETE_CONFIRM_TEXT,
     HOMEWORK_FILES_DELETE_HINT,
     HOMEWORK_FILES_HEADER,
+    HOMEWORK_MANUAL_NO_DESCRIPTION_TEXT,
+    HOMEWORK_MANUAL_NO_SUBJECT_TEXT,
+    HOMEWORK_MANUAL_PREVIEW_TITLE,
     HOMEWORK_NO_DEADLINE_TEXT,
     HOMEWORK_NO_SUBJECT_TEXT,
     HOMEWORK_OVERDUE_TEXT,
@@ -684,6 +687,43 @@ def format_homework_draft(
             f"{_truncate_plain(existing, DRAFT_DESCRIPTION_LIMIT)}"
         )
 
+    return "\n".join(lines)
+
+
+def format_homework_manual_draft(
+    draft: dict,
+    attachments_count: int = 0,
+    scope: str = "group",
+    can_toggle_scope: bool = False,
+) -> str:
+    """Предпросмотр ручного черновика без LLM: тот же экран, что в TG."""
+    subject = draft.get("subject")
+    description = (draft.get("description") or "").strip()
+    deadline = format_deadline(draft.get("deadline"))
+    deadline_text = deadline if deadline is not None else DRAFT_NO_DEADLINE
+
+    subject_text = subject or HOMEWORK_MANUAL_NO_SUBJECT_TEXT
+    description_text = (
+        _truncate_plain(description, DRAFT_DESCRIPTION_LIMIT)
+        if description
+        else HOMEWORK_MANUAL_NO_DESCRIPTION_TEXT
+    )
+    if scope == "personal":
+        scope_text = (
+            SCOPE_PERSONAL_LABEL if can_toggle_scope else SCOPE_PERSONAL_ONLY_HINT
+        )
+    else:
+        scope_text = SCOPE_GROUP_LABEL
+
+    lines = [
+        HOMEWORK_MANUAL_PREVIEW_TITLE,
+        scope_text,
+        f"Предмет: {subject_text}",
+        f"Задание: {description_text}",
+        f"Срок: {deadline_text}",
+    ]
+    if attachments_count > 0:
+        lines.append(f"{DRAFT_ATTACHMENTS_PREFIX} {attachments_count} шт.")
     return "\n".join(lines)
 
 

@@ -56,6 +56,15 @@ from aiogram.types import (
 from bot import api_client
 from bot.api_client import ApiError
 from bot.formatting import (
+    ADD_MANUAL_DEADLINE_CALLBACK,
+    ADD_MANUAL_DEADLINE_NONE_CALLBACK,
+    ADD_MANUAL_DESCRIPTION_CALLBACK,
+    ADD_MANUAL_SUBJECT_CALLBACK,
+    ADD_PREVIEW_CANCEL_CALLBACK,
+    ADD_PREVIEW_CLARIFY_CALLBACK,
+    ADD_PREVIEW_CONFIRM_CALLBACK,
+    ADD_PREVIEW_DUPLICATE_FORCE_CALLBACK,
+    ADD_PREVIEW_DUPLICATE_SKIP_CALLBACK,
     ADD_START_CALLBACK,
     CARD_BACK_CALLBACK_PREFIX,
     CARD_CALLBACK_PREFIX,
@@ -101,12 +110,12 @@ from bot.formatting import (
     SORT_BY_SUBJECT,
     TEXT_EXPECTED_HINT,
     edit_cancel_keyboard,
-    format_deadline,
     format_homework_attachments_screen,
     format_homework_card,
     format_homework_deadline_menu,
     format_homework_delete_confirm,
     format_homework_draft,
+    format_homework_manual_draft,
     format_homework_edit_menu,
     format_homework_list,
     format_search_results,
@@ -116,7 +125,9 @@ from bot.handlers.start import MENU_HINT_TEXT
 from bot.keyboards import (
     MAIN_MENU_BUTTONS,
     empty_keyboard,
+    homework_add_prompt_keyboard,
     homework_confirmation_keyboard,
+    homework_manual_keyboard,
     main_menu_keyboard,
     onboarding_keyboard,
     search_cancel_keyboard,
@@ -124,6 +135,11 @@ from bot.keyboards import (
 from bot.states import HomeworkEditStates, HomeworkStates, SearchStates
 from bot_shared.texts import (
     HOMEWORK_ADD_PROMPT_TEXT,
+    HOMEWORK_MANUAL_DEADLINE_INVALID_TEXT,
+    HOMEWORK_MANUAL_DEADLINE_PROMPT,
+    HOMEWORK_MANUAL_DESCRIPTION_PROMPT,
+    HOMEWORK_MANUAL_DESCRIPTION_REQUIRED_TEXT,
+    HOMEWORK_MANUAL_SUBJECT_PROMPT,
     SEARCH_EMPTY_QUERY_TEXT,
     SEARCH_PROMPT_TEXT,
 )
@@ -137,12 +153,6 @@ GENERIC_ERROR_TEXT = "Что-то пошло не так. Попробуйте �
 STALE_CONFIRMATION_TEXT = "Это подтверждение устарело, отправьте задание заново"
 CLARIFICATION_PROMPT_TEXT = "Напишите уточнение: предмет, дату или что уточнить."
 CANCELLED_TEXT = "Отменено, задание не записано"
-DUPLICATE_SKIPPED_TEXT = (
-    "Ок, дубликат не создан — оставлено существующее задание."
-)
-CLARIFICATION_LIMIT_TEXT = (
-    "Слишком много уточнений. Подтвердите черновик или отправьте задание заново."
-)
 
 # Сколько раундов уточнения допускаем на один черновик. Каждый раунд — это
 # повторный разбор в LLM, а в промпт уходит исходный текст плюс ВЕСЬ список
@@ -216,25 +226,6 @@ async def _is_not_command(message: Message) -> bool:
     if text in MAIN_MENU_BUTTONS:
         return False
     return not text.startswith("/")
-
-
-def _describe(result: dict) -> str:
-    """Короткое описание задания в формате «[предмет] описание»."""
-    subject = result.get("subject")
-    description = result.get("description") or ""
-    if subject:
-        return f"[{subject}] {description}".strip()
-    return description
-
-
-def _format_saved_result(result: dict) -> str:
-    """Собрать ответ на подтверждённый черновик."""
-    description = _describe(result)
-    deadline = format_deadline(result.get("deadline"))
-    suffix = "Срок не указан" if deadline is None else f"Срок: {deadline}"
-    if result.get("is_duplicate"):
-        return f"Это задание уже есть: {description}. {suffix}"
-    return f"Записал: {description}. {suffix}"
 
 
 def _api_error_text(error: ApiError) -> tuple[str, InlineKeyboardMarkup | None]:
@@ -383,6 +374,103 @@ async def _can_post_homework(telegram_user_id: int) -> bool:
     return bool(group and group.get("can_post"))
 
 
+def _manual_draft_from(raw_text: str, fallback: dict | None = None) -> dict:
+    """Собрать ручной черновик, не теряя уже введённые поля.
+
+    Если LLM уже что-то разобрала (ошибка случилась на уточнении), берём её
+    subject/description/deadline; иначе подставляем исходный текст в описание,
+    чтобы пользователю не пришлось набирать его заново.
+    """
+    draft = dict(fallback or {})
+    if not (draft.get("description") or "").strip():
+        draft["description"] = raw_text
+    if "subject" not in draft:
+        draft["subject"] = None
+    if "deadline" not in draft:
+        draft["deadline"] = None
+    draft["deadline_from_schedule"] = False
+    draft["needs_clarification"] = False
+    draft["clarification_question"] = None
+    draft["is_duplicate"] = False
+    draft["duplicate_of_id"] = None
+    draft["duplicate_description"] = None
+    draft["manual"] = True
+    return draft
+
+
+async def _show_manual_preview(
+    message: Message,
+    state: FSMContext,
+    raw_text: str,
+    clarifications: list[str],
+    attachments: list[dict],
+    scope: str,
+    can_toggle_scope: bool,
+    *,
+    fallback_draft: dict | None = None,
+    edit_message_id: int | None = None,
+) -> None:
+    """Открыть `homework.add.preview` в ручном режиме.
+
+    Текст/вложения сохраняются в FSM: подтверждение и повторное редактирование
+    полей работают без LLM. Ошибка сети или 5xx при разборе больше не тупик.
+    """
+    draft = _manual_draft_from(raw_text, fallback_draft)
+    text = format_homework_manual_draft(
+        draft,
+        attachments_count=len(attachments),
+        scope=scope,
+        can_toggle_scope=can_toggle_scope,
+    )
+    keyboard = homework_manual_keyboard(
+        scope=scope, can_toggle_scope=can_toggle_scope
+    )
+    if edit_message_id is None:
+        sent = await message.answer(text, parse_mode="HTML", reply_markup=keyboard)
+        draft_message_id = sent.message_id
+    else:
+        draft_message_id = edit_message_id
+        try:
+            await message.bot.edit_message_text(
+                text,
+                chat_id=message.chat.id,
+                message_id=edit_message_id,
+                parse_mode="HTML",
+                reply_markup=keyboard,
+            )
+        except TelegramBadRequest as error:
+            if "message is not modified" not in str(error):
+                raise
+
+    await state.set_state(HomeworkStates.confirming)
+    await state.update_data(
+        raw_text=raw_text,
+        clarifications=clarifications,
+        draft=draft,
+        draft_message_id=draft_message_id,
+        attachments=list(attachments),
+        scope=scope,
+        can_toggle_scope=can_toggle_scope,
+    )
+
+
+async def _return_to_manual_preview(
+    message: Message, state: FSMContext, draft: dict
+) -> None:
+    """Вернуться в ручной предпросмотр после ввода поля."""
+    data = await state.get_data()
+    await state.set_state(HomeworkStates.confirming)
+    await state.update_data(draft=draft)
+    await _refresh_draft_preview(
+        message,
+        draft,
+        list(data.get("attachments") or []),
+        data.get("draft_message_id"),
+        scope=data.get("scope") or HOMEWORK_SCOPE_GROUP,
+        can_toggle_scope=bool(data.get("can_toggle_scope")),
+    )
+
+
 async def _start_draft(
     message: Message,
     state: FSMContext,
@@ -390,6 +478,7 @@ async def _start_draft(
     clarifications: list[str],
     attachments: list[dict] | None = None,
     scope: str | None = None,
+    fallback_draft: dict | None = None,
 ) -> None:
     """Разобрать текст и показать предпросмотр с кнопками подтверждения.
 
@@ -407,6 +496,9 @@ async def _start_draft(
     `scope` (Шаг 23.2): None — решаем по праву публикации (есть право →
     групповое, нет → личное); явное значение сохраняется при уточнении
     черновика, чтобы переключение области не сбрасывалось.
+
+    `fallback_draft` (Шаг 29.5b) — уже введённые поля. Если LLM недоступна,
+    они не теряются: открываем ручное заполнение поверх них.
     """
     attachments = list(attachments or [])
     can_toggle_scope = await _can_post_homework(message.from_user.id)
@@ -425,13 +517,36 @@ async def _start_draft(
             message.from_user.id, raw_text, clarifications, scope=scope
         )
     except ApiError as error:
+        if error.status_code >= 500:
+            # 502/503 — LLM недоступна: не показываем общую ошибку и не теряем
+            # введённый текст, а открываем ручное заполнение.
+            _log_api_error(error, "draft_homework")
+            await _show_manual_preview(
+                message,
+                state,
+                raw_text,
+                clarifications,
+                attachments,
+                scope,
+                can_toggle_scope,
+                fallback_draft=fallback_draft,
+            )
+            return
         await state.clear()
         await _handle_api_error(message, error, "draft_homework")
         return
     except (httpx.ConnectError, httpx.TimeoutException) as error:
-        await state.clear()
         logger.warning("Backend unavailable on draft_homework: %s", error)
-        await message.answer(SERVICE_UNAVAILABLE_TEXT)
+        await _show_manual_preview(
+            message,
+            state,
+            raw_text,
+            clarifications,
+            attachments,
+            scope,
+            can_toggle_scope,
+            fallback_draft=fallback_draft,
+        )
         return
     except Exception:  # noqa: BLE001 — не роняем polling из-за одного апдейта
         await state.clear()
@@ -482,16 +597,29 @@ async def _refresh_draft_preview(
     оказалось (состояние выставлено не этим кодом), присылаем новый
     предпросмотр и запоминаем его id.
     """
-    text = format_homework_draft(
-        draft,
-        attachments_count=len(attachments),
-        scope=scope,
-        can_toggle_scope=can_toggle_scope,
+    text = (
+        format_homework_manual_draft(
+            draft,
+            attachments_count=len(attachments),
+            scope=scope,
+            can_toggle_scope=can_toggle_scope,
+        )
+        if draft.get("manual")
+        else format_homework_draft(
+            draft,
+            attachments_count=len(attachments),
+            scope=scope,
+            can_toggle_scope=can_toggle_scope,
+        )
     )
-    keyboard = homework_confirmation_keyboard(
-        is_duplicate=bool(draft.get("is_duplicate")),
-        scope=scope,
-        can_toggle_scope=can_toggle_scope,
+    keyboard = (
+        homework_manual_keyboard(scope=scope, can_toggle_scope=can_toggle_scope)
+        if draft.get("manual")
+        else homework_confirmation_keyboard(
+            is_duplicate=bool(draft.get("is_duplicate")),
+            scope=scope,
+            can_toggle_scope=can_toggle_scope,
+        )
     )
     if draft_message_id is None:
         sent = await message.answer(text, parse_mode="HTML", reply_markup=keyboard)
@@ -623,7 +751,17 @@ async def _confirm_draft(
 
     `scope` (Шаг 23.2) — выбранная область: `group` (проверит право
     публикации) или `personal` (личное задание участника).
+
+    После сохранения открываем карточку нового задания (раздел 2.2), а не
+    оставляем текст-подтверждение: это одинаковое правило для TG и VK.
     """
+    if draft.get("manual") and not (draft.get("description") or "").strip():
+        # Описание обязательно: не сохраняем частичный черновик.
+        await callback.answer(
+            HOMEWORK_MANUAL_DESCRIPTION_REQUIRED_TEXT, show_alert=True
+        )
+        return
+
     # Скачиваем файлы до запроса: если это не удалось, задание всё равно
     # сохранится с telegram_file_id (см. _prepare_attachments_for_save).
     prepared_attachments = await _prepare_attachments_for_save(
@@ -661,7 +799,15 @@ async def _confirm_draft(
 
     await state.clear()
     await callback.answer()
-    await _edit_message(callback, _format_saved_result(result))
+    await _show_card_message(
+        callback,
+        result,
+        False,
+        SORT_BY_DEADLINE,
+        0,
+        "list",
+        edit=True,
+    )
 
 
 async def _send_homework_list(
@@ -962,6 +1108,7 @@ async def handle_search_back(callback: CallbackQuery, state: FSMContext) -> None
 
 
 @router.callback_query(F.data == ADD_START_CALLBACK)
+@router.callback_query(F.data == "hw_add")
 async def handle_add_start(callback: CallbackQuery, state: FSMContext) -> None:
     """Primary «➕ Добавить»: приглашение прислать задание свободным текстом.
 
@@ -970,7 +1117,9 @@ async def handle_add_start(callback: CallbackQuery, state: FSMContext) -> None:
     """
     await state.clear()
     await callback.answer()
-    await callback.message.answer(HOMEWORK_ADD_PROMPT_TEXT)
+    await callback.message.answer(
+        HOMEWORK_ADD_PROMPT_TEXT, reply_markup=homework_add_prompt_keyboard()
+    )
 
 
 @router.message(F.chat.type == ChatType.PRIVATE, StateFilter(None), F.text, _is_not_command)
@@ -1013,7 +1162,8 @@ async def handle_clarification_text(message: Message, state: FSMContext) -> None
 
     clarifications = [*(data.get("clarifications") or []), text]
     # Вложения и область переживают уточнение: повторный разбор не должен
-    # терять файл или сбрасывать выбранное «только для себя».
+    # терять файл или сбрасывать выбранное «только для себя». При ошибке LLM
+    # текущие поля тоже сохраняются и открывается ручное заполнение.
     await _start_draft(
         message,
         state,
@@ -1021,6 +1171,7 @@ async def handle_clarification_text(message: Message, state: FSMContext) -> None
         clarifications,
         attachments=data.get("attachments") or [],
         scope=data.get("scope"),
+        fallback_draft=data.get("draft"),
     )
 
 
@@ -1125,15 +1276,58 @@ async def handle_unsupported_content(message: Message) -> None:
     await message.answer(UNSUPPORTED_CONTENT_TEXT)
 
 
-@router.callback_query(F.data.startswith("hw:"))
+def _draft_action(callback_data: str) -> str:
+    """Свести канонические Action ID и старые `hw:*` к одному действию."""
+    canonical = {
+        ADD_PREVIEW_CONFIRM_CALLBACK: "confirm",
+        ADD_PREVIEW_DUPLICATE_FORCE_CALLBACK: "confirm",
+        ADD_PREVIEW_DUPLICATE_SKIP_CALLBACK: "dup_skip",
+        ADD_PREVIEW_CLARIFY_CALLBACK: "clarify",
+        ADD_PREVIEW_CANCEL_CALLBACK: "cancel",
+        ADD_MANUAL_SUBJECT_CALLBACK: "manual_subject",
+        ADD_MANUAL_DESCRIPTION_CALLBACK: "manual_description",
+        ADD_MANUAL_DEADLINE_CALLBACK: "manual_deadline",
+        ADD_MANUAL_DEADLINE_NONE_CALLBACK: "manual_deadline_none",
+    }
+    if callback_data in canonical:
+        return canonical[callback_data]
+    if callback_data.startswith("hw:"):
+        return callback_data.split(":", 1)[1]
+    return callback_data
+
+
+async def _leave_draft_to_list(
+    callback: CallbackQuery, state: FSMContext
+) -> None:
+    """«Отмена»/«Не добавлять»: ничего не сохраняем и открываем список."""
+    await state.clear()
+    await callback.answer()
+    await _send_homework_list(
+        callback.message,
+        False,
+        user_id=callback.from_user.id,
+        edit=True,
+    )
+
+
+@router.callback_query(
+    F.data.startswith("hw:")
+    | F.data.startswith("homework.add.preview.")
+    | F.data.startswith("homework.add.manual.")
+)
 async def handle_homework_callback(callback: CallbackQuery, state: FSMContext) -> None:
-    """Кнопки подтверждения черновика: сохранить, уточнить, отменить."""
-    action = callback.data.split(":", 1)[1]
+    """Кнопки предпросмотра: подтвердить, уточнить, область, отмена, дубликат."""
+    action = _draft_action(callback.data)
     data = await state.get_data()
     draft = data.get("draft")
     raw_text = data.get("raw_text")
 
     if draft is None or raw_text is None:
+        if action == "cancel":
+            # «Отмена» на приглашении «➕ Добавить»: черновика ещё нет, но
+            # выход в список должен работать.
+            await _leave_draft_to_list(callback, state)
+            return
         # Кнопка от старого черновика: состояние уже сброшено или бот
         # перезапускался (MemoryStorage). Сохранять нечего.
         await callback.answer(STALE_CONFIRMATION_TEXT, show_alert=True)
@@ -1142,6 +1336,12 @@ async def handle_homework_callback(callback: CallbackQuery, state: FSMContext) -
     if not _is_current_draft_message(callback, data):
         # Кнопка нажата на предыдущем предпросмотре (бот уже прислал новый).
         await callback.answer(STALE_CONFIRMATION_TEXT, show_alert=True)
+        return
+
+    if action == SCOPE_TOGGLE_CALLBACK:
+        # Канонический callback области перехватывается этим общим фильтром
+        # раньше отдельного хендлера — делегируем ему.
+        await handle_scope_toggle(callback, state)
         return
 
     if action == "confirm":
@@ -1156,23 +1356,65 @@ async def handle_homework_callback(callback: CallbackQuery, state: FSMContext) -
     elif action == "clarify":
         clarifications = data.get("clarifications") or []
         if len(clarifications) >= MAX_CLARIFICATION_ROUNDS:
-            # Черновик не трогаем: подтвердить его всё ещё можно, а вот новый
-            # раунд уточнения не начинаем — иначе промпт растёт без предела.
-            await callback.answer(CLARIFICATION_LIMIT_TEXT, show_alert=True)
+            # Лимит исчерпан: не крутим уточнения бесконечно, а переходим к
+            # ручному заполнению с уже введёнными данными.
+            await callback.answer()
+            await _show_manual_preview(
+                callback.message,
+                state,
+                raw_text,
+                clarifications,
+                list(data.get("attachments") or []),
+                data.get("scope") or HOMEWORK_SCOPE_GROUP,
+                bool(data.get("can_toggle_scope")),
+                fallback_draft=draft,
+                edit_message_id=data.get("draft_message_id"),
+            )
             return
         await state.set_state(HomeworkStates.waiting_for_clarification)
         await callback.answer()
         await callback.message.answer(CLARIFICATION_PROMPT_TEXT)
     elif action == "dup_skip":
         # Пользователь выбрал не создавать дубль: только чистим состояние и
-        # гасим кнопки, к бэкенду не ходим.
-        await state.clear()
-        await callback.answer()
-        await _edit_message(callback, DUPLICATE_SKIPPED_TEXT)
+        # показываем список, к бэкенду не ходим.
+        await _leave_draft_to_list(callback, state)
     elif action == "cancel":
-        await state.clear()
+        await _leave_draft_to_list(callback, state)
+    elif action == "manual_subject":
+        await state.set_state(HomeworkStates.manual_subject)
         await callback.answer()
-        await _edit_message(callback, CANCELLED_TEXT)
+        await callback.message.answer(
+            HOMEWORK_MANUAL_SUBJECT_PROMPT,
+            reply_markup=homework_add_prompt_keyboard(),
+        )
+    elif action == "manual_description":
+        await state.set_state(HomeworkStates.manual_description)
+        await callback.answer()
+        await callback.message.answer(
+            HOMEWORK_MANUAL_DESCRIPTION_PROMPT,
+            reply_markup=homework_add_prompt_keyboard(),
+        )
+    elif action == "manual_deadline":
+        await state.set_state(HomeworkStates.manual_deadline)
+        await callback.answer()
+        await callback.message.answer(
+            HOMEWORK_MANUAL_DEADLINE_PROMPT,
+            reply_markup=homework_add_prompt_keyboard(),
+        )
+    elif action == "manual_deadline_none":
+        updated = dict(draft)
+        updated["deadline"] = None
+        updated["deadline_from_schedule"] = False
+        await state.update_data(draft=updated)
+        await _refresh_draft_preview(
+            callback.message,
+            updated,
+            list(data.get("attachments") or []),
+            data.get("draft_message_id"),
+            scope=data.get("scope") or HOMEWORK_SCOPE_GROUP,
+            can_toggle_scope=bool(data.get("can_toggle_scope")),
+        )
+        await callback.answer("Срок убран")
     else:
         await callback.answer(STALE_CONFIRMATION_TEXT, show_alert=True)
 
@@ -1506,6 +1748,7 @@ async def handle_toggle(callback: CallbackQuery) -> None:
 
 
 @router.callback_query(F.data == SCOPE_TOGGLE_CALLBACK)
+@router.callback_query(F.data == "hw_scope:toggle")
 async def handle_scope_toggle(callback: CallbackQuery, state: FSMContext) -> None:
     """Переключить область черновика: для группы ↔ только для себя.
 
@@ -2018,6 +2261,84 @@ async def handle_edit_deadline_text(message: Message, state: FSMContext) -> None
         homework_id,
         {"deadline": parsed.isoformat(), "deadline_from_schedule": False},
     )
+
+
+# --- Ручное заполнение нового ДЗ (fallback без LLM, Шаг 29.5b) ---
+
+
+@router.message(
+    F.chat.type == ChatType.PRIVATE,
+    StateFilter(HomeworkStates.manual_subject),
+    F.text,
+    _is_not_command,
+)
+async def handle_manual_subject_text(message: Message, state: FSMContext) -> None:
+    """Предмет ручного черновика; «-» оставляет его пустым."""
+    text = (message.text or "").strip()
+    if not text:
+        return
+    data = await state.get_data()
+    draft = data.get("draft")
+    if draft is None:
+        await state.clear()
+        return
+    updated = dict(draft)
+    updated["subject"] = None if text in {"-", "—", "–"} else text
+    await _return_to_manual_preview(message, state, updated)
+
+
+@router.message(
+    F.chat.type == ChatType.PRIVATE,
+    StateFilter(HomeworkStates.manual_description),
+    F.text,
+    _is_not_command,
+)
+async def handle_manual_description_text(
+    message: Message, state: FSMContext
+) -> None:
+    """Описание обязательно: пустой ввод не сбрасывает шаг."""
+    text = (message.text or "").strip()
+    if not text:
+        await message.answer(
+            HOMEWORK_MANUAL_DESCRIPTION_REQUIRED_TEXT,
+            reply_markup=homework_add_prompt_keyboard(),
+        )
+        return
+    data = await state.get_data()
+    draft = data.get("draft")
+    if draft is None:
+        await state.clear()
+        return
+    updated = dict(draft)
+    updated["description"] = text
+    await _return_to_manual_preview(message, state, updated)
+
+
+@router.message(
+    F.chat.type == ChatType.PRIVATE,
+    StateFilter(HomeworkStates.manual_deadline),
+    F.text,
+    _is_not_command,
+)
+async def handle_manual_deadline_text(message: Message, state: FSMContext) -> None:
+    """Срок ручного черновика: непонятный формат не сбрасывает шаг."""
+    text = (message.text or "").strip()
+    data = await state.get_data()
+    draft = data.get("draft")
+    if draft is None:
+        await state.clear()
+        return
+    parsed = parse_deadline_input(text)
+    if parsed is None:
+        await message.answer(
+            HOMEWORK_MANUAL_DEADLINE_INVALID_TEXT,
+            reply_markup=homework_add_prompt_keyboard(),
+        )
+        return
+    updated = dict(draft)
+    updated["deadline"] = parsed.isoformat()
+    updated["deadline_from_schedule"] = False
+    await _return_to_manual_preview(message, state, updated)
 
 
 # --- Нетекстовые сообщения в текстовых FSM-шагах ---

@@ -35,6 +35,7 @@ from bot.formatting import (
     format_homework_draft,
     format_homework_edit_menu,
     format_homework_list,
+    format_homework_manual_draft,
     format_member_name,
     format_members,
     format_schedule_day,
@@ -390,6 +391,55 @@ def test_draft_shows_attachments_count() -> None:
 
     # Ноль вложений (и отрицательное значение) строку не добавляют.
     assert "Вложения" not in format_homework_draft(_draft(), attachments_count=0)
+
+
+# --- ручное заполнение без LLM (Шаг 29.5b) ---
+
+
+def test_manual_draft_text_shows_title_and_fields() -> None:
+    text = format_homework_manual_draft(_draft())
+
+    assert "Не удалось распознать задание. Заполните поля вручную." in text
+    assert "Предмет: Математика" in text
+    assert "Задание: №5, стр. 12" in text
+    assert "Срок: 05.10" in text
+
+
+def test_manual_draft_placeholders_for_empty_fields() -> None:
+    text = format_homework_manual_draft(
+        _draft(subject=None, description="", deadline=None)
+    )
+
+    assert "Предмет: не указан" in text
+    assert "Задание: не заполнено" in text
+    assert "Срок: не указан" in text
+
+
+def test_manual_draft_shows_scope_and_attachments() -> None:
+    text = format_homework_manual_draft(
+        _draft(), attachments_count=1, scope="personal", can_toggle_scope=True
+    )
+
+    assert "👤 Только для себя" in text
+    assert "Вложения: 1 шт." in text
+
+
+def test_manual_draft_without_publication_right_is_personal_only() -> None:
+    text = format_homework_manual_draft(
+        _draft(), scope="personal", can_toggle_scope=False
+    )
+
+    assert "личное задание (видно только вам)" in text.casefold()
+    assert "Сделать" not in text
+
+
+def test_manual_draft_html_escaped() -> None:
+    text = format_homework_manual_draft(
+        _draft(subject="<b>Математика</b>", description="5 & 6")
+    )
+
+    assert "&lt;b&gt;Математика&lt;/b&gt;" in text
+    assert "5 &amp; 6" in text
 
 
 # --- состав группы и права ---

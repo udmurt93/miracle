@@ -53,6 +53,9 @@ from bot_shared.texts import (
     HOMEWORK_NO_DEADLINE_TEXT,
     HOMEWORK_NO_SUBJECT_TEXT,
     HOMEWORK_OVERDUE_TEXT,
+    HOMEWORK_MANUAL_NO_DESCRIPTION_TEXT,
+    HOMEWORK_MANUAL_NO_SUBJECT_TEXT,
+    HOMEWORK_MANUAL_PREVIEW_TITLE,
     HOMEWORK_SCOPE_GROUP_TEXT,
     HOMEWORK_SCOPE_PERSONAL_TEXT,
     HOMEWORK_STATUS_DONE_TEXT,
@@ -178,7 +181,7 @@ SCOPE_PERSONAL_LABEL = "👤 Только для себя"
 SCOPE_PERSONAL_ONLY_HINT = "👤 Личное задание (видно только вам)"
 SCOPE_TOGGLE_TO_PERSONAL_TEXT = "👤 Сделать личным"
 SCOPE_TOGGLE_TO_GROUP_TEXT = "👥 Сделать групповым"
-SCOPE_TOGGLE_CALLBACK = "hw_scope:toggle"
+SCOPE_TOGGLE_CALLBACK = "homework.add.preview.scope"
 
 # --- Редактирование и удаление задания (Шаг 23.2) ---
 
@@ -209,7 +212,18 @@ CARD_BACK_CALLBACK_PREFIX = "hw_back:"
 CARD_TOGGLE_CALLBACK_PREFIX = "hw_toggle:"
 FILES_BACK_CALLBACK_PREFIX = "hw_files_back:"
 FILES_DELETE_CALLBACK_PREFIX = "hw_files_del:"
-ADD_START_CALLBACK = "hw_add"
+ADD_START_CALLBACK = "homework.add.start"
+# Добавление ДЗ: канонические callback'и совпадают с Action ID каталога.
+# Старые `hw:*` остаются рабочими алиасами в хендлере.
+ADD_PREVIEW_CONFIRM_CALLBACK = "homework.add.preview.confirm"
+ADD_PREVIEW_CLARIFY_CALLBACK = "homework.add.preview.clarify"
+ADD_PREVIEW_CANCEL_CALLBACK = "homework.add.preview.cancel"
+ADD_PREVIEW_DUPLICATE_SKIP_CALLBACK = "homework.add.preview.duplicate.skip"
+ADD_PREVIEW_DUPLICATE_FORCE_CALLBACK = "homework.add.preview.duplicate.force"
+ADD_MANUAL_SUBJECT_CALLBACK = "homework.add.manual.subject"
+ADD_MANUAL_DESCRIPTION_CALLBACK = "homework.add.manual.description"
+ADD_MANUAL_DEADLINE_CALLBACK = "homework.add.manual.deadline"
+ADD_MANUAL_DEADLINE_NONE_CALLBACK = "homework.add.manual.deadline.none"
 SEARCH_NEW_CALLBACK = "search:new"
 SEARCH_BACK_CALLBACK = "search:back"
 
@@ -886,6 +900,48 @@ def format_homework_draft(
             f"{_escape(_truncate(existing, DESCRIPTION_TEXT_LIMIT))}"
         )
 
+    return "\n".join(lines)
+
+
+def format_homework_manual_draft(
+    draft: dict,
+    attachments_count: int = 0,
+    scope: str = HOMEWORK_SCOPE_GROUP,
+    can_toggle_scope: bool = False,
+) -> str:
+    """Предпросмотр ручного черновика, когда LLM недоступна.
+
+    Те же поля, что у LLM-черновика, но заголовок честно говорит, что разбор
+    не удался. Описание обязательно для сохранения, поэтому пустое поле
+    показываем явно, а не оставляем строку пустой.
+    """
+    subject = draft.get("subject")
+    description = (draft.get("description") or "").strip()
+    deadline = format_deadline(draft.get("deadline"))
+    deadline_text = deadline if deadline is not None else DRAFT_NO_DEADLINE
+
+    subject_text = _escape(subject) if subject else HOMEWORK_MANUAL_NO_SUBJECT_TEXT
+    description_text = (
+        _escape(_truncate(description, DESCRIPTION_TEXT_LIMIT))
+        if description
+        else HOMEWORK_MANUAL_NO_DESCRIPTION_TEXT
+    )
+    if scope == HOMEWORK_SCOPE_PERSONAL:
+        scope_text = (
+            SCOPE_PERSONAL_LABEL if can_toggle_scope else SCOPE_PERSONAL_ONLY_HINT
+        )
+    else:
+        scope_text = SCOPE_GROUP_LABEL
+
+    lines = [
+        f"<b>{HOMEWORK_MANUAL_PREVIEW_TITLE}</b>",
+        scope_text,
+        f"Предмет: {subject_text}",
+        f"Задание: {description_text}",
+        f"Срок: {deadline_text}",
+    ]
+    if attachments_count > 0:
+        lines.append(f"{DRAFT_ATTACHMENTS_PREFIX} {attachments_count} шт.")
     return "\n".join(lines)
 
 
