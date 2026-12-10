@@ -91,6 +91,20 @@ def test_members_screen_shows_roles_and_pagination():
     assert "Права" not in text
 
 
+def test_members_screen_shows_typical_group_on_one_page():
+    members = [
+        {"vk_user_id": number, "first_name": f"Участник{number}"}
+        for number in range(1, 13)
+    ]
+
+    text, page, pages = formatting.format_members_screen(members)
+
+    assert page == 0
+    assert pages == 1
+    assert "Участник12" in text
+    assert "Страница" not in text
+
+
 def test_group_card_without_name_uses_fallback():
     status = {**STATUS, "name": None}
     assert formatting.group_name(status) == formatting.GROUP_NAME_FALLBACK
@@ -118,9 +132,9 @@ def test_group_settings_paginates_permission_list():
     text, page, pages = formatting.format_group_settings(members, "owner_only")
 
     assert text.count("VK #") == formatting.GROUP_SETTINGS_PAGE_SIZE
-    assert "Права участников (1–4 из 20):" in text
+    assert "Права участников (1–5 из 20):" in text
     assert page == 0
-    assert pages == 5
+    assert pages == 4
 
 
 def test_qr_caption_contains_code_and_vk_link():
@@ -164,6 +178,18 @@ def test_homework_list_and_card_are_plain_text():
     assert "Решить №5" in text
     assert "до 09.12" in text
     assert "<b>" not in text and "<i>" not in text
+
+
+def test_homework_list_with_five_items_fits_one_page():
+    items = [
+        _item(id=number, description=f"Задание {number}")
+        for number in range(1, 6)
+    ]
+
+    text = formatting.format_homework_list(items, user_id=100)
+
+    assert "Задание 5" in text
+    assert "Страница" not in text
 
 
 def test_homework_card_marks_completed_and_attachments():

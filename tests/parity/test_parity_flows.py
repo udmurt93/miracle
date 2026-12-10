@@ -815,7 +815,7 @@ async def test_schedule_back_from_manage_returns_same_view(tg, vk, backend):
 
 
 @pytest.mark.anyio
-async def test_vk_schedule_pagination_keeps_tabs_and_scope(vk, backend):
+async def test_vk_schedule_week_fits_one_screen(vk, backend):
     backend.entries = [
         {
             "id": 100 + index,
@@ -834,19 +834,22 @@ async def test_vk_schedule_pagination_keeps_tabs_and_scope(vk, backend):
     assert len(first.buttons) <= 10
     assert "• Эта неделя •" in first.buttons
     assert "👥 Общее" in first.buttons and "👤 Личное" in first.buttons
-    assert "Стр. ▶️" in first.buttons
-    contains(first, "страница 1 из 2", "предмет 0")
+    # Весь список помещается в одно сообщение: без «Стр.» и стрелок.
+    assert "Стр. ▶️" not in first.buttons
+    assert "Стр. ◀️" not in first.buttons
+    assert "страница" not in first.plain.casefold()
+    assert "<b>" not in first.text
+    contains(first, "предмет 0", "предмет 9")
 
-    second = _last(
+    # Старые сообщения с кнопкой «Стр. ▶️» не должны ломаться.
+    legacy = _last(
         await vk.callback(
             "sched:page", view="this_week", scope="group", page=2
         )
     )
-    assert len(second.buttons) <= 10
-    assert "• Эта неделя •" in second.buttons
-    assert "👥 Общее" in second.buttons and "👤 Личное" in second.buttons
-    contains(second, "страница 2 из 2", "предмет 8")
-    assert "предмет 0" not in second.plain.casefold()
+    assert "Стр. ▶️" not in legacy.buttons
+    assert "страница" not in legacy.plain.casefold()
+    contains(legacy, "предмет 0", "предмет 9")
 
 
 # --- 7.1. Расписание: настройка ---------------------------------------------
@@ -1204,8 +1207,8 @@ async def test_vk_schedule_day_pagination_keeps_day_and_scope(vk, backend):
         await vk.callback("sched:eday", scope="group", weekday=WEEKDAY)
     )
     assert len(first.buttons) <= 10
-    contains(first, "страница 1 из 3", "предмет 0")
-    assert sum(button.startswith("🗑") for button in first.buttons) == 4
+    contains(first, "страница 1 из 2", "предмет 0")
+    assert sum(button.startswith("🗑") for button in first.buttons) == 5
 
     second = _last(
         await vk.callback(
@@ -1213,17 +1216,9 @@ async def test_vk_schedule_day_pagination_keeps_day_and_scope(vk, backend):
         )
     )
     assert len(second.buttons) <= 10
-    contains(second, "страница 2 из 3", "предмет 4")
+    contains(second, "страница 2 из 2", "предмет 5")
     assert "предмет 0" not in second.plain.casefold()
-
-    third = _last(
-        await vk.callback(
-            "sched:eday", scope="group", weekday=WEEKDAY, page=2
-        )
-    )
-    assert len(third.buttons) <= 10
-    contains(third, "страница 3 из 3", "предмет 8")
-    assert sum(button.startswith("🗑") for button in third.buttons) == 1
+    assert sum(button.startswith("🗑") for button in second.buttons) == 4
 
 
 # --- 7.3. Расписание: режим недели ------------------------------------------

@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import html
 import logging
 import re
 from datetime import date, timedelta
@@ -117,9 +118,15 @@ PARITY_TEXT_MARKERS = ("чёт", "чет", "нечёт", "нечет", "числ
 SLOT_DETAIL_FIELDS = ("lesson_number", "lesson_time", "room", "teacher")
 
 
+# VK не принимает сообщение длиннее ~4096 символов, а `bot.edit` уходит в
+# отправку двумя сообщениями уже после 4000. Держим запас и листаем только
+# те редкие экраны, которые действительно не влезают в одно сообщение.
+VK_TEXT_SAFE_LIMIT = 3900
+
+
 def _plain(text: str) -> str:
     """HTML-форматтер TG → обычный текст VK."""
-    return re.sub(r"<[^>]+>", "", text)
+    return html.unescape(re.sub(r"<[^>]+>", "", text))
 
 
 def _is_callback(event) -> bool:
@@ -135,6 +142,9 @@ def _peer_id(event) -> int:
 
 
 async def _show(bot, event, text: str, keyboard: dict | None = None) -> None:
+    # Тексты расписания приходят из общих TG-форматтеров с HTML; VK его не
+    # понимает, поэтому разметку снимаем в одной точке.
+    text = _plain(text)
     if _is_callback(event):
         await bot.edit(event, text, keyboard)
     elif keyboard is not None:
@@ -256,7 +266,12 @@ def _normalize_view(view: str | None) -> str:
 async def _render_view(
     user_id: int, status: dict, view: str, scope: str, page: int = 1
 ) -> tuple[str, int] | None:
-    """Текст вкладки и число страниц. Сборка — форматтерами TG."""
+    """Текст вкладки и число страниц. Сборка — форматтерами TG.
+
+    По умолчанию показываем весь день/неделю одним сообщением, как в TG.
+    Пагинация остаётся только аварийным путём для расписаний, которые
+    физически не влезают в лимит текста VK.
+    """
     entries = await _load_entries(user_id, scope)
     items = await api_client.list_homework(
         user_id, include_archived=False, platform="vk"
@@ -274,7 +289,19 @@ async def _render_view(
             schedule_mode=mode,
             current_week_parity=parity,
         )
+        text, _ = bots_fmt.format_schedule(
+            entries,
+            is_personal=is_personal,
+            schedule_mode=mode,
+            current_week_parity=parity,
+            active=view,
+            homework_items=items,
+            telegram_user_id=user_id,
+        )
+        if len(_plain(text)) <= VK_TEXT_SAFE_LIMIT:
+            return text, 1
         pages = bots_fmt.page_count(len(week_entries), SCHEDULE_PAGE_SIZE)
+        page = max(1, min(int(page or 1), pages))
         text, _ = bots_fmt.format_schedule(
             entries,
             is_personal=is_personal,
@@ -295,7 +322,20 @@ async def _render_view(
         schedule_mode=mode,
         current_week_parity=parity,
     )
+    text, _ = bots_fmt.format_schedule_day(
+        entries,
+        items,
+        user_id,
+        target_date=target,
+        view_mode=view,
+        is_personal=is_personal,
+        schedule_mode=mode,
+        current_week_parity=parity,
+    )
+    if len(_plain(text)) <= VK_TEXT_SAFE_LIMIT:
+        return text, 1
     pages = bots_fmt.page_count(len(day_entries), SCHEDULE_PAGE_SIZE)
+    page = max(1, min(int(page or 1), pages))
     text, _ = bots_fmt.format_schedule_day(
         entries,
         items,
@@ -349,7 +389,7 @@ async def _show_schedule(
         await _show(
             bot,
             event,
-            _plain(text),
+            text,
             schedule_empty_keyboard(
                 active=view,
                 scope=scope,
@@ -702,7 +742,7 @@ def _day_fill_prompt(weekday: int, mode: str) -> str:
         if mode == bots_fmt.SCHEDULE_MODE_BIWEEKLY
         else bots_fmt.SCHEDULE_DAY_FILL_PROMPT_WEEKLY
     )
-    return _plain(template.format(day=bots_fmt.WEEKDAY_NAMES[weekday]))
+    return template.format(day=bots_fmt.WEEKDAY_NAMES[weekday])
 
 
 async def _load_status_for_add(bot, event, scope: str):
@@ -1446,7 +1486,7 @@ async def _recognize(bot, event) -> dict | None:
         draft, scope=scope, has_existing=has_existing
     )
     await _show(
-        bot, event, _plain(text), schedule_draft_keyboard(has_existing)
+        bot, event, text, schedule_draft_keyboard(has_existing)
     )
     return None
 
@@ -1470,7 +1510,7 @@ async def _show_preview(bot, event) -> dict | None:
     text, _ = bots_fmt.format_schedule_draft(
         data["import_draft"], scope=scope, has_existing=has_existing
     )
-    await _show(bot, event, _plain(text), schedule_draft_keyboard(has_existing))
+    await _show(bot, event, text, schedule_draft_keyboard(has_existing))
     return None
 
 

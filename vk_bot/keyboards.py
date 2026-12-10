@@ -103,8 +103,10 @@ MAX_INLINE_BUTTONS = 10
 MAX_INLINE_ROWS = 6
 MAX_MEMBER_BUTTONS = 8
 PERMISSION_BUTTONS_PER_ROW = 2
-GROUP_SETTINGS_PAGE_SIZE = 4
-MEMBERS_PAGE_SIZE = 6
+GROUP_SETTINGS_PAGE_SIZE = 5
+# Состав группы — обычный текст без кнопок на участника, поэтому в лимит
+# клавиатуры он не упирается. Показываем до 30 человек, как в Telegram.
+MEMBERS_PAGE_SIZE = 30
 
 
 def _payload(command: str, **extra) -> str:
@@ -245,10 +247,10 @@ def _member_platform(member: dict) -> tuple[str, int] | None:
 def settings_keyboard(
     members: list[dict], posting_policy: str, page: int = 0
 ) -> dict:
-    """Экран настроек: права по 4 на страницу, политика, выход и «Назад».
+    """Экран настроек: права по 5 на страницу, политика, выход и «Назад».
 
-    VK разрешает не больше 10 кнопок и 6 рядов: 2 ряда прав + политика +
-    выход + пагинация + «Назад» = максимум 6 рядов и 9 кнопок.
+    VK разрешает не больше 10 кнопок и 6 рядов: до 3 рядов прав + политика +
+    пагинация + ряд «Выйти/Назад» = максимум 6 рядов и 10 кнопок.
     """
     pages = max(
         1, (len(members) + GROUP_SETTINGS_PAGE_SIZE - 1) // GROUP_SETTINGS_PAGE_SIZE
@@ -299,10 +301,15 @@ def settings_keyboard(
             )
         ]
     )
-    rows.append([callback_button(BTN_LEAVE_GROUP, "group:leave")])
     if pages > 1:
         rows.append(_nav_row("group:settings", page, pages))
-    rows.append([callback_button(BTN_BACK, "group:back")])
+    # Выход и «Назад» делят ряд: иначе пять прав не укладываются в 6 рядов.
+    rows.append(
+        [
+            callback_button(BTN_LEAVE_GROUP, "group:leave"),
+            callback_button(BTN_BACK, "group:back"),
+        ]
+    )
     return keyboard(rows, inline=True)
 
 
@@ -334,12 +341,13 @@ def vk_invite_link(vk_app_id: int | None, invite_code: str) -> str:
 # --- Шаг 27.4: задания, расписание и уведомления ---
 #
 # VK разрешает не больше 10 кнопок и 6 рядов. Список режем на страницы по
-# четыре задания: каждая строка-задание ведёт в карточку, а действия над
+# пять заданий: каждая строка-задание ведёт в карточку, а действия над
 # заданием живут только в карточке (`docs/BOT_UX.md`, 7.1, 12.3).
+# Пять заданий (3 ряда) + действия + пагинация = 10 кнопок и 5 рядов.
 
-HOMEWORK_PAGE_SIZE = 4
+HOMEWORK_PAGE_SIZE = 5
 SCHEDULE_PAGE_SIZE = 8
-SCHEDULE_DAY_PAGE_SIZE = 4
+SCHEDULE_DAY_PAGE_SIZE = 5
 TIMEZONE_PAGE_SIZE = 7
 
 HOMEWORK_SCOPE_GROUP = "group"
@@ -409,11 +417,13 @@ def _page_slice(items: list, page: int, per_page: int) -> tuple[list, int, int]:
 
 
 def _nav_row(command: str, page: int, pages: int, **extra) -> list[dict]:
-    """Ряд «◀ / ▶» для длинного списка (стрелки влезают в лимит)."""
-    return [
-        callback_button("◀", command, page=max(0, page - 1), **extra),
-        callback_button("▶", command, page=min(pages - 1, page + 1), **extra),
-    ]
+    """Ряд «◀ / ▶»; на краях списка лишняя стрелка не показывается."""
+    row: list[dict] = []
+    if page > 0:
+        row.append(callback_button("◀", command, page=page - 1, **extra))
+    if page + 1 < pages:
+        row.append(callback_button("▶", command, page=page + 1, **extra))
+    return row
 
 
 def empty_inline_keyboard() -> dict:
@@ -431,11 +441,11 @@ def homework_list_keyboard(
     show_controls: bool = True,
     source: str = "list",
 ) -> dict:
-    """Список заданий: 4 строки-задания + пагинация.
+    """Список заданий: 5 строк-заданий + пагинация.
 
     Каждая строка — одна кнопка «📋 N. …», открывающая карточку: действий
-    над заданием в списке нет (раздел 7.1). Экономия места позволяет уложить
-    четыре задания в две строки и остаться в лимите VK 10/6.
+    над заданием в списке нет (раздел 7.1). Пять заданий занимают три ряда,
+    ещё ряд — действия, ещё ряд — пагинация: ровно лимит VK 10/6.
 
     `show_controls=False` — режим результатов поиска: вместо
     добавить/сортировка/архив внизу «🔍 Новый запрос» и «◀️ Назад».
@@ -463,7 +473,7 @@ def homework_list_keyboard(
                 source=source,
             )
         )
-    # По две кнопки в ряд: 4 задания = 2 ряда из бюджета VK.
+    # По две кнопки в ряд: 5 заданий = 3 ряда из бюджета VK.
     rows.extend(
         item_buttons[index : index + 2]
         for index in range(0, len(item_buttons), 2)
@@ -1279,18 +1289,21 @@ def schedule_day_edit_keyboard(
 ) -> dict:
     """Экран правки дня: удаление видимых пар, добавление, заполнение, назад.
 
-    VK разрешает 10 кнопок и 6 рядов. На странице не больше 4 пар: 4 кнопки
-    удаления, ряд действий (добавить/заполнить) и ряд навигации (назад и
-    страницы). Кнопки добавления и назад остаются на каждой странице.
+    VK разрешает 10 кнопок и 6 рядов. На странице не больше 5 пар: кнопки
+    удаления идут по две в ряд (3 ряда), затем действия (добавить/заполнить)
+    и навигация (назад и страницы). Кнопки добавления и назад остаются на
+    каждой странице.
     """
     rows: list[list[dict]] = []
-    for entry in entries[:SCHEDULE_DAY_PAGE_SIZE]:
-        subject = _short(entry.get("subject") or "", 20)
-        suffix = {"odd": " (нечёт)", "even": " (чёт)"}.get(
-            str(entry.get("week_type") or ""), ""
-        )
-        rows.append(
-            [
+    visible = entries[:SCHEDULE_DAY_PAGE_SIZE]
+    for index in range(0, len(visible), 2):
+        row: list[dict] = []
+        for entry in visible[index : index + 2]:
+            subject = _short(entry.get("subject") or "", 20)
+            suffix = {"odd": " (нечёт)", "even": " (чёт)"}.get(
+                str(entry.get("week_type") or ""), ""
+            )
+            row.append(
                 callback_button(
                     f"🗑 {subject}{suffix}",
                     "sched:del",
@@ -1299,8 +1312,8 @@ def schedule_day_edit_keyboard(
                     id=entry.get("id"),
                     page=page,
                 )
-            ]
-        )
+            )
+        rows.append(row)
     rows.append(
         [
             callback_button(

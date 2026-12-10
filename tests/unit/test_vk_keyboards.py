@@ -142,7 +142,7 @@ def test_settings_keyboard_fits_vk_inline_limits():
 
     assert len(_buttons(markup)) <= keyboards.MAX_INLINE_BUTTONS
     assert len(markup["buttons"]) <= keyboards.MAX_INLINE_ROWS
-    # 4 права на страницу + политика + выход + пагинация + «Назад» = 9.
+    # 5 прав на страницу + политика + «▶» + выход/назад = 9 кнопок, 6 рядов.
     assert len(_buttons(markup)) == 9
     assert len(markup["buttons"]) == 6
     page_buttons = [
@@ -150,7 +150,8 @@ def test_settings_keyboard_fits_vk_inline_limits():
         for button in _buttons(markup)
         if json.loads(button["action"]["payload"])["command"] == "group:settings"
     ]
-    assert {p["page"] for p in page_buttons} == {0, 1}
+    # На первой странице «◀» не нужна — остаётся только переход вперёд.
+    assert {p["page"] for p in page_buttons} == {1}
 
 
 def test_vk_invite_link_requires_app_id_and_code():
@@ -301,7 +302,7 @@ def test_homework_manual_keyboard_fits_limits_and_keeps_scope_toggle():
 
 
 def test_homework_list_pagination_keeps_context_and_search_has_nav():
-    items = _homework_items(8)
+    items = _homework_items(10)
 
     markup = keyboards.homework_list_keyboard(
         items,
@@ -318,8 +319,8 @@ def test_homework_list_pagination_keeps_context_and_search_has_nav():
 
     _assert_inline_limits(markup)
     cards = [payload for payload in payloads if payload["command"] == "hw:card"]
-    # 4 результата на страницу; контекст возврата сохраняется.
-    assert len(cards) == 4
+    # 5 результатов на страницу; контекст возврата сохраняется.
+    assert len(cards) == 5
     assert {card["page"] for card in cards} == {1}
     assert {card["archive"] for card in cards} == {1}
     assert {card["sort"] for card in cards} == {"subject"}
@@ -432,7 +433,7 @@ def test_schedule_keyboards_fit_limits():
         for button in _buttons(markup)
         if json.loads(button["action"]["payload"])["command"] == "sched:del"
     ]
-    assert len(delete_buttons) == 4
+    assert len(delete_buttons) == 5
     _assert_inline_limits(keyboards.schedule_add_cancel_keyboard())
     _assert_inline_limits(keyboards.schedule_parity_keyboard())
     _assert_inline_limits(keyboards.schedule_open_keyboard())
