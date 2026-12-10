@@ -590,6 +590,47 @@ class HomeworkUpdateRequest(BaseModel):
         return value.strip() if value is not None else None
 
 
+# --- Правка ДЗ через LLM: текст → patch → preview (Шаг 29.6a) ---
+
+
+class HomeworkEditDraftRequest(BaseModel):
+    """Свободный текст правки существующего задания.
+
+    В БД по этому запросу ничего не пишется: ответ — только preview.
+    """
+
+    telegram_user_id: int | None = None
+    vk_user_id: int | None = None
+    raw_text: str = Field(max_length=8000)
+    clarifications: list[str] = []
+
+
+class HomeworkEditFieldOut(BaseModel):
+    """Одно изменённое поле для preview «было → станет».
+
+    Тип before/after зависит от поля: subject/description — строки, deadline —
+    ISO-строка или None, deadline_from_schedule — bool. Срок «по расписанию» не
+    превращается в выдуманную дату: у deadline тогда None, а сам признак едет
+    отдельным полем deadline_from_schedule.
+    """
+
+    field: Literal["subject", "description", "deadline", "deadline_from_schedule"]
+    before: str | bool | None
+    after: str | bool | None
+
+
+class HomeworkEditDraftOut(BaseModel):
+    """Результат LLM-правки: применять его можно только через PATCH."""
+
+    homework_id: int
+    # Только реально изменившиеся поля; пусто при needs_clarification=true.
+    fields: list[HomeworkEditFieldOut] = []
+    has_changes: bool = False
+    needs_clarification: bool = False
+    # Ровно один вопрос, если просьба неоднозначна; иначе None.
+    clarification_question: str | None = None
+
+
 # --- Гибкие уведомления о дедлайнах (Шаг 24.1) ---
 
 # Допустимые горизонты напоминания в днях до срока:

@@ -19,6 +19,7 @@ from backend.app.llm.parser import (
     check_duplicate,
     extract_text_from_table,
     match_homework_subjects,
+    parse_homework_edit,
     parse_homework_text,
     parse_schedule_image,
     parse_schedule_sources,
@@ -26,6 +27,7 @@ from backend.app.llm.parser import (
 )
 from backend.app.llm.schemas import (
     DuplicateCheckResult,
+    HomeworkEditPatch,
     ParsedHomework,
     ParsedSchedule,
     ParsedScheduleSlot,
@@ -196,6 +198,136 @@ def test_request_uses_structured_output_and_context() -> None:
     assert config.response_schema is ParsedHomework
     assert "Математика" in config.system_instruction
     assert TODAY.isoformat() in config.system_instruction
+
+
+EDIT_CURRENT = {
+    "subject": "Математика",
+    "description": "Стр. 10, №5",
+    "deadline": date(2026, 10, 1),
+    "deadline_from_schedule": False,
+}
+
+
+def test_parse_homework_edit_returns_only_returned_fields() -> None:
+    client = _FakeClient(json.dumps({"subject": "Физика"}))
+
+    patch = parse_homework_edit(
+        "замени предмет на физику",
+        EDIT_CURRENT,
+        today=TODAY,
+        client=client,
+    )
+
+    assert isinstance(patch, HomeworkEditPatch)
+    assert patch.subject == "Физика"
+    assert patch.description is None
+    assert patch.deadline is None
+    assert patch.deadline_from_schedule is None
+    assert patch.model_fields_set == {"subject"}
+
+
+def test_parse_homework_edit_request_uses_current_state_and_subjects() -> None:
+    client = _FakeClient(json.dumps({}))
+
+    parse_homework_edit(
+        "перенеси срок на 20 декабря",
+        EDIT_CURRENT,
+        today=TODAY,
+        known_subjects=["Математика", "Физика"],
+        client=client,
+    )
+
+    call = client.models.calls[0]
+    assert call["contents"] == "перенеси срок на 20 декабря"
+    config = call["config"]
+    assert config.response_mime_type == "application/json"
+    assert config.response_schema is HomeworkEditPatch
+    prompt = config.system_instruction
+    assert "Математика" in prompt
+    assert "Физика" in prompt
+    assert "Стр. 10, №5" in prompt
+    assert "2026-10-01" in prompt
+    assert TODAY.isoformat() in prompt
+    assert "ТОЛЬКО" in prompt
+
+
+def test_parse_homework_edit_keeps_explicit_null_deadline() -> None:
+    """Явный null отличается от «поля не было» через model_fields_set."""
+    client = _FakeClient(json.dumps({"deadline": None}))
+
+    patch = parse_homework_edit(
+        "сними срок", EDIT_CURRENT, today=TODAY, client=client
+    )
+
+    assert patch.deadline is None
+    assert "deadline" in patch.model_fields_set
+
+
+def test_parse_homework_edit_uses_known_schedule_deadline_words() -> None:
+    client = _FakeClient(json.dumps({}))
+
+    parse_homework_edit(
+        "поменяй описание",
+        {
+            "subject": None,
+            "description": None,
+            "deadline": None,
+            "deadline_from_schedule": True,
+        },
+        today=TODAY,
+        client=client,
+    )
+
+    prompt = client.models.calls[0]["config"].system_instruction
+    # Дата «по расписанию» не выдумывается, а описывается словами.
+    assert "по расписанию" in prompt
+    assert "(срока нет)" not in prompt
+
+
+def test_parse_homework_edit_clarification_drops_partial_patch() -> None:
+    client = _FakeClient(
+        json.dumps(
+            {
+                "subject": "Физика",
+                "needs_clarification": True,
+                "clarification_question": None,
+            }
+        )
+    )
+
+    patch = parse_homework_edit(
+        "поменяй как-нибудь", EDIT_CURRENT, today=TODAY, client=client
+    )
+
+    assert patch.needs_clarification is True
+    assert patch.clarification_question
+    assert patch.subject is None
+    assert patch.model_fields_set == {
+        "needs_clarification",
+        "clarification_question",
+    }
+
+
+def test_parse_homework_edit_passes_clarifications_to_prompt() -> None:
+    client = _FakeClient(json.dumps({}))
+
+    parse_homework_edit(
+        "перенеси срок",
+        EDIT_CURRENT,
+        clarifications=["на следующую пятницу"],
+        today=TODAY,
+        client=client,
+    )
+
+    prompt = client.models.calls[0]["config"].system_instruction
+    assert "на следующую пятницу" in prompt
+
+
+def test_parse_homework_edit_invalid_json_raises_parsing_error() -> None:
+    client = _FakeClient("not a json")
+
+    with pytest.raises(LLMParsingError):
+        parse_homework_edit("правка", EDIT_CURRENT, today=TODAY, client=client)
 
 
 def _homework_json() -> str:

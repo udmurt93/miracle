@@ -23,9 +23,10 @@ from backend.app.llm.parser import (
     LLMParsingError,
     LLMUnavailableError,
     check_duplicate,
+    parse_homework_edit,
     parse_homework_text,
 )
-from backend.app.llm.schemas import ParsedHomework
+from backend.app.llm.schemas import HomeworkEditPatch, ParsedHomework
 from backend.app.models import Attachment, Group, HomeworkItem, Subject, User
 from backend.app.schemas import (
     MAX_ATTACHMENTS_PER_HOMEWORK,
@@ -35,6 +36,9 @@ from backend.app.schemas import (
     HomeworkConfirmRequest,
     HomeworkDraftOut,
     HomeworkDraftRequest,
+    HomeworkEditDraftOut,
+    HomeworkEditDraftRequest,
+    HomeworkEditFieldOut,
     HomeworkOut,
     HomeworkUpdateRequest,
 )
@@ -259,6 +263,93 @@ def _known_subjects(session: Session, group_id: int) -> list[str]:
     return list(
         session.scalars(select(Subject.name).where(Subject.group_id == group_id))
     )
+
+
+def _build_edit_fields(
+    item: HomeworkItem, patch: HomeworkEditPatch
+) -> list[HomeworkEditFieldOut]:
+    """Сравнить patch с текущим заданием и оставить только изменения.
+
+    Неизменённые поля отбрасываются, даже если модель вернула их вместе с
+    правкой. Пустые subject/description — не правка: описание нельзя сделать
+    пустым, предмет меняется только на непустой. Срок «по расписанию» не
+    подменяется выдуманной датой: у deadline тогда None, а признак едет
+    отдельным полем deadline_from_schedule.
+
+    `deadline=None` в ответе модели снимает срок, но только когда поле реально
+    было в ответе (`model_fields_set`): «не трогали» и «снять» различаются
+    именно этим, как в PATCH-схеме.
+    """
+    fields: list[HomeworkEditFieldOut] = []
+
+    current_subject = item.subject.name if item.subject is not None else None
+    new_subject = patch.subject.strip() if patch.subject is not None else None
+    if new_subject and new_subject != current_subject:
+        fields.append(
+            HomeworkEditFieldOut(
+                field="subject", before=current_subject, after=new_subject
+            )
+        )
+
+    new_description = (
+        patch.description.strip() if patch.description is not None else None
+    )
+    if new_description and new_description != item.description:
+        fields.append(
+            HomeworkEditFieldOut(
+                field="description", before=item.description, after=new_description
+            )
+        )
+
+    current_from_schedule = bool(item.deadline_from_schedule)
+    # В режиме «по расписанию» в колонке deadline лежит кэш, а не срок: в
+    # preview он не показывается, иначе бот выдал бы дату, которой нет.
+    current_deadline = None if current_from_schedule else item.deadline
+
+    deadline_explicit = (
+        "deadline" in patch.model_fields_set
+        and patch.deadline_from_schedule is not True
+    )
+
+    if patch.deadline_from_schedule is True:
+        new_from_schedule = True
+    elif patch.deadline_from_schedule is False:
+        new_from_schedule = False
+    elif deadline_explicit:
+        # Явная дата или null выключает плавающий срок — как в PATCH.
+        new_from_schedule = False
+    else:
+        new_from_schedule = current_from_schedule
+
+    if new_from_schedule:
+        new_deadline = None
+    elif deadline_explicit:
+        new_deadline = patch.deadline
+    elif patch.deadline_from_schedule is False:
+        # Автопересчёт выключили, дату не называли — остаётся сохранённая.
+        new_deadline = item.deadline
+    else:
+        new_deadline = current_deadline
+
+    if new_deadline != current_deadline:
+        fields.append(
+            HomeworkEditFieldOut(
+                field="deadline",
+                before=current_deadline.isoformat() if current_deadline else None,
+                after=new_deadline.isoformat() if new_deadline else None,
+            )
+        )
+
+    if new_from_schedule != current_from_schedule:
+        fields.append(
+            HomeworkEditFieldOut(
+                field="deadline_from_schedule",
+                before=current_from_schedule,
+                after=new_from_schedule,
+            )
+        )
+
+    return fields
 
 
 def _decode_attachment_base64(raw: str) -> bytes:
@@ -688,6 +779,80 @@ def toggle_completion_endpoint(
     completed = crud.toggle_completion(session, item.id, user.id)
     session.commit()
     return {"completed": completed}
+
+
+@router.post("/{homework_id}/edit-draft", response_model=HomeworkEditDraftOut)
+def edit_draft_homework_endpoint(
+    homework_id: int,
+    payload: HomeworkEditDraftRequest,
+    session: Session = Depends(get_db),
+    bearer: BearerIdentity = None,
+) -> HomeworkEditDraftOut:
+    """Разобрать свободный текст правки в patch. В БД НИЧЕГО не пишется.
+
+    LLM возвращает только изменяемые поля; роутер отбрасывает совпавшие с
+    текущими и отдаёт preview «было → станет». Применение — отдельным
+    PATCH /homework/{id} после подтверждения, поэтому здесь нет ни commit,
+    ни flush, ни create subject.
+    """
+    identity = resolve_user_identity(
+        payload.telegram_user_id, payload.vk_user_id, bearer
+    )
+    user, group = _resolve_group_for_user(session, identity)
+
+    item = crud.get_homework_by_id(session, group.id, homework_id)
+    if item is None:
+        raise HTTPException(status_code=404, detail="Homework item not found")
+    # Чужое личное задание — 404, групповое без права публикации — 403.
+    _require_homework_edit(session, user, group, item)
+
+    raw_text = payload.raw_text.strip()
+    if not raw_text:
+        raise HTTPException(status_code=400, detail="raw_text must not be blank")
+
+    current = {
+        "subject": item.subject.name if item.subject is not None else None,
+        "description": item.description,
+        # Срок по расписанию в промпт уходит словами: дата в колонке — кэш.
+        "deadline": None if item.deadline_from_schedule else item.deadline,
+        "deadline_from_schedule": bool(item.deadline_from_schedule),
+    }
+    # Предметы расписания первыми: модель должна вернуть каноническое название,
+    # иначе задание отвяжется от пары. Остальные предметы — для написания.
+    schedule_subjects = crud.list_active_schedule_subject_names(
+        session, group.id, user_id=user.id
+    )
+    known_subjects = list(
+        dict.fromkeys([*schedule_subjects, *_known_subjects(session, group.id)])
+    )
+
+    patch = _call_llm(
+        parse_homework_edit,
+        raw_text,
+        current,
+        clarifications=payload.clarifications,
+        today=date.today(),
+        known_subjects=known_subjects,
+    )
+
+    if patch.needs_clarification:
+        # Неоднозначная просьба не применяется частично: только вопрос.
+        return HomeworkEditDraftOut(
+            homework_id=item.id,
+            fields=[],
+            has_changes=False,
+            needs_clarification=True,
+            clarification_question=patch.clarification_question,
+        )
+
+    fields = _build_edit_fields(item, patch)
+    return HomeworkEditDraftOut(
+        homework_id=item.id,
+        fields=fields,
+        has_changes=bool(fields),
+        needs_clarification=False,
+        clarification_question=None,
+    )
 
 
 @router.patch("/{homework_id}", response_model=HomeworkOut)

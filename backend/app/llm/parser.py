@@ -34,6 +34,7 @@ from backend.app.config import get_settings
 from backend.app.llm.client import get_llm_client
 from backend.app.llm.schemas import (
     DuplicateCheckResult,
+    HomeworkEditPatch,
     ParsedHomework,
     ParsedSchedule,
     ParsedScheduleSlot,
@@ -822,6 +823,128 @@ def parse_homework_text(
     )
 
     return _enforce_clarification_contract(parsed)
+
+
+DEFAULT_EDIT_CLARIFICATION_QUESTION = (
+    "Уточните, пожалуйста, что именно изменить в задании."
+)
+
+
+def _format_edit_value(value) -> str:
+    """Значение текущего задания для промпта: дата — ISO, None — словами."""
+    if value is None:
+        return "(срока нет)"
+    if isinstance(value, date):
+        return value.isoformat()
+    return str(value)
+
+
+def _build_edit_system_prompt(
+    raw_text: str,
+    current: dict,
+    clarifications: list[str] | None,
+    today: date,
+    known_subjects: list[str],
+) -> str:
+    """Промпт правки: на входе текущее задание и просьба, на выходе patch.
+
+    Модель обязана вернуть только изменяемые поля. Пустое описание и пустой
+    предмет запрещены по смыслу, а снятие срока — только по явной просьбе;
+    всё это дублируется кодом роутера, потому что модель не обязана соблюдать
+    промпт.
+    """
+    subjects_text = ", ".join(known_subjects) if known_subjects else "(список пуст)"
+    schedule_deadline = (
+        "true — срок считается по ближайшей паре этого предмета, конкретной "
+        "даты у задания нет"
+        if current.get("deadline_from_schedule")
+        else "false — у задания явный срок или его нет"
+    )
+    deadline_text = (
+        "по расписанию"
+        if current.get("deadline_from_schedule")
+        else _format_edit_value(current.get("deadline"))
+    )
+    prompt = (
+        "Ты помощник, который применяет правку к УЖЕ существующему домашнему "
+        "заданию студенческой группы. "
+        f"Текущее задание: subject={current.get('subject')!r}, "
+        f"description={current.get('description')!r}, deadline={deadline_text}, "
+        f"deadline_from_schedule={schedule_deadline}. "
+        f"Сегодняшняя дата: {today.isoformat()} — считай от неё относительные "
+        "даты ('до пятницы', 'через неделю'). "
+        "Пользователь просит изменить задание. Верни ТОЛЬКО те поля, которые "
+        "реально меняются: неизменённые поля не возвращай вообще и не "
+        "дублируй их текущее значение. "
+        f"Известные предметы группы: {subjects_text}. "
+        "subject: меняй только на непустое название; не придумывай новый "
+        "предмет, используй написание из списка известных предметов, если это "
+        "тот же предмет. "
+        "description: новый текст задания; description не может стать пустым — "
+        "если пользователь просит удалить текст, верни needs_clarification=true. "
+        "deadline: явная дата в формате YYYY-MM-DD. deadline=null возвращай "
+        "ТОЛЬКО если пользователь явно просит убрать срок; если срок не "
+        "упоминается — не возвращай поле deadline вовсе. "
+        "deadline_from_schedule=true означает 'срок по расписанию ближайшей "
+        "пары этого предмета'; в этом случае конкретную дату в deadline не "
+        "возвращай — расписание важнее даты. "
+        "Если просьба неоднозначна (непонятно, что и на что менять) — верни "
+        "needs_clarification=true и ровно ОДИН короткий вопрос, без остальных "
+        "полей patch: частичная правка не применяется. "
+        "Если менять нечего — верни пустой patch (все поля null) и "
+        "needs_clarification=false. Вложения через правку не меняются."
+    )
+    if clarifications:
+        prompt += _build_clarifications_block(raw_text, clarifications)
+    return prompt
+
+
+def parse_homework_edit(
+    raw_text: str,
+    current: dict,
+    clarifications: list[str] | None = None,
+    today: date | None = None,
+    known_subjects: list[str] | None = None,
+    client: genai.Client | None = None,
+    model: str | None = None,
+) -> HomeworkEditPatch:
+    """Извлечь из свободного текста patch к существующему заданию.
+
+    `current` — текущие значения (subject, description, deadline,
+    deadline_from_schedule): только для промпта и для того, чтобы модель
+    вернула именно изменения. В БД эта функция ничего не пишет.
+
+    needs_clarification=True очищает patch целиком: неоднозначная просьба не
+    должна применяться частично. Пустой patch при needs_clarification=False —
+    «изменений нет».
+    """
+    if client is None:
+        client = get_llm_client()
+    if today is None:
+        today = date.today()
+
+    patch = _call_llm_and_parse(
+        client,
+        contents=raw_text,
+        system_instruction=_build_edit_system_prompt(
+            raw_text,
+            current,
+            clarifications,
+            today,
+            known_subjects or [],
+        ),
+        response_schema=HomeworkEditPatch,
+        model=model,
+    )
+
+    if patch.needs_clarification:
+        return HomeworkEditPatch(
+            needs_clarification=True,
+            clarification_question=(
+                patch.clarification_question or DEFAULT_EDIT_CLARIFICATION_QUESTION
+            ),
+        )
+    return patch
 
 
 def _build_duplicate_prompt(raw_text: str, candidates: list[dict]) -> str:

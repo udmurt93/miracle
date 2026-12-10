@@ -6,7 +6,7 @@ from sqlalchemy import func, select
 
 from backend.app import crud
 from backend.app.llm.parser import LLMParsingError, LLMUnavailableError
-from backend.app.llm.schemas import ParsedHomework
+from backend.app.llm.schemas import HomeworkEditPatch, ParsedHomework
 from backend.app.models import Attachment, HomeworkItem, Subject, User
 from backend.app.routers import homework as homework_router
 from backend.app.schemas import HomeworkDraftRequest
@@ -1742,3 +1742,375 @@ def test_patch_homework_edits_fields_and_recalculates_floating_deadline(
     today = date.today()
     days_ahead = (2 - today.weekday()) % 7 or 7
     assert body["deadline"] == (today + timedelta(days=days_ahead)).isoformat()
+
+
+# --- правка ДЗ через LLM: текст → patch → preview (Шаг 29.6a) ---
+
+EDIT_RAW_TEXT = "перенеси срок на 20 декабря и добавь в описание упражнение 7"
+
+
+@pytest.fixture
+def edit_parser(monkeypatch):
+    """Мок parse_homework_edit: возвращает заданный patch и пишет вызовы."""
+
+    def apply(patch: HomeworkEditPatch, calls: list | None = None):
+        recorded = calls if calls is not None else []
+
+        def fake(
+            raw_text, current, clarifications=None, today=None, known_subjects=None
+        ):
+            recorded.append(
+                {
+                    "raw_text": raw_text,
+                    "current": current,
+                    "clarifications": clarifications,
+                    "today": today,
+                    "known_subjects": known_subjects,
+                }
+            )
+            return patch
+
+        monkeypatch.setattr(homework_router, "parse_homework_edit", fake)
+        return recorded
+
+    return apply
+
+
+def _edit_draft(
+    client: TestClient,
+    homework_id: int,
+    raw_text: str = EDIT_RAW_TEXT,
+    clarifications: list[str] | None = None,
+):
+    body: dict = {"telegram_user_id": OWNER_TG_ID, "raw_text": raw_text}
+    if clarifications is not None:
+        body["clarifications"] = clarifications
+    return client.post(
+        f"/homework/{homework_id}/edit-draft",
+        params={"telegram_user_id": OWNER_TG_ID},
+        json=body,
+    )
+
+
+def _field_map(body: dict) -> dict[str, dict]:
+    return {field["field"]: field for field in body["fields"]}
+
+
+def test_edit_draft_returns_subject_change(owner_client, edit_parser) -> None:
+    item = _confirm_as(owner_client, OWNER_TG_ID, scope="group")
+    edit_parser(HomeworkEditPatch(subject="Физика"))
+
+    response = _edit_draft(owner_client, item["id"])
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["homework_id"] == item["id"]
+    assert body["has_changes"] is True
+    assert body["needs_clarification"] is False
+    assert body["clarification_question"] is None
+    fields = _field_map(body)
+    assert set(fields) == {"subject"}
+    assert fields["subject"] == {
+        "field": "subject",
+        "before": "Математика",
+        "after": "Физика",
+    }
+
+
+def test_edit_draft_returns_description_and_deadline_changes(
+    owner_client, edit_parser
+) -> None:
+    item = _confirm_as(owner_client, OWNER_TG_ID, scope="group")
+    new_deadline = date.today() + timedelta(days=7)
+    edit_parser(
+        HomeworkEditPatch(
+            description="Стр. 10, №5 и №6",
+            deadline=new_deadline,
+        )
+    )
+
+    body = _edit_draft(owner_client, item["id"]).json()
+
+    fields = _field_map(body)
+    assert set(fields) == {"description", "deadline"}
+    assert fields["description"]["before"] == PARSED.description
+    assert fields["description"]["after"] == "Стр. 10, №5 и №6"
+    assert fields["deadline"]["before"] == PARSED_DEADLINE.isoformat()
+    assert fields["deadline"]["after"] == new_deadline.isoformat()
+    assert body["has_changes"] is True
+
+
+def test_edit_draft_returns_several_changes_at_once(owner_client, edit_parser) -> None:
+    item = _confirm_as(owner_client, OWNER_TG_ID, scope="group")
+    new_deadline = date.today() + timedelta(days=10)
+    edit_parser(
+        HomeworkEditPatch(
+            subject="Физика",
+            description="Новое описание",
+            deadline=new_deadline,
+        )
+    )
+
+    fields = _field_map(_edit_draft(owner_client, item["id"]).json())
+
+    assert set(fields) == {"subject", "description", "deadline"}
+    assert fields["subject"]["after"] == "Физика"
+    assert fields["description"]["after"] == "Новое описание"
+    assert fields["deadline"]["after"] == new_deadline.isoformat()
+
+
+def test_edit_draft_empty_patch_has_no_changes(
+    owner_client, edit_parser, session_factory
+) -> None:
+    item = _confirm_as(owner_client, OWNER_TG_ID, scope="group")
+    before = _counts(session_factory)
+    edit_parser(HomeworkEditPatch())
+
+    body = _edit_draft(owner_client, item["id"]).json()
+
+    assert body["fields"] == []
+    assert body["has_changes"] is False
+    assert body["needs_clarification"] is False
+    assert _counts(session_factory) == before
+
+
+def test_edit_draft_drops_fields_equal_to_current(owner_client, edit_parser) -> None:
+    item = _confirm_as(owner_client, OWNER_TG_ID, scope="group")
+    # Модель вернула все поля, но значения совпадают с текущими.
+    edit_parser(
+        HomeworkEditPatch(
+            subject="Математика",
+            description=PARSED.description,
+            deadline=PARSED_DEADLINE,
+        )
+    )
+
+    body = _edit_draft(owner_client, item["id"]).json()
+
+    assert body["fields"] == []
+    assert body["has_changes"] is False
+
+
+def test_edit_draft_clarification_has_no_partial_patch(owner_client, edit_parser) -> None:
+    item = _confirm_as(owner_client, OWNER_TG_ID, scope="group")
+    edit_parser(
+        HomeworkEditPatch(
+            subject="Физика",
+            needs_clarification=True,
+            clarification_question="Срок перенести на какую дату?",
+        )
+    )
+
+    body = _edit_draft(owner_client, item["id"]).json()
+
+    assert body["fields"] == []
+    assert body["has_changes"] is False
+    assert body["needs_clarification"] is True
+    assert body["clarification_question"] == "Срок перенести на какую дату?"
+    # Задание не изменилось.
+    refreshed = owner_client.get(
+        f"/homework/{item['id']}", params={"telegram_user_id": OWNER_TG_ID}
+    ).json()
+    assert refreshed["subject"] == "Математика"
+
+
+def test_edit_draft_blank_description_is_not_applied(owner_client, edit_parser) -> None:
+    item = _confirm_as(owner_client, OWNER_TG_ID, scope="group")
+    edit_parser(HomeworkEditPatch(description="   "))
+
+    body = _edit_draft(owner_client, item["id"]).json()
+
+    assert body["fields"] == []
+    assert body["has_changes"] is False
+
+
+def test_edit_draft_blank_subject_is_not_applied(owner_client, edit_parser) -> None:
+    item = _confirm_as(owner_client, OWNER_TG_ID, scope="group")
+    edit_parser(HomeworkEditPatch(subject="  "))
+
+    body = _edit_draft(owner_client, item["id"]).json()
+
+    assert body["fields"] == []
+    assert body["has_changes"] is False
+
+
+def test_edit_draft_null_deadline_removes_it(owner_client, edit_parser) -> None:
+    item = _confirm_as(owner_client, OWNER_TG_ID, scope="group")
+    edit_parser(HomeworkEditPatch(deadline=None))
+
+    fields = _field_map(_edit_draft(owner_client, item["id"]).json())
+
+    assert set(fields) == {"deadline"}
+    assert fields["deadline"]["before"] == PARSED_DEADLINE.isoformat()
+    assert fields["deadline"]["after"] is None
+
+
+def test_edit_draft_deadline_from_schedule_has_no_invented_date(
+    owner_client, edit_parser
+) -> None:
+    item = _confirm_as(owner_client, OWNER_TG_ID, scope="group")
+    edit_parser(HomeworkEditPatch(deadline_from_schedule=True))
+
+    body = _edit_draft(owner_client, item["id"]).json()
+    fields = _field_map(body)
+
+    assert fields["deadline_from_schedule"] == {
+        "field": "deadline_from_schedule",
+        "before": False,
+        "after": True,
+    }
+    # Явный срок снимается, но выдуманной даты «по расписанию» нет.
+    assert fields["deadline"] == {
+        "field": "deadline",
+        "before": PARSED_DEADLINE.isoformat(),
+        "after": None,
+    }
+
+
+def test_edit_draft_of_schedule_based_item_shows_no_date(
+    owner_client, edit_parser
+) -> None:
+    # Задание без явного срока: срок плавающий (по расписанию).
+    item = _confirm_as(owner_client, OWNER_TG_ID, scope="group", deadline=None)
+    assert item["deadline"] is None
+    edit_parser(HomeworkEditPatch(deadline_from_schedule=False))
+
+    fields = _field_map(_edit_draft(owner_client, item["id"]).json())
+
+    assert set(fields) == {"deadline_from_schedule"}
+    assert fields["deadline_from_schedule"]["before"] is True
+    assert fields["deadline_from_schedule"]["after"] is False
+
+
+def test_edit_draft_does_not_write_anything(
+    owner_client, edit_parser, session_factory
+) -> None:
+    item = _confirm_as(owner_client, OWNER_TG_ID, scope="group")
+    before = _counts(session_factory)
+
+    # Новый предмет и новый срок: черновик не должен создать предмет.
+    edit_parser(
+        HomeworkEditPatch(subject="Астрономия", description="Новое", deadline=None)
+    )
+    response = _edit_draft(owner_client, item["id"])
+
+    assert response.status_code == 200, response.text
+    assert _counts(session_factory) == before
+
+    refreshed = owner_client.get(
+        f"/homework/{item['id']}", params={"telegram_user_id": OWNER_TG_ID}
+    ).json()
+    assert refreshed["subject"] == "Математика"
+    assert refreshed["description"] == PARSED.description
+    assert refreshed["deadline"] == PARSED_DEADLINE.isoformat()
+
+
+def test_edit_draft_group_homework_requires_posting_permission(
+    owner_client, edit_parser
+) -> None:
+    item = _confirm_as(owner_client, OWNER_TG_ID, scope="group")
+    _join_member(owner_client)
+    edit_parser(HomeworkEditPatch(description="правка участника"))
+
+    response = owner_client.post(
+        f"/homework/{item['id']}/edit-draft",
+        params={"telegram_user_id": MEMBER_TG_ID},
+        json={"telegram_user_id": MEMBER_TG_ID, "raw_text": "смени описание"},
+    )
+
+    assert response.status_code == 403, response.text
+
+
+def test_edit_draft_unknown_homework_returns_404(owner_client, edit_parser) -> None:
+    edit_parser(HomeworkEditPatch(description="что-то"))
+
+    response = _edit_draft(owner_client, 99_999)
+
+    assert response.status_code == 404, response.text
+
+
+def test_edit_draft_foreign_personal_homework_returns_404(
+    owner_client, edit_parser
+) -> None:
+    _join_member(owner_client)
+    personal = _confirm_as(owner_client, MEMBER_TG_ID, scope="personal")
+    edit_parser(HomeworkEditPatch(description="чужое личное"))
+
+    response = _edit_draft(owner_client, personal["id"])
+
+    assert response.status_code == 404, response.text
+
+
+def test_edit_draft_blank_text_returns_400(owner_client, edit_parser) -> None:
+    item = _confirm_as(owner_client, OWNER_TG_ID, scope="group")
+    edit_parser(HomeworkEditPatch(description="что-то"))
+
+    response = _edit_draft(owner_client, item["id"], raw_text="   ")
+
+    assert response.status_code == 400, response.text
+
+
+def test_edit_draft_maps_llm_unavailable_to_503(owner_client, monkeypatch) -> None:
+    item = _confirm_as(owner_client, OWNER_TG_ID, scope="group")
+
+    def boom(*args, **kwargs):
+        raise LLMUnavailableError("Gemini is down")
+
+    monkeypatch.setattr(homework_router, "parse_homework_edit", boom)
+
+    response = _edit_draft(owner_client, item["id"])
+
+    assert response.status_code == 503, response.text
+
+
+def test_edit_draft_maps_llm_parsing_error_to_502(owner_client, monkeypatch) -> None:
+    item = _confirm_as(owner_client, OWNER_TG_ID, scope="group")
+
+    def boom(*args, **kwargs):
+        raise LLMParsingError("{bad json", "LLM response failed validation")
+
+    monkeypatch.setattr(homework_router, "parse_homework_edit", boom)
+
+    response = _edit_draft(owner_client, item["id"])
+
+    assert response.status_code == 502, response.text
+
+
+def test_edit_draft_llm_errors_write_nothing(
+    owner_client, monkeypatch, session_factory
+) -> None:
+    item = _confirm_as(owner_client, OWNER_TG_ID, scope="group")
+    before = _counts(session_factory)
+
+    def boom(*args, **kwargs):
+        raise LLMUnavailableError("Gemini is down")
+
+    monkeypatch.setattr(homework_router, "parse_homework_edit", boom)
+
+    assert _edit_draft(owner_client, item["id"]).status_code == 503
+    assert _counts(session_factory) == before
+
+
+def test_edit_draft_passes_current_state_and_clarifications(
+    owner_client, edit_parser
+) -> None:
+    item = _confirm_as(owner_client, OWNER_TG_ID, scope="group")
+    calls = edit_parser(HomeworkEditPatch(description="Новое"))
+
+    _edit_draft(
+        owner_client,
+        item["id"],
+        raw_text="поправь описание",
+        clarifications=["второй абзац"],
+    )
+
+    assert calls[0]["raw_text"] == "поправь описание"
+    assert calls[0]["clarifications"] == ["второй абзац"]
+    assert calls[0]["current"] == {
+        "subject": "Математика",
+        "description": PARSED.description,
+        "deadline": PARSED_DEADLINE,
+        "deadline_from_schedule": False,
+    }
+    assert calls[0]["today"] == date.today()
+    assert "Математика" in calls[0]["known_subjects"]

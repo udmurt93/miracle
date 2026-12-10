@@ -12,6 +12,26 @@ class ParsedHomework(BaseModel):
     clarification_question: str | None
 
 
+class HomeworkEditPatch(BaseModel):
+    """Правка существующего задания, извлечённая из свободного текста.
+
+    Семантика «не трогали»: модель возвращает ТОЛЬКО изменяемые поля, поэтому
+    None (и отсутствие поля в ответе) значит «оставить как есть». Явный
+    `deadline=None` при непустом текущем сроке — единственный способ снять
+    срок; роутер отличает его от «поля не было» через `model_fields_set`.
+
+    needs_clarification=True — просьба неоднозначна: patch не применяется
+    частично, роутер отбрасывает все поля и показывает один вопрос.
+    """
+
+    subject: str | None = None
+    description: str | None = None
+    deadline: date | None = None
+    deadline_from_schedule: bool | None = None
+    needs_clarification: bool = False
+    clarification_question: str | None = None
+
+
 class DuplicateCheckResult(BaseModel):
     duplicate_of_id: int | None
 
