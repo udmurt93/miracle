@@ -60,6 +60,7 @@ from bot_shared.labels import (
     BTN_CLARIFY,
     BTN_CONFIRM,
     BTN_COPY_FROM_GROUP,
+    BTN_CREATE_GROUP,
     BTN_CREATE_OWN,
     BTN_DELETE_CONFIRM,
     BTN_DISCARD_CONFIRM,
@@ -71,6 +72,7 @@ from bot_shared.labels import (
     BTN_HOMEWORK,
     BTN_IMPORT,
     BTN_IMPORT_SAVE,
+    BTN_JOIN_BY_CODE,
     BTN_LEAVE_GROUP,
     BTN_MANUAL_DEADLINE,
     BTN_MANUAL_DESCRIPTION,
@@ -172,16 +174,50 @@ def onboarding_keyboard() -> InlineKeyboardMarkup:
         inline_keyboard=[
             [
                 InlineKeyboardButton(
-                    text="Создать группу",
+                    text=BTN_CREATE_GROUP,
                     callback_data="onboarding:create",
                 )
             ],
             [
                 InlineKeyboardButton(
-                    text="Присоединиться по коду",
+                    text=BTN_JOIN_BY_CODE,
                     callback_data="onboarding:join",
                 )
             ],
+        ]
+    )
+
+
+def onboarding_create_keyboard() -> InlineKeyboardMarkup:
+    """Подтверждение создания группы (`onboarding.create`, раздел 10.2)."""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=BTN_CREATE_GROUP,
+                    callback_data="onboarding:create:confirm",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text=BTN_CANCEL,
+                    callback_data="onboarding:create:cancel",
+                )
+            ],
+        ]
+    )
+
+
+def onboarding_join_keyboard() -> InlineKeyboardMarkup:
+    """Отмена ввода кода возвращает в `onboarding.start` (раздел 10.3)."""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=BTN_CANCEL,
+                    callback_data="onboarding:join:cancel",
+                )
+            ]
         ]
     )
 

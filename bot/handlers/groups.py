@@ -37,22 +37,25 @@ from bot.formatting import (
     format_leave_confirmation,
 )
 from bot.keyboards import leave_confirmation_keyboard, onboarding_keyboard
+from bot_shared.texts import (
+    GENERIC_ERROR_TEXT,
+    NOT_IN_GROUP_TEXT,
+    OWNER_ONLY_TEXT,
+    SERVICE_UNAVAILABLE_TEXT,
+    api_error_text,
+)
 
 logger = logging.getLogger("miracle.bot.groups")
 
 router = Router(name="groups")
 
-NOT_IN_GROUP_TEXT = "Вы не в группе. Создайте её или присоединитесь по коду."
-SERVICE_UNAVAILABLE_TEXT = "Сервис временно недоступен, попробуйте через минуту."
-GENERIC_ERROR_TEXT = "Что-то пошло не так. Попробуйте позже."
-OWNER_ONLY_TEXT = "Доступно только владельцу группы."
 PERMISSION_GRANTED_TEXT = "Владелец разрешил вам добавлять задания"
 PERMISSION_CHANGED_TEXT = "Право обновлено"
 POLICY_CHANGED_TEXT = "Политика обновлена"
 
 
 def _error_text(error: ApiError) -> str:
-    return SERVICE_UNAVAILABLE_TEXT if error.status_code >= 500 else GENERIC_ERROR_TEXT
+    return api_error_text(error.status_code)
 
 
 async def _load_screen(
@@ -245,7 +248,7 @@ async def handle_settings_permission(callback: CallbackQuery) -> None:
             error.status_code,
             error.detail,
         )
-        await callback.answer("Не удалось изменить право", show_alert=True)
+        await callback.answer(_error_text(error), show_alert=True)
         return
     except (httpx.ConnectError, httpx.TimeoutException) as error:
         logger.warning("Backend unavailable on set_member_permission: %s", error)
@@ -274,7 +277,7 @@ async def handle_settings_policy(callback: CallbackQuery) -> None:
         logger.warning(
             "Backend returned %s on set_policy: %s", error.status_code, error.detail
         )
-        await callback.answer("Не удалось изменить политику", show_alert=True)
+        await callback.answer(_error_text(error), show_alert=True)
         return
     except (httpx.ConnectError, httpx.TimeoutException) as error:
         logger.warning("Backend unavailable on set_policy: %s", error)
@@ -324,9 +327,7 @@ async def handle_group_qr(callback: CallbackQuery, bot_username: str) -> None:
         qr_png = await api_client.get_group_qr(callback.from_user.id)
     except ApiError as error:
         logger.warning("Failed to get group QR: %s", error)
-        await callback.answer(
-            "Не удалось получить QR-код, попробуйте позже.", show_alert=True
-        )
+        await callback.answer(_error_text(error), show_alert=True)
         return
 
     if qr_png is None:

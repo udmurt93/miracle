@@ -6,6 +6,7 @@ import pytest
 
 from bot import api_client
 from bot.api_client import ApiError
+from bot_shared.texts import SERVICE_UNAVAILABLE_TEXT
 from tests.unit.conftest import feed_callback, feed_message
 
 STATUS = {
@@ -280,4 +281,4 @@ async def test_qr_callback_backend_error_alerts(
 
     await feed_callback(dp, bot, "grp:qr", 3005)
 
-    assert "Не удалось получить QR-код" in session_fake.answered[-1]["text"]
+    assert session_fake.answered[-1]["text"] == SERVICE_UNAVAILABLE_TEXT

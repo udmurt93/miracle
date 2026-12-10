@@ -27,11 +27,15 @@ class ActionID(StrEnum):
     APP_OPEN = "app.open"
 
     # Онбординг
+    ONBOARDING_START = "onboarding.start"
+    ONBOARDING_CREATE = "onboarding.create"
     ONBOARDING_CREATE_START = "onboarding.create.start"
     ONBOARDING_CREATE_CONFIRM = "onboarding.create.confirm"
     ONBOARDING_CREATE_CANCEL = "onboarding.create.cancel"
+    ONBOARDING_JOIN = "onboarding.join"
     ONBOARDING_JOIN_START = "onboarding.join.start"
     ONBOARDING_JOIN_SUBMIT = "onboarding.join.submit"
+    ONBOARDING_JOIN_CANCEL = "onboarding.join.cancel"
 
     # Группа
     GROUP_MEMBERS_OPEN = "group.members.open"
@@ -143,6 +147,14 @@ _MENU_LABEL_ACTIONS: dict[str, ActionID] = {
 LEGACY_ALIASES: dict[str, ActionID] = {
     # Главное меню и Mini App
     "app:open": ActionID.APP_OPEN,
+    # Онбординг
+    "onboarding:start": ActionID.ONBOARDING_START,
+    "onboarding:create": ActionID.ONBOARDING_CREATE,
+    "onboarding:create:confirm": ActionID.ONBOARDING_CREATE_CONFIRM,
+    "onboarding:create:cancel": ActionID.ONBOARDING_CREATE_CANCEL,
+    "onboarding:join": ActionID.ONBOARDING_JOIN,
+    "onboarding:join:cancel": ActionID.ONBOARDING_JOIN_CANCEL,
+    "cancel": ActionID.ONBOARDING_JOIN_CANCEL,
     # Домашние задания
     "homework.list": ActionID.MENU_HOMEWORK,
     "homework.open": ActionID.HOMEWORK_OPEN,

@@ -37,6 +37,7 @@ from bot.formatting import (
 )
 from bot.handlers.start import MENU_HINT_TEXT
 from bot_shared.texts import (
+    GENERIC_ERROR_TEXT,
     HOMEWORK_EDIT_MANUAL_FALLBACK_TEXT,
     HOMEWORK_EDIT_PREVIEW_HEADER,
     HOMEWORK_EDIT_PROMPT_TEXT,
@@ -919,7 +920,7 @@ async def test_clarification_rounds_are_capped(
     ("status", "expected"),
     [
         (404, "Сначала нажмите /start"),
-        (400, "Вы ещё не в группе."),
+        (400, "Вы не в группе. Создайте её или присоединитесь по коду."),
         (403, "У вас нет права добавлять задания"),
     ],
 )
@@ -1055,7 +1056,15 @@ async def test_waiting_for_code_does_not_draft_homework(
             "can_post": False,
         }
 
-    _patch(monkeypatch, draft_homework=fake_draft, join_group=fake_join)
+    async def fake_get(*args, **kwargs):
+        return None
+
+    _patch(
+        monkeypatch,
+        draft_homework=fake_draft,
+        join_group=fake_join,
+        get_my_group=fake_get,
+    )
 
     await feed_callback(dp, bot, "onboarding:join", 2051)
     await feed_message(dp, bot, "abc1234", 2051, update_id=3)
@@ -1600,7 +1609,7 @@ async def test_list_without_group_shows_onboarding(
 
     await feed_message(dp, bot, "/list", 2100)
 
-    assert "Вы ещё не в группе." in session_fake.sent[-1]["text"]
+    assert "Вы не в группе. Создайте её или присоединитесь по коду." in session_fake.sent[-1]["text"]
     assert session_fake.sent[-1]["reply_markup"] is not None
 
 
@@ -1701,7 +1710,7 @@ async def test_archive_toggle_without_group_shows_onboarding(
 
     await feed_callback(dp, bot, "list:archive:1", 2110)
 
-    assert "Вы ещё не в группе." in session_fake.sent[-1]["text"]
+    assert "Вы не в группе. Создайте её или присоединитесь по коду." in session_fake.sent[-1]["text"]
     assert session_fake.sent[-1]["reply_markup"] is not None
     assert session_fake.edits == []
 
@@ -1795,7 +1804,7 @@ async def test_search_without_argument_and_without_group_shows_onboarding(
 
     await feed_message(dp, bot, "/search", 2113)
 
-    assert "Вы ещё не в группе." in session_fake.sent[-1]["text"]
+    assert "Вы не в группе. Создайте её или присоединитесь по коду." in session_fake.sent[-1]["text"]
     assert session_fake.sent[-1]["reply_markup"] is not None
     assert search_calls == []
     assert await _state(dp, bot, 2113) is None
@@ -1812,7 +1821,7 @@ async def test_search_without_group_by_argument_shows_onboarding(
 
     await feed_message(dp, bot, "/search параграф", 2114)
 
-    assert "Вы ещё не в группе." in session_fake.sent[-1]["text"]
+    assert "Вы не в группе. Создайте её или присоединитесь по коду." in session_fake.sent[-1]["text"]
     assert session_fake.sent[-1]["reply_markup"] is not None
 
 
@@ -1971,9 +1980,7 @@ async def test_toggle_unexpected_bad_request_goes_to_global_handler(
 
     # Сначала — обычный ответ колбэка, затем сообщение от обработчика ошибок.
     assert session_fake.answered[0]["text"] == "Отмечено ✅"
-    assert (
-        session_fake.answered[-1]["text"] == "Что-то пошло не так, попробуйте позже"
-    )
+    assert session_fake.answered[-1]["text"] == GENERIC_ERROR_TEXT
     assert session_fake.answered[-1]["show_alert"] is True
 
 

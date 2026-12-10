@@ -96,6 +96,8 @@ from bot.keyboards import (
 )
 from bot.states import ScheduleStates
 from bot_shared.texts import (
+    NOT_IN_GROUP_TEXT,
+    OWNER_ONLY_TEXT,
     SCHEDULE_CLEAR_CONFIRM_TEXT,
     SCHEDULE_IMPORT_CANCELLED_TEXT,
     SCHEDULE_IMPORT_DISCARD_CONFIRM_TEXT,
@@ -117,8 +119,6 @@ router = Router(name="schedule")
 
 SERVICE_UNAVAILABLE_TEXT = "Сервис временно недоступен, попробуйте через минуту."
 GENERIC_ERROR_TEXT = "Что-то пошло не так. Попробуйте позже."
-NOT_IN_GROUP_TEXT = "Вы ещё не в группе."
-OWNER_ONLY_TEXT = "Доступно только владельцу группы."
 SUBJECT_PROMPT_WITH_TYPE_TEMPLATE = (
     "День: {day} ({week_type}). Напишите название предмета:"
 )

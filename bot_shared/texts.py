@@ -12,6 +12,40 @@ from collections.abc import Callable
 # Типизированные ошибки API (одинаковые в bot/ и vk_bot/).
 SERVICE_UNAVAILABLE_TEXT = "Сервис временно недоступен, попробуйте через минуту."
 GENERIC_ERROR_TEXT = "Что-то пошло не так. Попробуйте позже."
+NOT_IN_GROUP_TEXT = "Вы не в группе. Создайте её или присоединитесь по коду."
+OWNER_ONLY_TEXT = "Доступно только владельцу группы."
+INVALID_INVITE_CODE_TEXT = "Код приглашения не найден — возможно, он устарел."
+STALE_PREVIEW_TEXT = "Предпросмотр устарел. Откройте карточку заново."
+QR_ERROR_TEXT = "Не удалось отправить QR-код, попробуйте позже."
+
+
+def api_error_text(status_code: int | None) -> str:
+    """Текст ошибки API: None — сеть, 5xx — сервис, остальное — общая ошибка."""
+    if status_code is None or status_code >= 500:
+        return SERVICE_UNAVAILABLE_TEXT
+    return GENERIC_ERROR_TEXT
+
+
+# --- Онбординг (`docs/BOT_UX.md`, разделы 10 и 13.3) ---
+ONBOARDING_START_TEXT = (
+    "У вас ещё нет группы. Создайте свою или присоединитесь по коду."
+)
+ONBOARDING_CREATE_CONFIRM_TEXT = "Создать группу? Вы станете её владельцем."
+ONBOARDING_JOIN_PROMPT_TEXT = "Пришлите код приглашения текстом."
+ONBOARDING_ALREADY_IN_GROUP_CREATE_TEXT = (
+    "Вы уже состоите в группе — создать новую нельзя."
+)
+ONBOARDING_ALREADY_IN_GROUP_JOIN_TEXT = (
+    "Вы уже состоите в группе — чтобы перейти в другую, сначала выйдите из текущей."
+)
+MENU_HINT_TEXT = "Меню с разделами — всегда внизу 👇"
+MENU_HIDDEN_AFTER_LEAVE_TEXT = (
+    "Вы вышли из группы. Кнопки меню скрыты — /start начнёт заново."
+)
+LEAVE_OWNER_WARNING_TEXT = (
+    "Вы владелец. Пока передача владения не поддерживается, после выхода "
+    "группа может остаться без активного владельца."
+)
 
 # Пустой список актуальных заданий (`docs/BOT_UX.md`, раздел 13.3).
 EMPTY_ACTUAL_LIST_TEXT = "Актуальных заданий нет. Добавьте первое."
@@ -69,9 +103,7 @@ HOMEWORK_EDIT_PROMPT_TEXT = (
 HOMEWORK_EDIT_CLARIFICATION_PROMPT_TEXT = "Напишите уточнение одним сообщением."
 HOMEWORK_EDIT_PREVIEW_HEADER = "✏️ Предпросмотр изменений"
 HOMEWORK_EDIT_NO_CHANGES_TEXT = "Изменений нет."
-HOMEWORK_EDIT_STALE_PREVIEW_TEXT = (
-    "Предпросмотр устарел. Откройте карточку заново."
-)
+HOMEWORK_EDIT_STALE_PREVIEW_TEXT = STALE_PREVIEW_TEXT
 HOMEWORK_EDIT_MANUAL_FALLBACK_TEXT = (
     "Не удалось распознать правку. Измените поля вручную."
 )

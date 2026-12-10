@@ -44,8 +44,21 @@ from bot_shared.texts import (
     HOMEWORK_SCOPE_PERSONAL_TEXT,
     HOMEWORK_STATUS_DONE_TEXT,
     HOMEWORK_STATUS_PENDING_TEXT,
+    INVALID_INVITE_CODE_TEXT,
+    LEAVE_OWNER_WARNING_TEXT,
+    MENU_HIDDEN_AFTER_LEAVE_TEXT,
+    MENU_HINT_TEXT,
+    NOT_IN_GROUP_TEXT,
+    ONBOARDING_ALREADY_IN_GROUP_CREATE_TEXT,
+    ONBOARDING_ALREADY_IN_GROUP_JOIN_TEXT,
+    ONBOARDING_CREATE_CONFIRM_TEXT,
+    ONBOARDING_JOIN_PROMPT_TEXT,
+    ONBOARDING_START_TEXT,
+    OWNER_ONLY_TEXT,
     SEARCH_EMPTY_RESULTS_TEXT,
     SEARCH_PROMPT_TEXT,
+    SERVICE_UNAVAILABLE_TEXT,
+    GENERIC_ERROR_TEXT,
     format_attachment_line,
     format_file_size,
     homework_edit_value_lines,
@@ -65,14 +78,9 @@ GROUP_DANGER_ZONE_TEXT = "Опасная зона: выход из группы.
 LEAVE_CONFIRM_TEXT = (
     "Выйти из группы? Вы больше не будете видеть её задания и расписание."
 )
-LEAVE_OWNER_WARNING = (
-    "Вы владелец. Пока передача владения не поддерживается, после выхода "
-    "группа может остаться без активного владельца."
-)
+LEAVE_OWNER_WARNING = LEAVE_OWNER_WARNING_TEXT
 
-NOT_IN_GROUP_TEXT = "Вы не в группе."
-ONBOARDING_TEXT = "У вас ещё нет группы. Создайте свою или войдите по коду."
-MENU_HINT_TEXT = "Меню с разделами — всегда внизу 👇"
+ONBOARDING_TEXT = ONBOARDING_START_TEXT
 HELP_TEXT = (
     "Miracle — трекер домашних заданий.\n\n"
     "Что умею:\n"
@@ -84,13 +92,9 @@ HELP_TEXT = (
     "• /leave — выйти из группы\n"
     "• /cancel или «Отмена» — сбросить текущее действие"
 )
-INVITE_CODE_PROMPT = (
-    "Пришлите код приглашения одним сообщением или отправьте /cancel."
-)
+INVITE_CODE_PROMPT = ONBOARDING_JOIN_PROMPT_TEXT
 CANCELLED_TEXT = "Действие отменено."
-NOT_OWNER_TEXT = "Настройки доступны только владельцу группы."
-SERVICE_UNAVAILABLE_TEXT = "Сервис временно недоступен, попробуйте через минуту."
-GENERIC_ERROR_TEXT = "Что-то пошло не так. Попробуйте позже."
+NOT_OWNER_TEXT = OWNER_ONLY_TEXT
 LEAVE_CANCELLED_TEXT = "Выход отменён."
 LEFT_GROUP_TEXT = "Вы вышли из группы."
 PERMISSION_GRANTED_TEXT = "Владелец разрешил вам добавлять задания"

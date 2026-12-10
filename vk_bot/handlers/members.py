@@ -14,13 +14,12 @@ import httpx
 
 from bot import api_client
 from bot.api_client import ApiError
+from bot_shared.texts import NOT_IN_GROUP_TEXT, OWNER_ONLY_TEXT
 from vk_bot import formatting
 from vk_bot.keyboards import members_keyboard, onboarding_keyboard
 
 logger = logging.getLogger("miracle.vk_bot.members")
 
-NOT_IN_GROUP_TEXT = "Вы не в группе. Создайте её или присоединитесь по коду."
-OWNER_ONLY_TEXT = "Доступно только владельцу группы."
 POLICY_CHANGED_TEXT = "Политика обновлена"
 PERMISSION_CHANGED_TEXT = "Право обновлено"
 

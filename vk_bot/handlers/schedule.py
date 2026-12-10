@@ -50,6 +50,8 @@ from vk_bot.keyboards import (
     schedule_weekdays_keyboard,
 )
 from bot_shared.texts import (
+    NOT_IN_GROUP_TEXT,
+    OWNER_ONLY_TEXT,
     SCHEDULE_CLEAR_CONFIRM_TEXT,
     SCHEDULE_IMPORT_CANCELLED_TEXT,
     SCHEDULE_IMPORT_DISCARD_CONFIRM_TEXT,
@@ -88,12 +90,6 @@ VIEW_OFFSETS = {
 
 SERVICE_UNAVAILABLE_TEXT = "Сервис временно недоступен, попробуйте через минуту."
 GENERIC_ERROR_TEXT = "Что-то пошло не так. Попробуйте позже."
-NOT_IN_GROUP_TEXT = "Вы ещё не в группе."
-NO_GROUP_HINT = (
-    "Расписание показывается участникам группы. Создайте группу или "
-    "войдите по коду приглашения."
-)
-OWNER_ONLY_TEXT = "Доступно только владельцу группы."
 ADD_CANCELLED_TEXT = "Добавление отменено."
 ENTRY_DELETED_TEXT = "Удалено"
 ENTRY_NOT_FOUND_TEXT = "Запись не найдена"

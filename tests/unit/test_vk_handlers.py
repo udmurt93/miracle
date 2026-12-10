@@ -162,11 +162,11 @@ def backend(monkeypatch):
 
     async def create_group(user_id, full_name=None, *, name=None, platform="telegram"):
         calls["create_group"].append((user_id, name, platform))
-        return state["status"]
+        return dict(STATUS)
 
     async def join_group(user_id, full_name=None, invite_code="", *, platform="telegram"):
         calls["join_group"].append((user_id, invite_code, platform))
-        return state["status"]
+        return dict(STATUS)
 
     async def leave_group(user_id, *, platform="telegram"):
         calls["leave_group"].append((user_id, platform))
@@ -240,9 +240,20 @@ async def test_start_with_group_shows_status_and_menu(fake_bot, backend):
 
 @pytest.mark.anyio
 async def test_create_group_creates_without_name_prompt(fake_bot, backend):
-    calls, _ = backend
+    calls, state = backend
+    state["status"] = None
 
     await dispatch_callback(fake_bot, callback("onboarding:create"))
+    assert calls["create_group"] == []
+    assert "Создать группу? Вы станете её владельцем." in fake_bot.edits[-1]["text"]
+    commands = [
+        json.loads(button["action"]["payload"])["command"]
+        for row in fake_bot.edits[-1]["keyboard"]["buttons"]
+        for button in row
+    ]
+    assert commands == ["onboarding:create:confirm", "onboarding:create:cancel"]
+
+    await dispatch_callback(fake_bot, callback("onboarding:create:confirm"))
 
     assert calls["create_group"] == [(100, None, "vk")]
     assert fake_bot.fsm.get_state(100) is None
@@ -252,7 +263,8 @@ async def test_create_group_creates_without_name_prompt(fake_bot, backend):
 
 @pytest.mark.anyio
 async def test_join_by_command_uses_uppercase_code(fake_bot, backend):
-    calls, _ = backend
+    calls, state = backend
+    state["status"] = None
 
     await dispatch_message(fake_bot, message("/join abc1234"))
 
@@ -262,7 +274,8 @@ async def test_join_by_command_uses_uppercase_code(fake_bot, backend):
 
 @pytest.mark.anyio
 async def test_join_by_button_then_code(fake_bot, backend):
-    calls, _ = backend
+    calls, state = backend
+    state["status"] = None
 
     await dispatch_callback(fake_bot, callback("onboarding:join"))
     assert fake_bot.fsm.get_state(100) == "waiting_for_code"
@@ -283,7 +296,7 @@ async def test_join_unknown_code_keeps_state(fake_bot, backend, monkeypatch):
     await dispatch_message(fake_bot, message("nope"))
 
     assert fake_bot.fsm.get_state(100) == "waiting_for_code"
-    assert "Код не найден" in fake_bot.sent[-1]["text"]
+    assert "Код приглашения не найден" in fake_bot.sent[-1]["text"]
 
 
 @pytest.mark.anyio
@@ -294,7 +307,8 @@ async def test_help_and_cancel(fake_bot, backend):
     fake_bot.fsm.set_state(100, "waiting_for_code")
     await dispatch_message(fake_bot, message("Отмена"))
     assert fake_bot.fsm.get_state(100) is None
-    assert "отменено" in fake_bot.menus[-1].casefold()
+    # Из ввода кода отмена ведёт в onboarding.start, а не в главное меню.
+    assert "нет группы" in fake_bot.sent[-1]["text"]
 
 
 @pytest.mark.anyio

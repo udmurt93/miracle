@@ -29,6 +29,7 @@ from bot_shared.texts import (
     HOMEWORK_MANUAL_DESCRIPTION_REQUIRED_TEXT,
     HOMEWORK_MANUAL_SUBJECT_PROMPT,
     MAX_EDIT_CLARIFICATION_ROUNDS,
+    NOT_IN_GROUP_TEXT,
     SEARCH_EMPTY_QUERY_TEXT,
 )
 from vk_bot import formatting, media
@@ -76,7 +77,6 @@ TEXT_EXPECTED_HINT = "Здесь нужен текст. Пришлите соо�
 SERVICE_UNAVAILABLE_TEXT = "Сервис временно недоступен, попробуйте через минуту."
 GENERIC_ERROR_TEXT = "Что-то пошло не так. Попробуйте позже."
 STALE_TEXT = "Задание не найдено или уже недоступно."
-NOT_IN_GROUP_TEXT = "Вы не в группе."
 EDIT_SUBJECT_PROMPT = (
     "📚 Новый предмет одним сообщением. Дефис «-» убирает предмет."
 )
@@ -153,7 +153,7 @@ async def _onboarding(bot, event) -> None:
     await _show(
         bot,
         event,
-        NOT_IN_GROUP_TEXT + " Создайте группу или войдите по коду.",
+        NOT_IN_GROUP_TEXT,
         keyboards_onboarding(),
     )
 
@@ -172,7 +172,7 @@ def _draft_error_text(error: ApiError) -> tuple[str, dict | None]:
     if error.status_code == 404:
         return "Сначала нажмите /start", None
     if error.status_code == 400:
-        return "Вы ещё не в группе.", keyboards_onboarding()
+        return NOT_IN_GROUP_TEXT, keyboards_onboarding()
     if error.status_code == 403:
         return (
             "У вас нет права добавлять задания. "
@@ -635,6 +635,10 @@ async def _show_list(
             platform="vk",
         )
     except ApiError as error:
+        if error.status_code == 400:
+            # Бэкенд не нашёл группу: показываем онбординг, а не ошибку.
+            await _onboarding(bot, event)
+            return
         _log_error(error, "list_homework")
         await _show(bot, event, _api_error_text(error))
         return

@@ -208,7 +208,7 @@ async def test_callback_create_group_success_shows_owner_status(
 
     _patch(monkeypatch, create_group=fake_create)
 
-    await feed_callback(dp, bot, "onboarding:create", 1011)
+    await feed_callback(dp, bot, "onboarding:create:confirm", 1011)
 
     last = session_fake.edits[-1]["text"]
     assert "ABC1234" in last
@@ -231,7 +231,7 @@ async def test_callback_create_group_409_shows_current_status(
 
     _patch(monkeypatch, create_group=fake_create, get_my_group=fake_get)
 
-    await feed_callback(dp, bot, "onboarding:create", 1005)
+    await feed_callback(dp, bot, "onboarding:create:confirm", 1005)
 
     last = session_fake.edits[-1]["text"]
     assert "уже состоите в группе" in last
@@ -248,9 +248,12 @@ async def test_waiting_for_code_joins_with_uppercased_code(
         joined_with.append((user_id, invite_code))
         return STATUS
 
-    _patch(monkeypatch, join_group=fake_join)
+    async def fake_get(*args, **kwargs):
+        return None
 
-    # Сначала кнопка «Присоединиться по коду» переводит в состояние.
+    _patch(monkeypatch, join_group=fake_join, get_my_group=fake_get)
+
+    # Сначала кнопка «Войти по коду» переводит в состояние.
     await feed_callback(dp, bot, "onboarding:join", 1006)
     # Затем пользователь присылает код строчными буквами.
     await feed_message(dp, bot, "  abc1234 ", 1006)
@@ -266,12 +269,15 @@ async def test_waiting_for_code_unknown_keeps_state(
     async def fake_join(*args, **kwargs) -> dict:
         raise ApiError(404, "not found")
 
-    _patch(monkeypatch, join_group=fake_join)
+    async def fake_get(*args, **kwargs):
+        return None
+
+    _patch(monkeypatch, join_group=fake_join, get_my_group=fake_get)
 
     await feed_callback(dp, bot, "onboarding:join", 1007)
     await feed_message(dp, bot, "WRONG", 1007)
 
-    assert "Код не найден" in session_fake.sent[-1]["text"]
+    assert "Код приглашения не найден" in session_fake.sent[-1]["text"]
     # Состояние сохранилось: повторный ввод снова обрабатывается как код.
     key = StorageKey(bot_id=bot.id, chat_id=1007, user_id=1007)
     assert await dp.fsm.storage.get_state(key) == "OnboardingStates:waiting_for_code"
@@ -397,7 +403,7 @@ async def test_create_group_sends_main_menu_after_inline_status(
 
     _patch(monkeypatch, create_group=fake_create)
 
-    await feed_callback(dp, bot, "onboarding:create", 1021)
+    await feed_callback(dp, bot, "onboarding:create:confirm", 1021)
 
     # Статус с QR остаётся в изменённом сообщении, меню — новым сообщением.
     assert _menu_texts(session_fake.sent[-1]["reply_markup"]) == set(
@@ -412,7 +418,10 @@ async def test_join_by_code_sends_main_menu(
     async def fake_join(*args, **kwargs) -> dict:
         return STATUS
 
-    _patch(monkeypatch, join_group=fake_join)
+    async def fake_get(*args, **kwargs):
+        return None
+
+    _patch(monkeypatch, join_group=fake_join, get_my_group=fake_get)
 
     await feed_callback(dp, bot, "onboarding:join", 1022)
     await feed_message(dp, bot, "ABC1234", 1022)
@@ -556,3 +565,80 @@ async def test_photo_in_invite_code_state_asks_for_text_and_keeps_state(
 
     assert session_fake.sent[-1]["text"] == TEXT_EXPECTED_HINT
     assert await context.get_state() == OnboardingStates.waiting_for_code.state
+
+
+# --- Шаг 29.8: подтверждение создания и отмена входа по коду ---
+
+
+@pytest.mark.anyio
+async def test_create_starts_with_confirmation_and_cancel_returns_onboarding(
+    dp, bot, session_fake, monkeypatch
+) -> None:
+    async def fake_get(*args, **kwargs):
+        return None
+
+    _patch(monkeypatch, get_my_group=fake_get)
+
+    await feed_callback(dp, bot, "onboarding:create", 1050)
+
+    assert "Создать группу? Вы станете её владельцем." in session_fake.edits[-1]["text"]
+    callbacks = [
+        b.callback_data
+        for row in session_fake.edits[-1]["reply_markup"].inline_keyboard
+        for b in row
+    ]
+    assert callbacks == ["onboarding:create:confirm", "onboarding:create:cancel"]
+
+    await feed_callback(dp, bot, "onboarding:create:cancel", 1050)
+
+    assert "У вас ещё нет группы" in session_fake.edits[-1]["text"]
+    callbacks = [
+        b.callback_data
+        for row in session_fake.edits[-1]["reply_markup"].inline_keyboard
+        for b in row
+    ]
+    assert callbacks == ["onboarding:create", "onboarding:join"]
+
+
+@pytest.mark.anyio
+async def test_start_is_idempotent_without_group(
+    dp, bot, session_fake, monkeypatch
+) -> None:
+    async def fake_register(*args, **kwargs) -> dict:
+        return {}
+
+    async def fake_get(*args, **kwargs):
+        return None
+
+    _patch(monkeypatch, register_user=fake_register, get_my_group=fake_get)
+
+    await feed_message(dp, bot, "/start", 1051)
+    await feed_message(dp, bot, "/start", 1051)
+
+    for record in session_fake.sent[-2:]:
+        texts = [
+            b.text
+            for row in record["reply_markup"].inline_keyboard
+            for b in row
+        ]
+        assert texts == ["Создать группу", "Войти по коду"]
+
+
+@pytest.mark.anyio
+async def test_section_button_without_group_shows_onboarding(
+    dp, bot, session_fake, monkeypatch
+) -> None:
+    async def fake_list(*args, **kwargs):
+        raise ApiError(400, "no group")
+
+    _patch(monkeypatch, list_homework=fake_list)
+
+    await feed_message(dp, bot, "📋 Задания", 1052)
+
+    assert "Вы не в группе" in session_fake.sent[-1]["text"]
+    callbacks = [
+        b.callback_data
+        for row in session_fake.sent[-1]["reply_markup"].inline_keyboard
+        for b in row
+    ]
+    assert callbacks == ["onboarding:create", "onboarding:join"]

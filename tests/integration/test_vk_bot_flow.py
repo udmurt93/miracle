@@ -215,6 +215,7 @@ async def test_vk_create_group_flow_and_qr(session_factory, monkeypatch):
     async with backend_client(session_factory, monkeypatch) as client:
         await bot.handle_message(user_message("/start"))
         await bot.handle_callback(user_callback("onboarding:create"))
+        await bot.handle_callback(user_callback("onboarding:create:confirm"))
 
         status = await client.get(
             "/groups/me", params={"vk_user_id": VK_USER}

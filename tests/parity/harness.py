@@ -174,6 +174,11 @@ def _action_from_label(label: str) -> str | None:
 
 
 _TG_CALLBACK_ACTIONS = (
+    ("onboarding:create:confirm", ActionID.ONBOARDING_CREATE_CONFIRM),
+    ("onboarding:create:cancel", ActionID.ONBOARDING_CREATE_CANCEL),
+    ("onboarding:create", ActionID.ONBOARDING_CREATE),
+    ("onboarding:join:cancel", ActionID.ONBOARDING_JOIN_CANCEL),
+    ("onboarding:join", ActionID.ONBOARDING_JOIN),
     ("hw_del_ok:", "homework.delete.confirm"),
     ("hw_del_cancel:", "homework.delete.cancel"),
     ("hw_del:", "homework.delete"),
@@ -292,6 +297,11 @@ _TG_CALLBACK_ACTIONS = (
 )
 
 _VK_COMMAND_ACTIONS = {
+    "onboarding:create": ActionID.ONBOARDING_CREATE,
+    "onboarding:create:confirm": ActionID.ONBOARDING_CREATE_CONFIRM,
+    "onboarding:create:cancel": ActionID.ONBOARDING_CREATE_CANCEL,
+    "onboarding:join": ActionID.ONBOARDING_JOIN,
+    "onboarding:join:cancel": ActionID.ONBOARDING_JOIN_CANCEL,
     "hw:card": "homework.open",
     "hw:back": "homework.card.back",
     "hw:add": "homework.add",
@@ -576,6 +586,37 @@ class FakeBackend:
     async def list_members(self, user_id, *, platform="telegram", **kwargs):
         self._enter("list_members", platform=platform)
         return [dict(member) for member in self.members]
+
+    async def create_group(
+        self, user_id, full_name=None, *, name=None, platform="telegram", **kwargs
+    ):
+        self._enter("create_group", platform=platform)
+        if self.group is not None:
+            raise ApiError(409, "already in group")
+        self.group = dict(GROUP)
+        return dict(self.group)
+
+    async def join_group(
+        self,
+        user_id,
+        full_name=None,
+        invite_code="",
+        *,
+        platform="telegram",
+        **kwargs,
+    ):
+        self._enter(
+            "join_group", platform=platform, invite_code=invite_code
+        )
+        self.group = dict(GROUP)
+        return dict(self.group)
+
+    async def leave_group(self, user_id, *, platform="telegram", **kwargs):
+        self._enter("leave_group", platform=platform)
+        if self.group is None:
+            return False
+        self.group = None
+        return True
 
     async def list_homework(
         self,
@@ -1082,6 +1123,9 @@ class FakeBackend:
             "update_profile",
             "get_my_group",
             "list_members",
+            "create_group",
+            "join_group",
+            "leave_group",
             "list_homework",
             "get_homework",
             "draft_homework",

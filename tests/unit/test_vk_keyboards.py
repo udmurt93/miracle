@@ -58,6 +58,35 @@ def test_onboarding_and_cancel_keyboards_are_inline():
     assert commands == ["onboarding:create", "onboarding:join"]
 
 
+def test_onboarding_create_and_join_keyboards_fit_limits():
+    create = keyboards.onboarding_create_keyboard()
+    join = keyboards.onboarding_join_keyboard()
+
+    assert create["inline"] is True
+    assert join["inline"] is True
+    _assert_inline_limits(create)
+    _assert_inline_limits(join)
+
+    assert [
+        json.loads(button["action"]["payload"])["command"]
+        for button in _buttons(create)
+    ] == ["onboarding:create:confirm", "onboarding:create:cancel"]
+    assert [
+        json.loads(button["action"]["payload"])["command"]
+        for button in _buttons(join)
+    ] == ["onboarding:join:cancel"]
+
+    # Подписи кнопок совпадают с каноническими из bot_shared.labels.
+    assert [button["action"]["label"] for button in _buttons(create)] == [
+        "Создать группу",
+        "❌ Отмена",
+    ]
+    assert [button["action"]["label"] for button in _buttons(join)] == [
+        "❌ Отмена"
+    ]
+
+
+
 def test_group_screen_keyboard_owner_has_settings():
     owner_commands = [
         json.loads(button["action"]["payload"])["command"]

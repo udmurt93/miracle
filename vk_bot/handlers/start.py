@@ -1,15 +1,34 @@
-"""Старт, помощь, отмена и онбординг VK-бота."""
+"""Старт, помощь, отмена и онбординг VK-бота.
+
+Шаг 29.8: тексты онбординга и ошибок берутся из `bot_shared.texts`, чтобы
+TG и VK не расходились. Старые callback'и (`onboarding:create`,
+`onboarding:join`, `cancel`) остаются рабочими алиасами.
+"""
 
 from __future__ import annotations
 
 import logging
 
+import httpx
+
 from bot import api_client
 from bot.api_client import ApiError
+from bot_shared.texts import (
+    INVALID_INVITE_CODE_TEXT,
+    MENU_HINT_TEXT,
+    ONBOARDING_ALREADY_IN_GROUP_CREATE_TEXT,
+    ONBOARDING_ALREADY_IN_GROUP_JOIN_TEXT,
+    ONBOARDING_CREATE_CONFIRM_TEXT,
+    ONBOARDING_JOIN_PROMPT_TEXT,
+    ONBOARDING_START_TEXT,
+    SERVICE_UNAVAILABLE_TEXT,
+    api_error_text,
+)
 from vk_bot import formatting
 from vk_bot.keyboards import (
-    cancel_keyboard,
     empty_inline_keyboard,
+    onboarding_create_keyboard,
+    onboarding_join_keyboard,
     onboarding_keyboard,
 )
 
@@ -18,28 +37,63 @@ logger = logging.getLogger("miracle.vk_bot.start")
 STATE_INVITE_CODE = "waiting_for_code"
 
 
+def _error_text(error: Exception) -> str:
+    if isinstance(error, ApiError):
+        return api_error_text(error.status_code)
+    return SERVICE_UNAVAILABLE_TEXT
+
+
+def _group_status_text(status: dict, bot, prefix: str = "") -> str:
+    return prefix + formatting.format_group_status(status, bot.vk_app_id)
+
+
 async def _show_group(bot, peer_id: int, status: dict) -> None:
     """Статус группы + нижнее меню — как `/start` в TG, без состава."""
-    text = formatting.format_group_status(status, bot.vk_app_id)
-    await bot.send(peer_id, text)
-    await bot.send_main_menu(peer_id, formatting.MENU_HINT_TEXT)
+    await bot.send(peer_id, _group_status_text(status, bot))
+    await bot.send_main_menu(peer_id, MENU_HINT_TEXT)
+
+
+async def _edit_group_status(bot, callback, status: dict, prefix: str = "") -> None:
+    await bot.edit(
+        callback,
+        _group_status_text(status, bot, prefix),
+        empty_inline_keyboard(),
+    )
+    await bot.send_main_menu(callback.peer_id, MENU_HINT_TEXT)
 
 
 async def _show_onboarding(bot, peer_id: int) -> None:
+    # Меню разделов без группы не показываем: работают только онбординг-кнопки.
     await bot.send(
         peer_id,
-        formatting.ONBOARDING_TEXT,
+        ONBOARDING_START_TEXT,
         keyboard=onboarding_keyboard(),
     )
-    await bot.send_main_menu(peer_id, formatting.MENU_HINT_TEXT)
+
+
+async def _edit_onboarding(bot, callback) -> None:
+    await bot.edit(
+        callback,
+        ONBOARDING_START_TEXT,
+        onboarding_keyboard(),
+    )
 
 
 async def show_current_group_or_onboarding(bot, peer_id: int, user_id: int) -> None:
-    status = await api_client.get_my_group(user_id, platform="vk")
+    try:
+        status = await api_client.get_my_group(user_id, platform="vk")
+    except (ApiError, httpx.HTTPError) as error:
+        logger.warning("VK get_my_group failed: %s", error)
+        await bot.send_main_menu(peer_id, _error_text(error))
+        return
     if status is None:
         await _show_onboarding(bot, peer_id)
     else:
         await _show_group(bot, peer_id, status)
+
+
+async def _current_group(bot, user_id: int) -> dict | None:
+    return await api_client.get_my_group(user_id, platform="vk")
 
 
 async def handle_start(bot, message) -> None:
@@ -54,19 +108,54 @@ async def handle_help(bot, message) -> None:
 
 
 async def handle_cancel(bot, message) -> None:
+    state = bot.fsm.get_state(message.user_id)
     bot.fsm.clear(message.user_id)
+    if state == STATE_INVITE_CODE:
+        await _show_onboarding(bot, message.peer_id)
+        return
     await bot.send_main_menu(message.peer_id, formatting.CANCELLED_TEXT)
 
 
 async def handle_cancel_callback(bot, callback) -> dict | None:
+    state = bot.fsm.get_state(callback.user_id)
     bot.fsm.clear(callback.user_id)
+    if state == STATE_INVITE_CODE:
+        # Старый callback `cancel` из ввода кода ведёт в onboarding.start.
+        await _edit_onboarding(bot, callback)
+        return None
     await bot.edit(callback, formatting.CANCELLED_TEXT, empty_inline_keyboard())
-    await bot.send_main_menu(callback.peer_id, formatting.MENU_HINT_TEXT)
+    await bot.send_main_menu(callback.peer_id, MENU_HINT_TEXT)
     return None
 
 
-async def handle_onboarding_create(bot, callback) -> dict | None:
-    """Создать группу сразу: TG не спрашивает название (Шаг 28.3)."""
+async def handle_onboarding_create_start(bot, callback) -> dict | None:
+    """Показать подтверждение создания группы (раздел 10.2)."""
+    bot.fsm.clear(callback.user_id)
+    try:
+        status = await _current_group(bot, callback.user_id)
+    except (ApiError, httpx.HTTPError) as error:
+        return {"type": "show_snackbar", "text": _error_text(error)}
+
+    if status is not None:
+        await _edit_group_status(
+            bot,
+            callback,
+            status,
+            ONBOARDING_ALREADY_IN_GROUP_CREATE_TEXT + "\n\n",
+        )
+        return None
+
+    await bot.edit(
+        callback,
+        ONBOARDING_CREATE_CONFIRM_TEXT,
+        onboarding_create_keyboard(),
+    )
+    return None
+
+
+async def handle_onboarding_create_confirm(bot, callback) -> dict | None:
+    """Создать группу после подтверждения."""
+    bot.fsm.clear(callback.user_id)
     try:
         status = await api_client.create_group(
             callback.user_id,
@@ -75,33 +164,63 @@ async def handle_onboarding_create(bot, callback) -> dict | None:
         )
     except ApiError as error:
         if error.status_code == 409:
-            await show_current_group_or_onboarding(
-                bot, callback.peer_id, callback.user_id
-            )
-            return None
+            try:
+                current = await _current_group(bot, callback.user_id)
+            except (ApiError, httpx.HTTPError) as nested:
+                return {"type": "show_snackbar", "text": _error_text(nested)}
+            if current is not None:
+                await _edit_group_status(
+                    bot,
+                    callback,
+                    current,
+                    ONBOARDING_ALREADY_IN_GROUP_CREATE_TEXT + "\n\n",
+                )
+                return None
         logger.warning("VK create_group failed: %s", error)
-        await bot.send_main_menu(
-            callback.peer_id,
-            formatting.SERVICE_UNAVAILABLE_TEXT
-            if error.status_code >= 500
-            else formatting.GENERIC_ERROR_TEXT,
-        )
-        return None
+        return {"type": "show_snackbar", "text": _error_text(error)}
+    except httpx.HTTPError as error:
+        logger.warning("VK create_group unavailable: %s", error)
+        return {"type": "show_snackbar", "text": SERVICE_UNAVAILABLE_TEXT}
 
-    bot.fsm.clear(callback.user_id)
     await bot.profiles.sync(callback.user_id)
-    await bot.edit(
-        callback,
-        formatting.format_group_status(status, bot.vk_app_id),
-        empty_inline_keyboard(),
-    )
-    await bot.send_main_menu(callback.peer_id, formatting.MENU_HINT_TEXT)
+    await _edit_group_status(bot, callback, status)
+    return None
+
+
+async def handle_onboarding_create_cancel(bot, callback) -> dict | None:
+    bot.fsm.clear(callback.user_id)
+    await _edit_onboarding(bot, callback)
     return None
 
 
 async def handle_onboarding_join(bot, callback) -> dict | None:
+    """Запросить код; если уже в группе — карточка и пояснение."""
+    try:
+        status = await _current_group(bot, callback.user_id)
+    except (ApiError, httpx.HTTPError) as error:
+        return {"type": "show_snackbar", "text": _error_text(error)}
+
+    if status is not None:
+        await _edit_group_status(
+            bot,
+            callback,
+            status,
+            ONBOARDING_ALREADY_IN_GROUP_JOIN_TEXT + "\n\n",
+        )
+        return None
+
     bot.fsm.set_state(callback.user_id, STATE_INVITE_CODE)
-    await bot.edit(callback, formatting.INVITE_CODE_PROMPT, cancel_keyboard())
+    await bot.edit(
+        callback,
+        ONBOARDING_JOIN_PROMPT_TEXT,
+        onboarding_join_keyboard(),
+    )
+    return None
+
+
+async def handle_onboarding_join_cancel(bot, callback) -> dict | None:
+    bot.fsm.clear(callback.user_id)
+    await _edit_onboarding(bot, callback)
     return None
 
 
@@ -111,8 +230,8 @@ async def handle_invite_code(bot, message) -> None:
     if not code:
         await bot.send(
             message.peer_id,
-            formatting.INVITE_CODE_PROMPT,
-            keyboard=cancel_keyboard(),
+            ONBOARDING_JOIN_PROMPT_TEXT,
+            keyboard=onboarding_join_keyboard(),
         )
         return
     await _join_by_code(bot, message.peer_id, message.user_id, code)
@@ -131,15 +250,23 @@ async def _join_by_code(bot, peer_id: int, user_id: int, code: str) -> None:
             # Состояние не сбрасываем: можно повторить ввод.
             await bot.send(
                 peer_id,
-                "Код не найден. Попробуйте ещё раз или отправьте /cancel.",
+                INVALID_INVITE_CODE_TEXT,
+                keyboard=onboarding_join_keyboard(),
             )
             return
         logger.warning("VK join_group failed: %s", error)
-        await bot.send_main_menu(
+        await bot.send(
             peer_id,
-            formatting.SERVICE_UNAVAILABLE_TEXT
-            if error.status_code >= 500
-            else formatting.GENERIC_ERROR_TEXT,
+            _error_text(error),
+            keyboard=onboarding_join_keyboard(),
+        )
+        return
+    except httpx.HTTPError as error:
+        logger.warning("VK join_group unavailable: %s", error)
+        await bot.send(
+            peer_id,
+            SERVICE_UNAVAILABLE_TEXT,
+            keyboard=onboarding_join_keyboard(),
         )
         return
 
@@ -151,13 +278,28 @@ async def _join_by_code(bot, peer_id: int, user_id: int, code: str) -> None:
 
 
 async def handle_join_command(bot, message, raw_args: str) -> None:
+    try:
+        current = await _current_group(bot, message.user_id)
+    except (ApiError, httpx.HTTPError) as error:
+        await bot.send_main_menu(message.peer_id, _error_text(error))
+        return
+    if current is not None:
+        await bot.send(
+            message.peer_id,
+            ONBOARDING_ALREADY_IN_GROUP_JOIN_TEXT
+            + "\n\n"
+            + _group_status_text(current, bot),
+        )
+        await bot.send_main_menu(message.peer_id, MENU_HINT_TEXT)
+        return
+
     code = (raw_args or "").strip().upper()
     if not code:
         bot.fsm.set_state(message.user_id, STATE_INVITE_CODE)
         await bot.send(
             message.peer_id,
-            formatting.INVITE_CODE_PROMPT,
-            keyboard=cancel_keyboard(),
+            ONBOARDING_JOIN_PROMPT_TEXT,
+            keyboard=onboarding_join_keyboard(),
         )
         return
     await _join_by_code(bot, message.peer_id, message.user_id, code)
@@ -170,8 +312,11 @@ __all__ = [
     "handle_help",
     "handle_invite_code",
     "handle_join_command",
-    "handle_onboarding_create",
+    "handle_onboarding_create_cancel",
+    "handle_onboarding_create_confirm",
+    "handle_onboarding_create_start",
     "handle_onboarding_join",
+    "handle_onboarding_join_cancel",
     "handle_start",
     "show_current_group_or_onboarding",
 ]

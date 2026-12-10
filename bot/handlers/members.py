@@ -20,20 +20,23 @@ from bot import api_client
 from bot.api_client import ApiError
 from bot.formatting import format_members
 from bot.keyboards import onboarding_keyboard
+from bot_shared.texts import (
+    GENERIC_ERROR_TEXT,
+    NOT_IN_GROUP_TEXT,
+    OWNER_ONLY_TEXT,
+    SERVICE_UNAVAILABLE_TEXT,
+    api_error_text,
+)
 
 logger = logging.getLogger("miracle.bot.members")
 
 router = Router(name="members")
 
-SERVICE_UNAVAILABLE_TEXT = "Сервис временно недоступен, попробуйте через минуту."
-GENERIC_ERROR_TEXT = "Что-то пошло не так. Попробуйте позже."
-NOT_IN_GROUP_TEXT = "Вы не в группе. Создайте её или присоединитесь по коду."
-OWNER_ONLY_TEXT = "Доступно только владельцу группы."
 PERMISSION_GRANTED_TEXT = "Владелец разрешил вам добавлять задания"
 
 
 def _error_text(error: ApiError) -> str:
-    return SERVICE_UNAVAILABLE_TEXT if error.status_code >= 500 else GENERIC_ERROR_TEXT
+    return api_error_text(error.status_code)
 
 
 async def _render_members(

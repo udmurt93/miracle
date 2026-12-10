@@ -12,10 +12,9 @@ import logging
 import pytest
 
 from bot import api_client
+from bot.api_client import ApiError
+from bot_shared.texts import GENERIC_ERROR_TEXT, SERVICE_UNAVAILABLE_TEXT
 from tests.unit.conftest import feed_callback, feed_message
-
-
-GENERIC_ERROR_TEXT = "Что-то пошло не так, попробуйте позже"
 
 
 def _patch(monkeypatch: pytest.MonkeyPatch, **funcs) -> None:
@@ -69,3 +68,31 @@ async def test_error_handler_survives_failed_reply(
     await feed_message(dp, bot, "/list", 4003)
 
     assert session_fake.sent == []
+
+
+@pytest.mark.anyio
+async def test_error_5xx_reports_service_unavailable(
+    dp, bot, session_fake, monkeypatch
+) -> None:
+    async def _service(*args, **kwargs):
+        raise ApiError(503, "backend down")
+
+    _patch(monkeypatch, list_homework=_service)
+
+    await feed_message(dp, bot, "/list", 4004)
+
+    assert session_fake.sent[-1]["text"] == SERVICE_UNAVAILABLE_TEXT
+
+
+@pytest.mark.anyio
+async def test_error_api_4xx_reports_generic(
+    dp, bot, session_fake, monkeypatch
+) -> None:
+    async def _bad_request(*args, **kwargs):
+        raise ApiError(418, "teapot")
+
+    _patch(monkeypatch, list_homework=_bad_request)
+
+    await feed_message(dp, bot, "/list", 4005)
+
+    assert session_fake.sent[-1]["text"] == GENERIC_ERROR_TEXT

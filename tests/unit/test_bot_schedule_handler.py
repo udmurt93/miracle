@@ -128,7 +128,7 @@ async def test_schedule_without_group_shows_onboarding(
 
     await feed_message(dp, bot, "/schedule", 3001)
 
-    assert "Вы ещё не в группе." in session_fake.sent[-1]["text"]
+    assert "Вы не в группе. Создайте её или присоединитесь по коду." in session_fake.sent[-1]["text"]
     assert session_fake.sent[-1]["reply_markup"] is not None
     # Без группы расписание даже не запрашиваем.
     assert calls == []

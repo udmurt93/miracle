@@ -141,9 +141,15 @@ async def dispatch_callback(bot, callback) -> dict | None:
     if command == "cancel":
         return await start.handle_cancel_callback(bot, callback)
     if command == "onboarding:create":
-        return await start.handle_onboarding_create(bot, callback)
+        return await start.handle_onboarding_create_start(bot, callback)
+    if command == "onboarding:create:confirm":
+        return await start.handle_onboarding_create_confirm(bot, callback)
+    if command == "onboarding:create:cancel":
+        return await start.handle_onboarding_create_cancel(bot, callback)
     if command == "onboarding:join":
         return await start.handle_onboarding_join(bot, callback)
+    if command == "onboarding:join:cancel":
+        return await start.handle_onboarding_join_cancel(bot, callback)
     if command == "group:qr":
         return await groups.handle_group_qr(bot, callback)
     if command == "group:members":

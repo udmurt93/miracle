@@ -10,6 +10,7 @@ import segno
 
 from bot import api_client
 from bot.api_client import ApiError
+from bot_shared.texts import MENU_HIDDEN_AFTER_LEAVE_TEXT, QR_ERROR_TEXT
 from vk_bot import formatting
 from vk_bot.keyboards import (
     empty_inline_keyboard,
@@ -24,9 +25,7 @@ logger = logging.getLogger("miracle.vk_bot.groups")
 
 POLICY_CHANGED_TEXT = "Политика обновлена"
 PERMISSION_CHANGED_TEXT = "Право обновлено"
-MENU_HIDDEN_TEXT = (
-    "Вы вышли из группы. Кнопки меню скрыты — /start начнёт заново."
-)
+MENU_HIDDEN_TEXT = MENU_HIDDEN_AFTER_LEAVE_TEXT
 
 
 def _error_text(error: Exception) -> str:
@@ -336,7 +335,7 @@ async def handle_group_qr(bot, callback) -> dict | None:
         logger.warning("Cannot send VK QR: %s", error)
         return {
             "type": "show_snackbar",
-            "text": "Не удалось отправить QR-код, попробуйте позже.",
+            "text": QR_ERROR_TEXT,
         }
 
     await bot.send(

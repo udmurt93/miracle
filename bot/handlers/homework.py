@@ -158,6 +158,7 @@ from bot_shared.texts import (
     HOMEWORK_MANUAL_DESCRIPTION_REQUIRED_TEXT,
     HOMEWORK_MANUAL_SUBJECT_PROMPT,
     MAX_EDIT_CLARIFICATION_ROUNDS,
+    NOT_IN_GROUP_TEXT,
     SEARCH_EMPTY_QUERY_TEXT,
     SEARCH_PROMPT_TEXT,
 )
@@ -251,7 +252,7 @@ def _api_error_text(error: ApiError) -> tuple[str, InlineKeyboardMarkup | None]:
     if error.status_code == 404:
         return "Сначала нажмите /start", None
     if error.status_code == 400:
-        return "Вы ещё не в группе.", onboarding_keyboard()
+        return NOT_IN_GROUP_TEXT, onboarding_keyboard()
     if error.status_code == 403:
         return (
             "У вас нет права добавлять задания. "
@@ -860,7 +861,7 @@ async def _send_homework_list(
 
     if items is None:
         await message.answer(
-            "Вы ещё не в группе.",
+            NOT_IN_GROUP_TEXT,
             reply_markup=onboarding_keyboard(),
         )
         return
@@ -923,7 +924,7 @@ async def handle_archive_toggle(callback: CallbackQuery) -> None:
     if items is None:
         # Пока сообщение висело в чате, пользователь мог выйти из группы.
         await _answer_callback_error(
-            callback, "Вы ещё не в группе.", onboarding_keyboard()
+            callback, NOT_IN_GROUP_TEXT, onboarding_keyboard()
         )
         return
 
@@ -976,7 +977,7 @@ async def handle_sort_toggle(callback: CallbackQuery) -> None:
 
     if items is None:
         await _answer_callback_error(
-            callback, "Вы ещё не в группе.", onboarding_keyboard()
+            callback, NOT_IN_GROUP_TEXT, onboarding_keyboard()
         )
         return
 
@@ -1029,7 +1030,7 @@ async def _send_search_results(
 
     if items is None:
         await message.answer(
-            "Вы ещё не в группе.",
+            NOT_IN_GROUP_TEXT,
             reply_markup=onboarding_keyboard(),
         )
         return
@@ -1082,7 +1083,7 @@ async def start_search_prompt(message: Message, state: FSMContext) -> None:
 
     if group is None:
         await message.answer(
-            "Вы ещё не в группе.",
+            NOT_IN_GROUP_TEXT,
             reply_markup=onboarding_keyboard(),
         )
         return

@@ -230,8 +230,6 @@ def test_schedule_mode_labels_and_action() -> None:
 
 
 # --- Чистота слоя -----------------------------------------------------------
-
-
 def test_bot_shared_has_no_transport_imports() -> None:
     forbidden = {"aiogram", "vk_bot", "vk_api", "bot", "backend"}
     for path in BOT_SHARED_DIR.glob("*.py"):
@@ -244,3 +242,58 @@ def test_bot_shared_has_no_transport_imports() -> None:
             else:
                 continue
             assert not (roots & forbidden), f"{path.name}: запрещённый импорт {roots}"
+
+
+# --- Шаг 29.8: онбординг и ошибки -----------------------------------------
+
+
+def test_onboarding_action_ids_and_legacy_aliases() -> None:
+    assert ActionID.ONBOARDING_START.value == 'onboarding.start'
+    assert ActionID.ONBOARDING_CREATE.value == 'onboarding.create'
+    assert ActionID.ONBOARDING_CREATE_CONFIRM.value == 'onboarding.create.confirm'
+    assert ActionID.ONBOARDING_CREATE_CANCEL.value == 'onboarding.create.cancel'
+    assert ActionID.ONBOARDING_JOIN.value == 'onboarding.join'
+    assert ActionID.ONBOARDING_JOIN_SUBMIT.value == 'onboarding.join.submit'
+    assert ActionID.ONBOARDING_JOIN_CANCEL.value == 'onboarding.join.cancel'
+
+    assert canonical_action('onboarding:create') == ActionID.ONBOARDING_CREATE.value
+    assert canonical_action('onboarding:join') == ActionID.ONBOARDING_JOIN.value
+    assert canonical_action('cancel') == ActionID.ONBOARDING_JOIN_CANCEL.value
+
+
+def test_api_error_text_maps_status_and_network() -> None:
+    from bot_shared.texts import GENERIC_ERROR_TEXT, SERVICE_UNAVAILABLE_TEXT, api_error_text
+
+    assert api_error_text(503) == SERVICE_UNAVAILABLE_TEXT
+    assert api_error_text(None) == SERVICE_UNAVAILABLE_TEXT
+    assert api_error_text(404) == GENERIC_ERROR_TEXT
+    assert api_error_text(403) == GENERIC_ERROR_TEXT
+
+
+def test_onboarding_and_error_texts_are_canonical() -> None:
+    from bot_shared import texts
+
+    assert texts.ONBOARDING_START_TEXT == (
+        "У вас ещё нет группы. Создайте свою или присоединитесь по коду."
+    )
+    assert texts.ONBOARDING_CREATE_CONFIRM_TEXT == (
+        "Создать группу? Вы станете её владельцем."
+    )
+    assert texts.ONBOARDING_JOIN_PROMPT_TEXT == (
+        "Пришлите код приглашения текстом."
+    )
+    assert texts.INVALID_INVITE_CODE_TEXT == (
+        "Код приглашения не найден — возможно, он устарел."
+    )
+    assert texts.NOT_IN_GROUP_TEXT == (
+        "Вы не в группе. Создайте её или присоединитесь по коду."
+    )
+    assert texts.OWNER_ONLY_TEXT == "Доступно только владельцу группы."
+    assert texts.SERVICE_UNAVAILABLE_TEXT == (
+        "Сервис временно недоступен, попробуйте через минуту."
+    )
+    assert texts.GENERIC_ERROR_TEXT == "Что-то пошло не так. Попробуйте позже."
+    assert texts.STALE_PREVIEW_TEXT == (
+        "Предпросмотр устарел. Откройте карточку заново."
+    )
+    assert texts.HOMEWORK_EDIT_STALE_PREVIEW_TEXT is texts.STALE_PREVIEW_TEXT

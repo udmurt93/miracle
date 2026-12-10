@@ -1,30 +1,43 @@
 """Глобальный обработчик ошибок: логируем стек и не роняем polling.
 
 Ошибка в хендлере не должна останавливать бота: пользователь получает
-понятный текст, а полный стек уходит в лог.
+понятный текст, а полный стек уходит в лог. 5xx и сетевые сбои показываются
+как «сервис недоступен», остальные — как общая ошибка (`docs/BOT_UX.md` 13.4).
 """
 
 from __future__ import annotations
 
 import logging
 
+import httpx
 from aiogram import Router
 from aiogram.types import ErrorEvent
+
+from bot.api_client import ApiError
+from bot_shared.texts import GENERIC_ERROR_TEXT, SERVICE_UNAVAILABLE_TEXT, api_error_text
 
 logger = logging.getLogger("miracle.bot.errors")
 
 router = Router(name="errors")
 
-GENERIC_ERROR_TEXT = "Что-то пошло не так, попробуйте позже"
+
+def _error_text(error: BaseException | None) -> str:
+    """Текст для пользователя по типу ошибки: сервис / общая ошибка."""
+    if isinstance(error, ApiError):
+        return api_error_text(error.status_code)
+    if isinstance(error, httpx.HTTPError):
+        return SERVICE_UNAVAILABLE_TEXT
+    return GENERIC_ERROR_TEXT
 
 
 async def _notify_user(error_event: ErrorEvent) -> None:
     """Ответить пользователю: на сообщение — текстом, на кнопку — алертом."""
+    text = _error_text(error_event.exception)
     update = error_event.update
     if update.callback_query is not None:
-        await update.callback_query.answer(text=GENERIC_ERROR_TEXT, show_alert=True)
+        await update.callback_query.answer(text=text, show_alert=True)
     elif update.message is not None:
-        await update.message.answer(GENERIC_ERROR_TEXT)
+        await update.message.answer(text)
 
 
 @router.errors()

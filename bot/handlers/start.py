@@ -3,10 +3,15 @@
 Хендлеры не ходят в бэкенд напрямую — только через `bot.api_client`.
 Вспомогательное форматирование статуса вынесено в `format_group_status`,
 чтобы один и тот же текст показывался во всех сценариях.
+
+Шаг 29.8: тексты онбординга и ошибок берутся из `bot_shared.texts`, чтобы
+TG и VK не расходились. Старые callback'и (`onboarding:create`,
+`onboarding:join`, `cancel`, `leave:*`) остаются рабочими алиасами.
 """
 
 from __future__ import annotations
 
+import httpx
 from aiogram import F, Router
 from aiogram.filters import Command, CommandObject, CommandStart
 from aiogram.fsm.context import FSMContext
@@ -25,16 +30,42 @@ from bot.keyboards import (
     group_keyboard,
     leave_confirmation_keyboard,
     main_menu_keyboard,
+    onboarding_create_keyboard,
+    onboarding_join_keyboard,
     onboarding_keyboard,
     webapp_keyboard,
 )
 from bot.states import OnboardingStates
+from bot_shared.texts import (
+    INVALID_INVITE_CODE_TEXT,
+    MENU_HIDDEN_AFTER_LEAVE_TEXT,
+    MENU_HINT_TEXT,
+    NOT_IN_GROUP_TEXT,
+    ONBOARDING_ALREADY_IN_GROUP_CREATE_TEXT,
+    ONBOARDING_ALREADY_IN_GROUP_JOIN_TEXT,
+    ONBOARDING_CREATE_CONFIRM_TEXT,
+    ONBOARDING_JOIN_PROMPT_TEXT,
+    ONBOARDING_START_TEXT,
+    SERVICE_UNAVAILABLE_TEXT,
+    api_error_text,
+)
 
 router = Router(name="start")
 
 # Префикс deep-link приглашения: t.me/<bot>?start=join_<code>. Старые ссылки
 # без префикса тоже поддерживаются.
 JOIN_PREFIX = "join_"
+
+# /start поверх незавершённого действия сбрасывает FSM: предупреждаем об этом
+# одной строкой в начале ответа, чтобы отмена не была молчаливой.
+STATE_CANCELLED_PREFIX = "ℹ️ Незавершённое действие отменено.\n\n"
+
+
+def _error_text(error: Exception) -> str:
+    """Текст ошибки API по статусу; сеть — «сервис недоступен»."""
+    if isinstance(error, ApiError):
+        return api_error_text(error.status_code)
+    return SERVICE_UNAVAILABLE_TEXT
 
 
 def _parse_invite_arg(raw: str) -> str:
@@ -43,13 +74,6 @@ def _parse_invite_arg(raw: str) -> str:
     if code.lower().startswith(JOIN_PREFIX):
         code = code[len(JOIN_PREFIX) :]
     return code.strip().upper()
-
-
-MENU_HINT_TEXT = "Меню с разделами — всегда внизу 👇"
-MENU_HIDDEN_TEXT = "Вы вышли из группы. Кнопки меню скрыты — /start начнёт заново."
-# /start поверх незавершённого действия сбрасывает FSM: предупреждаем об этом
-# одной строкой в начале ответа, чтобы отмена не была молчаливой.
-STATE_CANCELLED_PREFIX = "ℹ️ Незавершённое действие отменено.\n\n"
 
 
 async def _show_status(
@@ -79,10 +103,36 @@ async def _show_status(
 
 async def _send_onboarding(message: Message, prefix: str = "") -> None:
     await message.answer(
-        prefix
-        + "У вас ещё нет группы. Создайте свою или присоединитесь по коду.",
+        prefix + ONBOARDING_START_TEXT,
         reply_markup=onboarding_keyboard(),
     )
+
+
+async def _edit_onboarding(callback: CallbackQuery, prefix: str = "") -> None:
+    """Показать `onboarding.start`: те же кнопки, что у нового пользователя."""
+    await callback.message.edit_text(
+        prefix + ONBOARDING_START_TEXT,
+        reply_markup=onboarding_keyboard(),
+    )
+    await callback.answer()
+
+
+async def _edit_already_in_group(
+    callback: CallbackQuery,
+    status: dict,
+    bot_username: str,
+    *,
+    warning: str,
+) -> None:
+    """Уже в группе: показываем карточку и объясняем, что делать."""
+    await callback.message.edit_text(
+        warning + "\n\n" + format_group_status(status, bot_username),
+        parse_mode="HTML",
+    )
+    await callback.message.answer(
+        MENU_HINT_TEXT, reply_markup=main_menu_keyboard()
+    )
+    await callback.answer()
 
 
 @router.message(CommandStart())
@@ -107,9 +157,7 @@ async def handle_start(
         # Deep-link приглашение: join_<code> или старый <code>.
         if current is not None:
             await message.answer(
-                prefix
-                + "Вы уже состоите в группе — чтобы перейти в другую, "
-                "сначала выйдите из текущей (/leave)."
+                prefix + ONBOARDING_ALREADY_IN_GROUP_JOIN_TEXT
             )
             await _show_status(message, current, bot_username)
             return
@@ -119,8 +167,7 @@ async def handle_start(
         except ApiError as error:
             if error.status_code == 404:
                 await message.answer(
-                    prefix
-                    + "Код приглашения не найден — возможно, он устарел.",
+                    prefix + INVALID_INVITE_CODE_TEXT,
                     reply_markup=onboarding_keyboard(),
                 )
                 return
@@ -134,11 +181,86 @@ async def handle_start(
         await _send_onboarding(message, prefix)
 
 
-@router.callback_query(F.data == "onboarding:create")
-async def handle_create_group(
-    callback: CallbackQuery,
+@router.message(Command("join"))
+async def handle_join_command(
+    message: Message,
+    command: CommandObject,
+    state: FSMContext,
     bot_username: str,
 ) -> None:
+    """`/join` — алиас кнопки «Войти по коду» (как в VK)."""
+    user = message.from_user
+    await api_client.register_user(user.id, user.full_name)
+    current = await api_client.get_my_group(user.id)
+    if current is not None:
+        await message.answer(
+            ONBOARDING_ALREADY_IN_GROUP_JOIN_TEXT
+            + "\n\n"
+            + format_group_status(current, bot_username),
+            parse_mode="HTML",
+            reply_markup=main_menu_keyboard(),
+        )
+        return
+    raw = (command.args or "").strip()
+    if not raw:
+        await state.set_state(OnboardingStates.waiting_for_code)
+        await message.answer(
+            ONBOARDING_JOIN_PROMPT_TEXT,
+            reply_markup=onboarding_join_keyboard(),
+        )
+        return
+    code = _parse_invite_arg(raw)
+    try:
+        status = await api_client.join_group(user.id, user.full_name, code)
+    except ApiError as error:
+        if error.status_code == 404:
+            await message.answer(
+                INVALID_INVITE_CODE_TEXT,
+                reply_markup=onboarding_keyboard(),
+            )
+            return
+        raise
+    await _show_status(message, status, bot_username)
+
+
+@router.callback_query(F.data == "onboarding:create")
+async def handle_create_start(
+    callback: CallbackQuery,
+    state: FSMContext,
+    bot_username: str,
+) -> None:
+    """Показать подтверждение создания группы (раздел 10.2)."""
+    await state.clear()
+    try:
+        current = await api_client.get_my_group(callback.from_user.id)
+    except (ApiError, httpx.HTTPError) as error:
+        await callback.answer(_error_text(error), show_alert=True)
+        return
+
+    if current is not None:
+        await _edit_already_in_group(
+            callback,
+            current,
+            bot_username,
+            warning=ONBOARDING_ALREADY_IN_GROUP_CREATE_TEXT,
+        )
+        return
+
+    await callback.message.edit_text(
+        ONBOARDING_CREATE_CONFIRM_TEXT,
+        reply_markup=onboarding_create_keyboard(),
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data == "onboarding:create:confirm")
+async def handle_create_confirm(
+    callback: CallbackQuery,
+    state: FSMContext,
+    bot_username: str,
+) -> None:
+    """Создать группу после подтверждения."""
+    await state.clear()
     user = callback.from_user
     try:
         status = await api_client.create_group(user.id, user.full_name)
@@ -147,17 +269,17 @@ async def handle_create_group(
             # Уже в группе: показываем текущую и поясняем.
             current = await api_client.get_my_group(user.id)
             if current is not None:
-                text = (
-                    "Вы уже состоите в группе — создать новую нельзя.\n\n"
-                    + format_group_status(current, bot_username)
+                await _edit_already_in_group(
+                    callback,
+                    current,
+                    bot_username,
+                    warning=ONBOARDING_ALREADY_IN_GROUP_CREATE_TEXT,
                 )
-                await callback.message.edit_text(text, parse_mode="HTML")
-                await callback.message.answer(
-                    MENU_HINT_TEXT, reply_markup=main_menu_keyboard()
-                )
-                await callback.answer()
                 return
-        await callback.answer(str(error.detail), show_alert=True)
+        await callback.answer(_error_text(error), show_alert=True)
+        return
+    except httpx.HTTPError as error:
+        await callback.answer(_error_text(error), show_alert=True)
         return
 
     await callback.message.edit_text(
@@ -171,11 +293,59 @@ async def handle_create_group(
     await callback.answer()
 
 
+@router.callback_query(F.data == "onboarding:create:cancel")
+async def handle_create_cancel(
+    callback: CallbackQuery, state: FSMContext
+) -> None:
+    await state.clear()
+    await _edit_onboarding(callback)
+
+
 @router.callback_query(F.data == "onboarding:join")
-async def handle_join_request(callback: CallbackQuery, state: FSMContext) -> None:
+async def handle_join_request(
+    callback: CallbackQuery,
+    state: FSMContext,
+    bot_username: str,
+) -> None:
+    """Запросить код; если уже в группе — показать карточку и пояснение."""
+    try:
+        current = await api_client.get_my_group(callback.from_user.id)
+    except (ApiError, httpx.HTTPError) as error:
+        await callback.answer(_error_text(error), show_alert=True)
+        return
+
+    if current is not None:
+        await _edit_already_in_group(
+            callback,
+            current,
+            bot_username,
+            warning=ONBOARDING_ALREADY_IN_GROUP_JOIN_TEXT,
+        )
+        return
+
     await state.set_state(OnboardingStates.waiting_for_code)
-    await callback.message.edit_text("Пришлите код приглашения текстом.")
+    await callback.message.edit_text(
+        ONBOARDING_JOIN_PROMPT_TEXT,
+        reply_markup=onboarding_join_keyboard(),
+    )
     await callback.answer()
+
+
+@router.callback_query(F.data == "onboarding:join:cancel")
+async def handle_join_cancel(
+    callback: CallbackQuery, state: FSMContext
+) -> None:
+    await state.clear()
+    await _edit_onboarding(callback)
+
+
+@router.callback_query(F.data == "cancel")
+async def handle_legacy_cancel(
+    callback: CallbackQuery, state: FSMContext
+) -> None:
+    """Старый callback `cancel` из VK-клавиатур — алиас отмены онбординга."""
+    await state.clear()
+    await _edit_onboarding(callback)
 
 
 @router.message(OnboardingStates.waiting_for_code, F.text)
@@ -192,10 +362,21 @@ async def handle_invite_code(
         if error.status_code == 404:
             # Остаёмся в том же состоянии: пользователь может повторить ввод.
             await message.answer(
-                "Код не найден. Попробуйте ещё раз или отправьте /start заново."
+                INVALID_INVITE_CODE_TEXT,
+                reply_markup=onboarding_join_keyboard(),
             )
             return
-        raise
+        await message.answer(
+            _error_text(error),
+            reply_markup=onboarding_join_keyboard(),
+        )
+        return
+    except httpx.HTTPError as error:
+        await message.answer(
+            _error_text(error),
+            reply_markup=onboarding_join_keyboard(),
+        )
+        return
 
     await state.clear()
     await _show_status(message, status, bot_username)
@@ -212,7 +393,10 @@ async def handle_leave(message: Message, state: FSMContext) -> None:
     await state.clear()
     current = await api_client.get_my_group(message.from_user.id)
     if current is None:
-        await message.answer("Вы не в группе.")
+        await message.answer(
+            NOT_IN_GROUP_TEXT,
+            reply_markup=onboarding_keyboard(),
+        )
         return
     await message.answer(
         format_leave_confirmation(current),
@@ -221,27 +405,25 @@ async def handle_leave(message: Message, state: FSMContext) -> None:
     )
 
 
-ONBOARDING_TEXT = (
-    "У вас ещё нет группы. Создайте свою или присоединитесь по коду."
-)
-
-
 @router.callback_query(F.data == "leave:confirm")
 async def handle_leave_confirm(callback: CallbackQuery) -> None:
     left = await api_client.leave_group(callback.from_user.id)
     if left:
         # После выхода — onboarding.start: те же кнопки, что у нового пользователя.
         await callback.message.edit_text(
-            ONBOARDING_TEXT,
+            ONBOARDING_START_TEXT,
             reply_markup=onboarding_keyboard(),
         )
         # Нижнее меню относится к разделу «в группе»: после выхода его надо
         # убрать, иначе кнопки будут вести в пустоту до следующего /start.
         await callback.message.answer(
-            MENU_HIDDEN_TEXT, reply_markup=ReplyKeyboardRemove()
+            MENU_HIDDEN_AFTER_LEAVE_TEXT, reply_markup=ReplyKeyboardRemove()
         )
     else:
-        await callback.message.edit_text("Вы не в группе.")
+        await callback.message.edit_text(
+            NOT_IN_GROUP_TEXT,
+            reply_markup=onboarding_keyboard(),
+        )
     await callback.answer()
 
 
@@ -252,11 +434,7 @@ async def handle_leave_cancel(
     """«Отмена» возвращает на исходный экран: карточку или настройки владельца."""
     status = await api_client.get_my_group(callback.from_user.id)
     if status is None:
-        await callback.message.edit_text(
-            ONBOARDING_TEXT,
-            reply_markup=onboarding_keyboard(),
-        )
-        await callback.answer()
+        await _edit_onboarding(callback)
         return
 
     members = await api_client.list_members(callback.from_user.id)
