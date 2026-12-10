@@ -172,6 +172,7 @@ SCREENS: dict[str, ScreenSpec] = {
                 ActionID.SCHEDULE_IMPORT_START,
                 ActionID.SCHEDULE_COPY,
                 ActionID.SCHEDULE_CLEAR_START,
+                ActionID.SCHEDULE_MODE_OPEN,
                 ActionID.SCHEDULE_MODE_WEEKLY,
                 ActionID.SCHEDULE_MODE_BIWEEKLY,
                 ActionID.SCHEDULE_PARITY_SET,

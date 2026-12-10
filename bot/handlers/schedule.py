@@ -72,6 +72,8 @@ from bot.formatting import (
     format_schedule_draft,
     format_schedule_empty,
     format_schedule_manage_text,
+    format_schedule_mode_menu,
+    format_schedule_parity_prompt,
     normalize_schedule_view,
 )
 from bot.keyboards import (
@@ -79,17 +81,20 @@ from bot.keyboards import (
     empty_keyboard,
     onboarding_keyboard,
     schedule_cancel_keyboard,
+    schedule_clear_confirm_keyboard,
     schedule_day_fill_preview_keyboard,
     schedule_delete_confirm_keyboard,
     schedule_edit_weekdays_keyboard,
     schedule_import_cancel_keyboard,
     schedule_manage_keyboard,
+    schedule_mode_keyboard,
     schedule_open_keyboard,
     schedule_parity_keyboard,
     schedule_scope_choice_keyboard,
     schedule_week_type_keyboard,
 )
 from bot.states import ScheduleStates
+from bot_shared.texts import SCHEDULE_CLEAR_CONFIRM_TEXT
 
 logger = logging.getLogger("miracle.bot.schedule")
 
@@ -98,7 +103,7 @@ router = Router(name="schedule")
 SERVICE_UNAVAILABLE_TEXT = "Сервис временно недоступен, попробуйте через минуту."
 GENERIC_ERROR_TEXT = "Что-то пошло не так. Попробуйте позже."
 NOT_IN_GROUP_TEXT = "Вы ещё не в группе."
-OWNER_ONLY_TEXT = "Только для владельца"
+OWNER_ONLY_TEXT = "Доступно только владельцу группы."
 SUBJECT_PROMPT_WITH_TYPE_TEMPLATE = (
     "День: {day} ({week_type}). Напишите название предмета:"
 )
@@ -109,7 +114,6 @@ WEEK_TYPE_LABELS = {
     WEEK_TYPE_ODD: "нечётная",
     WEEK_TYPE_EVEN: "чётная",
 }
-PARITY_PROMPT_TEXT = "Какая неделя идёт сейчас?"
 MODE_UPDATED_TEXT = "Режим обновлён"
 WEEKLY_MODE_TEXT = "Включён режим одной недели"
 SUBJECT_EMPTY_TEXT = "Название предмета не может быть пустым. Напишите ещё раз:"
@@ -646,24 +650,47 @@ async def handle_settings_scope(callback: CallbackQuery, state: FSMContext) -> N
     await callback.answer()
 
 
-async def _refresh_manage(
-    callback: CallbackQuery, scope: str, toast: str
+async def _render_manage(
+    callback: CallbackQuery,
+    scope: str,
+    *,
+    toast: str | None = None,
+    show_alert: bool = False,
 ) -> None:
-    """Перечитать статус группы и перерисовать меню настройки области."""
+    """Перечитать статус группы и перерисовать меню настройки области.
+
+    `toast=None` — просто вернуться в manage (например, «Отмена»).
+    Ошибка чтения статуса не оставляет пользователя на промежуточном экране:
+    показываем её алертом.
+    """
     try:
         group = await _load_group(callback.from_user.id)
     except (ApiError, httpx.ConnectError, httpx.TimeoutException) as error:
         if isinstance(error, ApiError):
             _log_api_error(error, "get_my_group")
+            text = _error_text(error)
         else:
             logger.warning("Backend unavailable on get_my_group: %s", error)
-        await callback.answer(toast)
+            text = SERVICE_UNAVAILABLE_TEXT
+        await callback.answer(text, show_alert=True)
         return
     if group is None:
         await callback.answer(NOT_IN_GROUP_TEXT, show_alert=True)
         return
-    await callback.answer(toast)
+    if scope == "group" and not group.get("is_owner"):
+        await callback.answer(OWNER_ONLY_TEXT, show_alert=True)
+        return
+    if toast is None:
+        await callback.answer()
+    else:
+        await callback.answer(toast, show_alert=show_alert)
     await _edit_message(callback, _manage_text(group, scope), _manage_keyboard(group, scope))
+
+
+async def _refresh_manage(
+    callback: CallbackQuery, scope: str, toast: str
+) -> None:
+    await _render_manage(callback, scope, toast=toast)
 
 
 @router.callback_query(F.data == "sched_copy")
@@ -690,8 +717,27 @@ async def handle_copy_personal(callback: CallbackQuery, state: FSMContext) -> No
 
 
 @router.callback_query(F.data == "sched_clear")
-async def handle_clear_personal(callback: CallbackQuery, state: FSMContext) -> None:
-    """Сбросить личное расписание: снова действует общее."""
+async def handle_clear_start(callback: CallbackQuery, state: FSMContext) -> None:
+    """Сброс личного расписания: сначала modal confirm, без потери данных."""
+    await _clear_keep_view_context(state)
+    await _edit_message(
+        callback,
+        SCHEDULE_CLEAR_CONFIRM_TEXT,
+        schedule_clear_confirm_keyboard(),
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data == "sched_clear_cancel")
+async def handle_clear_cancel(callback: CallbackQuery, state: FSMContext) -> None:
+    """«❌ Отмена» в подтверждении сброса — назад в manage без изменений."""
+    await _clear_keep_view_context(state)
+    await _render_manage(callback, "personal")
+
+
+@router.callback_query(F.data == "sched_clear_ok")
+async def handle_clear_confirm(callback: CallbackQuery, state: FSMContext) -> None:
+    """Подтверждённый сброс личного расписания: снова действует общее."""
     await _clear_keep_view_context(state)
     try:
         await api_client.clear_personal_schedule(callback.from_user.id)
@@ -961,6 +1007,12 @@ async def _render_day_by_ids(
 @router.callback_query(F.data == "sched_add:cancel")
 async def handle_add_cancel(callback: CallbackQuery, state: FSMContext) -> None:
     """Отменить ввод пары/заполнение дня и вернуться на тот же экран дня."""
+    # Старая клавиатура выбора чётности тоже вела сюда: из неё «Отмена»
+    # возвращает в manage общего расписания, а не в пустой экран.
+    if await state.get_state() == ScheduleStates.waiting_for_parity.state:
+        await _clear_keep_view_context(state)
+        await _render_manage(callback, "group")
+        return
     data = await state.get_data()
     scope = data.get("scope")
     weekday = data.get("weekday")
@@ -1503,6 +1555,42 @@ async def handle_subject_media(message: Message, state: FSMContext) -> None:
 # --- режим расписания (только владелец) ---
 
 
+@router.callback_query(F.data == "sched_mode")
+async def handle_mode_open(callback: CallbackQuery, state: FSMContext) -> None:
+    """«🔄 Режим/чётность» — единственный вход в смену режима недели."""
+    await _clear_keep_view_context(state)
+    try:
+        group = await _load_group(callback.from_user.id)
+    except ApiError as error:
+        _log_api_error(error, "get_my_group")
+        await callback.answer(_error_text(error), show_alert=True)
+        return
+    except (httpx.ConnectError, httpx.TimeoutException) as error:
+        logger.warning("Backend unavailable on get_my_group: %s", error)
+        await callback.answer(SERVICE_UNAVAILABLE_TEXT, show_alert=True)
+        return
+
+    if group is None:
+        await callback.answer(NOT_IN_GROUP_TEXT, show_alert=True)
+        return
+    if not group.get("is_owner"):
+        await callback.answer(OWNER_ONLY_TEXT, show_alert=True)
+        return
+
+    text = format_schedule_mode_menu(
+        _group_schedule_mode(group), _group_week_parity(group)
+    )
+    await _edit_message(callback, text, schedule_mode_keyboard())
+    await callback.answer()
+
+
+@router.callback_query(F.data == "sched_mode_cancel")
+async def handle_mode_cancel(callback: CallbackQuery, state: FSMContext) -> None:
+    """«❌ Отмена» в выборе режима — назад в manage без изменений."""
+    await _clear_keep_view_context(state)
+    await _render_manage(callback, "group")
+
+
 @router.callback_query(F.data == "sched_mode:biweekly")
 async def handle_mode_biweekly(callback: CallbackQuery, state: FSMContext) -> None:
     """Включить «две недели»: сначала спрашиваем, какая неделя идёт сейчас."""
@@ -1526,9 +1614,10 @@ async def handle_mode_biweekly(callback: CallbackQuery, state: FSMContext) -> No
 
     # Пока ждём выбора чётности, свободный текст не должен уходить в разбор ДЗ.
     await state.set_state(ScheduleStates.waiting_for_parity)
-    await callback.message.edit_text(
-        PARITY_PROMPT_TEXT,
-        reply_markup=schedule_parity_keyboard(),
+    await _edit_message(
+        callback,
+        format_schedule_parity_prompt(_group_week_parity(group)),
+        schedule_parity_keyboard(),
     )
     await callback.answer()
 
@@ -1542,31 +1631,25 @@ async def handle_mode_biweekly(callback: CallbackQuery, state: FSMContext) -> No
 async def handle_parity_step_text(message: Message) -> None:
     """Текст на шаге выбора чётности: напомнить про кнопки."""
     await message.answer(
-        PARITY_PROMPT_TEXT, reply_markup=schedule_parity_keyboard()
+        format_schedule_parity_prompt(None),
+        reply_markup=schedule_parity_keyboard(),
     )
 
 
 async def _render_group_manage(
-    callback: CallbackQuery, toast: str
+    callback: CallbackQuery, toast: str, *, show_alert: bool = False
 ) -> None:
     """Показать меню настройки общего расписания после смены режима."""
-    try:
-        group = await _load_group(callback.from_user.id)
-    except ApiError as error:
-        _log_api_error(error, "get_my_group")
-        await callback.answer(_error_text(error), show_alert=True)
-        return
-    except (httpx.ConnectError, httpx.TimeoutException) as error:
-        logger.warning("Backend unavailable on get_my_group: %s", error)
-        await callback.answer(SERVICE_UNAVAILABLE_TEXT, show_alert=True)
-        return
+    await _render_manage(
+        callback, "group", toast=toast, show_alert=show_alert
+    )
 
-    if group is None:
-        await callback.answer(NOT_IN_GROUP_TEXT, show_alert=True)
-        return
 
-    await callback.answer(toast)
-    await _edit_message(callback, _manage_text(group, "group"), _manage_keyboard(group, "group"))
+@router.callback_query(F.data == "sched_parity_cancel")
+async def handle_parity_cancel(callback: CallbackQuery, state: FSMContext) -> None:
+    """«❌ Отмена» в выборе чётности — назад в manage без смены режима."""
+    await _clear_keep_view_context(state)
+    await _render_manage(callback, "group")
 
 
 @router.callback_query(F.data.startswith("sched_parity:"))
@@ -1586,15 +1669,15 @@ async def handle_parity_chosen(callback: CallbackQuery, state: FSMContext) -> No
     except ApiError as error:
         _log_api_error(error, "set_schedule_mode")
         await _clear_keep_view_context(state)
-        if error.status_code == 403:
-            await callback.answer(OWNER_ONLY_TEXT, show_alert=True)
-        else:
-            await callback.answer(_error_text(error), show_alert=True)
+        text = OWNER_ONLY_TEXT if error.status_code == 403 else _error_text(error)
+        await _render_group_manage(callback, text, show_alert=True)
         return
     except (httpx.ConnectError, httpx.TimeoutException) as error:
         logger.warning("Backend unavailable on set_schedule_mode: %s", error)
         await _clear_keep_view_context(state)
-        await callback.answer(SERVICE_UNAVAILABLE_TEXT, show_alert=True)
+        await _render_group_manage(
+            callback, SERVICE_UNAVAILABLE_TEXT, show_alert=True
+        )
         return
 
     await _clear_keep_view_context(state)
@@ -1605,8 +1688,8 @@ async def handle_parity_chosen(callback: CallbackQuery, state: FSMContext) -> No
 async def handle_mode_weekly(callback: CallbackQuery, state: FSMContext) -> None:
     """Вернуть режим одной недели.
 
-    Слоты `odd`/`even` при этом не удаляются (решение 13.1), поэтому на
-    недельном просмотре остаётся пояснение, что в сроках они не участвуют.
+    Слоты `odd`/`even` при этом не удаляются, поэтому в manage честно
+    написано, что они снова станут видны при возврате в две недели.
     """
     try:
         await api_client.set_schedule_mode(
@@ -1614,14 +1697,16 @@ async def handle_mode_weekly(callback: CallbackQuery, state: FSMContext) -> None
         )
     except ApiError as error:
         _log_api_error(error, "set_schedule_mode")
-        if error.status_code == 403:
-            await callback.answer(OWNER_ONLY_TEXT, show_alert=True)
-        else:
-            await callback.answer(_error_text(error), show_alert=True)
+        await _clear_keep_view_context(state)
+        text = OWNER_ONLY_TEXT if error.status_code == 403 else _error_text(error)
+        await _render_group_manage(callback, text, show_alert=True)
         return
     except (httpx.ConnectError, httpx.TimeoutException) as error:
         logger.warning("Backend unavailable on set_schedule_mode: %s", error)
-        await callback.answer(SERVICE_UNAVAILABLE_TEXT, show_alert=True)
+        await _clear_keep_view_context(state)
+        await _render_group_manage(
+            callback, SERVICE_UNAVAILABLE_TEXT, show_alert=True
+        )
         return
 
     # Незавершённый выбор чётности больше не актуален: режим уже переключён.

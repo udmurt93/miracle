@@ -49,6 +49,7 @@ class ActionID(StrEnum):
     SCHEDULE_SCOPE_GROUP = "schedule.scope.group"
     SCHEDULE_SCOPE_PERSONAL = "schedule.scope.personal"
     SCHEDULE_MANAGE_OPEN = "schedule.manage.open"
+    SCHEDULE_MODE_OPEN = "schedule.mode.open"
     SCHEDULE_EDIT_DAY_OPEN = "schedule.edit.day.open"
     SCHEDULE_ADD_START = "schedule.add.start"
     SCHEDULE_DAY_FILL = "schedule.day.fill"

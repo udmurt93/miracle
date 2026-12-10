@@ -33,15 +33,19 @@ from bot_shared.texts import (
     SCHEDULE_DAY_FILL_PREVIEW_TITLE,
     SCHEDULE_DELETE_PAIR_CONFIRM_TEMPLATE,
     SCHEDULE_MODE_BIWEEKLY_LINE_TEMPLATE,
+    SCHEDULE_MODE_MENU_TEMPLATE,
     SCHEDULE_MODE_WEEKLY_LINE,
     SCHEDULE_NO_LESSONS_TEXT,
     SCHEDULE_NO_PARITY_LESSONS_TEXT,
     SCHEDULE_NOT_CONFIGURED_TEXT,
+    SCHEDULE_PARITY_CURRENT_TEMPLATE,
     SCHEDULE_PARITY_EVEN_TEXT,
     SCHEDULE_PARITY_ODD_TEXT,
+    SCHEDULE_PARITY_PROMPT_TEXT,
     SCHEDULE_SCOPE_GROUP_LABEL,
     SCHEDULE_SCOPE_LINE_TEMPLATE,
     SCHEDULE_SCOPE_PERSONAL_LABEL,
+    SCHEDULE_WEEKLY_KEEPS_PARITY_HINT,
     SCHEDULE_WEEK_EVEN_HEADER,
     SCHEDULE_WEEK_EVERY_HEADER,
     SCHEDULE_WEEK_ODD_HEADER,
@@ -1740,9 +1744,15 @@ def schedule_scope_line(scope: str) -> str:
 
 
 def schedule_mode_line(
-    schedule_mode: str, current_week_parity: str | None
+    schedule_mode: str,
+    current_week_parity: str | None,
+    today: date | None = None,
 ) -> str:
-    """Короткая строка режима недели и текущей чётности."""
+    """Короткая строка режима недели и текущей чётности.
+
+    В режиме двух недель чётность всегда подписана датами Пн–Вс: одного
+    слова «чётная» контракту недостаточно (раздел 6.1).
+    """
     if schedule_mode != SCHEDULE_MODE_BIWEEKLY:
         return SCHEDULE_MODE_WEEKLY_LINE
     parity = (
@@ -1750,7 +1760,38 @@ def schedule_mode_line(
         if current_week_parity == PARITY_EVEN
         else SCHEDULE_PARITY_ODD_TEXT
     )
-    return SCHEDULE_MODE_BIWEEKLY_LINE_TEMPLATE.format(parity=parity)
+    start, end = _current_week_bounds(today or date.today())
+    return SCHEDULE_MODE_BIWEEKLY_LINE_TEMPLATE.format(
+        parity=parity,
+        start=_short_date(start),
+        end=_short_date(end),
+    )
+
+
+def format_schedule_mode_menu(
+    schedule_mode: str,
+    current_week_parity: str | None,
+    *,
+    today: date | None = None,
+) -> str:
+    """Текст выбора режима недели (промежуточный шаг `schedule.manage`)."""
+    return SCHEDULE_MODE_MENU_TEMPLATE.format(
+        current=schedule_mode_line(schedule_mode, current_week_parity, today)
+    )
+
+
+def format_schedule_parity_prompt(current_week_parity: str | None) -> str:
+    """Вопрос о текущей чётности; сохранённое значение показываем явно."""
+    if current_week_parity in SCHEDULE_PARITY_WEEK_LABELS:
+        return "\n".join(
+            (
+                SCHEDULE_PARITY_PROMPT_TEXT,
+                SCHEDULE_PARITY_CURRENT_TEMPLATE.format(
+                    parity=SCHEDULE_PARITY_WEEK_LABELS[current_week_parity]
+                ),
+            )
+        )
+    return SCHEDULE_PARITY_PROMPT_TEXT
 
 
 def format_schedule_manage_text(
@@ -1760,6 +1801,7 @@ def format_schedule_manage_text(
     current_week_parity: str | None,
     has_group: bool,
     has_personal: bool,
+    today: date | None = None,
 ) -> str:
     """Текст `schedule.manage`: область, режим и краткое описание."""
     if scope == "personal":
@@ -1767,13 +1809,17 @@ def format_schedule_manage_text(
     else:
         lines = ["⚙️ <b>Общее расписание</b>"]
     lines.append(schedule_scope_line(scope))
-    lines.append(schedule_mode_line(schedule_mode, current_week_parity))
+    lines.append(schedule_mode_line(schedule_mode, current_week_parity, today))
     lines.append("")
     if scope == "personal":
         lines.append(
             "Личные пары перекрывают общее: сроки заданий считаются по ним."
         )
-        if not has_personal:
+        if has_personal:
+            lines.append(
+                "Чтобы скопировать общее расписание, сначала сбросьте личное."
+            )
+        else:
             lines.append("Своего расписания пока нет.")
             if has_group:
                 lines.append(
@@ -1781,6 +1827,8 @@ def format_schedule_manage_text(
                 )
     else:
         lines.append("Эти пары видят все участники группы.")
+        if schedule_mode != SCHEDULE_MODE_BIWEEKLY:
+            lines.append(SCHEDULE_WEEKLY_KEEPS_PARITY_HINT)
     return "\n".join(lines)
 
 

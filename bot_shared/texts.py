@@ -23,10 +23,28 @@ SCHEDULE_NO_PARITY_LESSONS_TEXT = "Пар нет."
 SCHEDULE_SCOPE_GROUP_LABEL = "👥 Общее"
 SCHEDULE_SCOPE_PERSONAL_LABEL = "👤 Личное"
 SCHEDULE_SCOPE_LINE_TEMPLATE = "Показываю: {scope}"
-SCHEDULE_MODE_WEEKLY_LINE = "Режим: 1 неделя"
-SCHEDULE_MODE_BIWEEKLY_LINE_TEMPLATE = "Режим: 2 недели, текущая неделя: {parity}"
+SCHEDULE_MODE_WEEKLY_LINE = "Режим: одна неделя"
+SCHEDULE_MODE_BIWEEKLY_LINE_TEMPLATE = (
+    "Режим: две недели\nТекущая неделя: {parity} ({start}–{end})"
+)
 SCHEDULE_PARITY_EVEN_TEXT = "чётная"
 SCHEDULE_PARITY_ODD_TEXT = "нечётная"
+
+# Выбор режима недели — промежуточный шаг внутри `schedule.manage`,
+# отдельного Screen ID нет.
+SCHEDULE_MODE_MENU_TEMPLATE = "Режим недели\n\n{current}\n\nВыберите режим:"
+SCHEDULE_PARITY_PROMPT_TEXT = "Какая неделя идёт сейчас?"
+SCHEDULE_PARITY_CURRENT_TEMPLATE = "Сейчас: {parity}."
+# Честно объясняем судьбу слотов чёт/нечет при переходе на одну неделю.
+SCHEDULE_WEEKLY_KEEPS_PARITY_HINT = (
+    "Пары с пометкой (чёт)/(нечёт) останутся и снова станут видны "
+    "при возврате в режим двух недель."
+)
+
+# Подтверждение сброса личного расписания (раздел 13.2).
+SCHEDULE_CLEAR_CONFIRM_TEXT = (
+    "Сбросить личное расписание? Снова будет действовать общее."
+)
 
 # Заголовки групп пар в режиме двух недель.
 SCHEDULE_WEEK_EVERY_HEADER = "Каждую неделю"

@@ -1056,8 +1056,9 @@ def test_format_schedule_manage_text_group_weekly() -> None:
 
     assert "Общее расписание" in text
     assert "Показываю: 👥 Общее" in text
-    assert "Режим: 1 неделя" in text
+    assert "Режим: одна неделя" in text
     assert "Эти пары видят все участники группы." in text
+    assert "Пары с пометкой (чёт)/(нечёт) останутся" in text
 
 
 def test_format_schedule_manage_text_personal_biweekly() -> None:
@@ -1067,11 +1068,13 @@ def test_format_schedule_manage_text_personal_biweekly() -> None:
         current_week_parity="even",
         has_group=True,
         has_personal=False,
+        today=date(2026, 12, 9),
     )
 
     assert "Личное расписание" in text
     assert "Показываю: 👤 Личное" in text
-    assert "Режим: 2 недели, текущая неделя: чётная" in text
+    assert "Режим: две недели" in text
+    assert "Текущая неделя: чётная (07.12–13.12)" in text
     assert "Своего расписания пока нет." in text
     assert "Можно скопировать пары группы" in text
 

@@ -172,6 +172,15 @@ def test_labels_keep_canonical_main_menu() -> None:
     assert labels.BTN_GROUP == "👥 Группа"
 
 
+def test_schedule_mode_labels_and_action() -> None:
+    assert labels.BTN_MODE_PARITY == "🔄 Режим/чётность"
+    assert labels.BTN_MODE_WEEKLY == "Одна неделя"
+    assert labels.BTN_MODE_BIWEEKLY == "Две недели"
+    assert labels.BTN_YES_RESET == "Да, сбросить"
+    assert ActionID.SCHEDULE_MODE_OPEN.value == "schedule.mode.open"
+    assert is_known_action(ActionID.SCHEDULE_MODE_OPEN)
+
+
 # --- Чистота слоя -----------------------------------------------------------
 
 

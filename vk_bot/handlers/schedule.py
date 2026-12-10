@@ -32,6 +32,7 @@ from vk_bot.keyboards import (
     empty_inline_keyboard,
     onboarding_keyboard,
     schedule_add_cancel_keyboard,
+    schedule_clear_confirm_keyboard,
     schedule_day_edit_keyboard,
     schedule_day_fill_preview_keyboard,
     schedule_delete_confirm_keyboard,
@@ -40,6 +41,7 @@ from vk_bot.keyboards import (
     schedule_import_files_keyboard,
     schedule_import_scope_keyboard,
     schedule_manage_keyboard,
+    schedule_mode_keyboard,
     schedule_open_keyboard,
     schedule_parity_keyboard,
     schedule_settings_keyboard,
@@ -47,6 +49,7 @@ from vk_bot.keyboards import (
     schedule_week_type_keyboard,
     schedule_weekdays_keyboard,
 )
+from bot_shared.texts import SCHEDULE_CLEAR_CONFIRM_TEXT
 
 logger = logging.getLogger("miracle.vk_bot.schedule")
 
@@ -73,7 +76,7 @@ NO_GROUP_HINT = (
     "Расписание показывается участникам группы. Создайте группу или "
     "войдите по коду приглашения."
 )
-OWNER_ONLY_TEXT = "Только для владельца"
+OWNER_ONLY_TEXT = "Доступно только владельцу группы."
 ADD_CANCELLED_TEXT = "Добавление отменено."
 ENTRY_DELETED_TEXT = "Удалено"
 ENTRY_NOT_FOUND_TEXT = "Запись не найдена"
@@ -84,7 +87,6 @@ MISSING_WEEKDAY_TEXT = (
 MISSING_SCOPE_TEXT = (
     "Не понял, какое расписание менять. Откройте /schedule заново."
 )
-PARITY_PROMPT_TEXT = "Какая неделя идёт сейчас?"
 MODE_UPDATED_TEXT = "Режим обновлён"
 WEEKLY_MODE_TEXT = "Включён режим одной недели"
 IMPORT_CANCELLED_TEXT = "Импорт отменён."
@@ -153,7 +155,7 @@ def _log_error(error: Exception, context: str) -> None:
 
 def _api_error_text(error: ApiError) -> str:
     if error.status_code == 403:
-        return "Менять общее расписание может только владелец группы."
+        return OWNER_ONLY_TEXT
     if error.status_code == 404:
         return NOT_IN_GROUP_TEXT
     if error.status_code == 400:
@@ -415,6 +417,8 @@ async def _show_manage(bot, event, scope: str) -> dict | None:
     if status is None:
         await _show(bot, event, NOT_IN_GROUP_TEXT, onboarding_keyboard())
         return None
+    if scope == "group" and not status.get("is_owner"):
+        return _snackbar(OWNER_ONLY_TEXT)
     await _show(bot, event, _manage_text(status, scope), _manage_keyboard(status, scope))
     return None
 
@@ -486,6 +490,23 @@ async def _handle_copy(bot, event) -> dict | None:
 
 
 async def _handle_clear(bot, event) -> dict | None:
+    """«🗑 Сбросить»: показать подтверждение, ничего не удаляя."""
+    await _show(
+        bot,
+        event,
+        SCHEDULE_CLEAR_CONFIRM_TEXT,
+        schedule_clear_confirm_keyboard(),
+    )
+    return None
+
+
+async def _handle_clear_cancel(bot, event) -> None:
+    """«❌ Отмена» в подтверждении сброса — назад в manage личной области."""
+    await _show_manage(bot, event, "personal")
+
+
+async def _handle_clear_confirm(bot, event) -> dict | None:
+    """Подтверждённый сброс личного расписания: снова действует общее."""
     user_id = _user_id(event)
     try:
         await api_client.clear_personal_schedule(user_id, platform="vk")
@@ -1096,7 +1117,36 @@ async def _handle_fill_cancel(
 # --- режим недели ---
 
 
-async def _handle_mode(bot, event, mode: str) -> dict | None:
+async def _show_mode_menu(bot, event) -> dict | None:
+    """«🔄 Режим/чётность»: выбор режима внутри manage."""
+    user_id = _user_id(event)
+    try:
+        status = await _load_status(user_id)
+    except (ApiError, httpx.HTTPError) as error:
+        _log_error(error, "get_my_group")
+        return _snackbar(
+            _api_error_text(error)
+            if isinstance(error, ApiError)
+            else SERVICE_UNAVAILABLE_TEXT
+        )
+    if status is None:
+        await _show(bot, event, NOT_IN_GROUP_TEXT, onboarding_keyboard())
+        return None
+    if not status.get("is_owner"):
+        return _snackbar(OWNER_ONLY_TEXT)
+
+    _clear_keep_view_context(bot, user_id)
+    await _show(
+        bot,
+        event,
+        bots_fmt.format_schedule_mode_menu(_mode(status), _parity(status)),
+        schedule_mode_keyboard(),
+    )
+    return None
+
+
+async def _handle_mode_biweekly(bot, event) -> dict | None:
+    """«Две недели»: явно спрашиваем, какая неделя идёт сейчас."""
     user_id = _user_id(event)
     try:
         status = await _load_status(user_id)
@@ -1115,8 +1165,25 @@ async def _handle_mode(bot, event, mode: str) -> dict | None:
 
     _clear_keep_view_context(bot, user_id)
     bot.fsm.set_state(user_id, STATE_PARITY)
-    await _show(bot, event, PARITY_PROMPT_TEXT, schedule_parity_keyboard())
+    await _show(
+        bot,
+        event,
+        bots_fmt.format_schedule_parity_prompt(_parity(status)),
+        schedule_parity_keyboard(),
+    )
     return None
+
+
+async def _handle_mode_cancel(bot, event) -> None:
+    """«❌ Отмена» в выборе режима — назад в manage без изменений."""
+    _clear_keep_view_context(bot, _user_id(event))
+    await _show_manage(bot, event, "group")
+
+
+async def _handle_parity_cancel(bot, event) -> None:
+    """«❌ Отмена» в выборе чётности — назад в manage без смены режима."""
+    _clear_keep_view_context(bot, _user_id(event))
+    await _show_manage(bot, event, "group")
 
 
 async def _handle_mode_weekly(bot, event) -> dict | None:
@@ -1128,10 +1195,14 @@ async def _handle_mode_weekly(bot, event) -> dict | None:
     except ApiError as error:
         _log_error(error, "set_schedule_mode")
         _clear_keep_view_context(bot, user_id)
-        return _snackbar(OWNER_ONLY_TEXT if error.status_code == 403 else _api_error_text(error))
+        await _show_manage(bot, event, "group")
+        return _snackbar(
+            OWNER_ONLY_TEXT if error.status_code == 403 else _api_error_text(error)
+        )
     except httpx.HTTPError as error:
         _log_error(error, "set_schedule_mode")
         _clear_keep_view_context(bot, user_id)
+        await _show_manage(bot, event, "group")
         return _snackbar(SERVICE_UNAVAILABLE_TEXT)
     _clear_keep_view_context(bot, user_id)
     await _show_manage(bot, event, "group")
@@ -1152,10 +1223,14 @@ async def _handle_parity(bot, event, parity: str) -> dict | None:
     except ApiError as error:
         _log_error(error, "set_schedule_mode")
         _clear_keep_view_context(bot, user_id)
-        return _snackbar(OWNER_ONLY_TEXT if error.status_code == 403 else _api_error_text(error))
+        await _show_manage(bot, event, "group")
+        return _snackbar(
+            OWNER_ONLY_TEXT if error.status_code == 403 else _api_error_text(error)
+        )
     except httpx.HTTPError as error:
         _log_error(error, "set_schedule_mode")
         _clear_keep_view_context(bot, user_id)
+        await _show_manage(bot, event, "group")
         return _snackbar(SERVICE_UNAVAILABLE_TEXT)
     _clear_keep_view_context(bot, user_id)
     await _show_manage(bot, event, "group")
@@ -1412,6 +1487,13 @@ async def handle_callback(bot, callback) -> dict | None:
     if command == "sched:clear":
         return await _handle_clear(bot, callback)
 
+    if command == "sched:clear_ok":
+        return await _handle_clear_confirm(bot, callback)
+
+    if command == "sched:clear_cancel":
+        await _handle_clear_cancel(bot, callback)
+        return None
+
     if command == "sched:edit":
         return await _handle_edit_scope(
             bot, callback, str(payload.get("scope") or "")
@@ -1476,6 +1558,10 @@ async def handle_callback(bot, callback) -> dict | None:
         )
 
     if command == "sched:add_cancel":
+        if bot.fsm.get_state(user_id) == STATE_PARITY:
+            _clear_keep_view_context(bot, user_id)
+            await _show_manage(bot, callback, "group")
+            return None
         data = bot.fsm.get_data(user_id)
         scope = data.get("add_scope")
         weekday = data.get("add_weekday")
@@ -1486,8 +1572,24 @@ async def handle_callback(bot, callback) -> dict | None:
         await _show(bot, callback, ADD_CANCELLED_TEXT, empty_inline_keyboard())
         return None
 
+    if command == "sched:mode_open":
+        return await _show_mode_menu(bot, callback)
+
+    if command == "sched:mode_cancel":
+        await _handle_mode_cancel(bot, callback)
+        return None
+
+    if command == "sched:parity_cancel":
+        await _handle_parity_cancel(bot, callback)
+        return None
+
     if command == "sched:mode":
-        return await _handle_mode(bot, callback, str(payload.get("mode") or ""))
+        mode = str(payload.get("mode") or "")
+        if mode == "weekly":
+            return await _handle_mode_weekly(bot, callback)
+        if mode == "biweekly":
+            return await _handle_mode_biweekly(bot, callback)
+        return _snackbar(GENERIC_ERROR_TEXT)
 
     if command == "sched:mode_weekly":
         return await _handle_mode_weekly(bot, callback)
@@ -1554,7 +1656,12 @@ async def handle_state_text(bot, message) -> bool:
         return True
 
     if state == STATE_PARITY:
-        await _show(bot, message, PARITY_PROMPT_TEXT, schedule_parity_keyboard())
+        await _show(
+            bot,
+            message,
+            bots_fmt.format_schedule_parity_prompt(None),
+            schedule_parity_keyboard(),
+        )
         return True
 
     if state != STATE_IMPORT_FILES:

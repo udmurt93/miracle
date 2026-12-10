@@ -24,8 +24,13 @@ from bot_shared.labels import (
     BTN_IMPORT,
     BTN_LEAVE_GROUP,
     BTN_MEMBERS,
+    BTN_MODE_BIWEEKLY,
+    BTN_MODE_PARITY,
+    BTN_MODE_WEEKLY,
     BTN_NOTIFICATIONS,
     BTN_OPEN_HOMEWORK,
+    BTN_PARITY_EVEN,
+    BTN_PARITY_ODD,
     BTN_QR,
     BTN_RESET,
     BTN_SCHEDULE,
@@ -34,6 +39,7 @@ from bot_shared.labels import (
     BTN_SEARCH,
     BTN_SETTINGS,
     BTN_YES_LEAVE,
+    BTN_YES_RESET,
 )
 from bot.formatting import (
     SCHEDULE_NAV_TODAY,
@@ -867,45 +873,40 @@ def schedule_manage_keyboard(
             )
         if has_personal:
             rows.append(
-                [
-                    callback_button(
-                        (
-                            "↩️ Вернуться к расписанию группы"
-                            if has_group
-                            else BTN_RESET
-                        ),
-                        "sched:clear",
-                    )
-                ]
+                [callback_button(BTN_RESET, "sched:clear")]
             )
     else:
-        if schedule_mode == "biweekly":
-            rows.append(
-                [
-                    callback_button(
-                        "🔄 Сменить чётность недели", "sched:mode", mode="biweekly"
-                    )
-                ]
-            )
-            rows.append(
-                [
-                    callback_button(
-                        "🔁 Режим: 1 неделя", "sched:mode_weekly"
-                    )
-                ]
-            )
-        else:
-            rows.append(
-                [
-                    callback_button(
-                        "🔁 Режим: 2 недели (чёт/нечёт)",
-                        "sched:mode",
-                        mode="biweekly",
-                    )
-                ]
-            )
+        # Единственный вход в режим/чётность; в личной области его нет.
+        rows.append(
+            [callback_button(BTN_MODE_PARITY, "sched:mode_open")]
+        )
     rows.append([callback_button(BTN_BACK, "sched:back")])
     return keyboard(rows, inline=True)
+
+
+def schedule_mode_keyboard() -> dict:
+    """Выбор режима недели: одна / две недели и отмена."""
+    return keyboard(
+        [
+            [
+                callback_button(BTN_MODE_WEEKLY, "sched:mode", mode="weekly"),
+                callback_button(BTN_MODE_BIWEEKLY, "sched:mode", mode="biweekly"),
+            ],
+            [callback_button(BTN_CANCEL, "sched:mode_cancel")],
+        ],
+        inline=True,
+    )
+
+
+def schedule_clear_confirm_keyboard() -> dict:
+    """Подтверждение сброса личного расписания (раздел 13.2)."""
+    return keyboard(
+        [
+            [callback_button(BTN_YES_RESET, "sched:clear_ok")],
+            [callback_button(BTN_CANCEL, "sched:clear_cancel")],
+        ],
+        inline=True,
+    )
 
 
 def schedule_weekdays_keyboard(scope: str) -> dict:
@@ -1092,9 +1093,9 @@ def schedule_parity_keyboard() -> dict:
     """Чётность идущей недели при включении режима «две недели»."""
     return keyboard(
         [
-            [callback_button("1️⃣ Нечётная", "sched:parity", parity="odd")],
-            [callback_button("2️⃣ Чётная", "sched:parity", parity="even")],
-            [callback_button("❌ Отмена", "sched:add_cancel")],
+            [callback_button(f"1️⃣ {BTN_PARITY_ODD}", "sched:parity", parity="odd")],
+            [callback_button(f"2️⃣ {BTN_PARITY_EVEN}", "sched:parity", parity="even")],
+            [callback_button(BTN_CANCEL, "sched:parity_cancel")],
         ],
         inline=True,
     )

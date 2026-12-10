@@ -334,7 +334,7 @@ async def test_group_settings_show_mode_switch(
         "sched_cfg:personal",
         "sched_edit:group",
         "sched_imp:start:group",
-        "sched_mode:biweekly",
+        "sched_mode",
         "sched_back",
     ]
 
@@ -350,7 +350,7 @@ async def test_non_owner_cannot_open_group_settings(
 
     await feed_callback(dp, bot, "sched_cfg:group", 1002)
 
-    assert session_fake.answered[-1]["text"] == "Только для владельца"
+    assert session_fake.answered[-1]["text"] == "Доступно только владельцу группы."
     assert session_fake.answered[-1]["show_alert"] is True
     assert session_fake.edits == []
 
@@ -366,7 +366,7 @@ async def test_non_owner_cannot_open_group_edit(
 
     await feed_callback(dp, bot, "sched_edit:group", 1002)
 
-    assert session_fake.answered[-1]["text"] == "Только для владельца"
+    assert session_fake.answered[-1]["text"] == "Доступно только владельцу группы."
     assert session_fake.edits == []
 
 
@@ -406,7 +406,7 @@ async def test_copy_personal_schedule_redraws_menu(
         "sched_back",
     ]
     assert session_fake.edits[-1]["reply_markup"].inline_keyboard[3][0].text == (
-        "↩️ Вернуться к расписанию группы"
+        "🗑 Сбросить"
     )
 
 
@@ -427,7 +427,7 @@ async def test_copy_personal_schedule_400_shows_empty_group_alert(
 
 
 @pytest.mark.anyio
-async def test_clear_personal_schedule_redraws_menu(
+async def test_clear_personal_schedule_requires_confirmation(
     dp, bot, session_fake, monkeypatch
 ) -> None:
     calls: list[int] = []
@@ -447,6 +447,18 @@ async def test_clear_personal_schedule_redraws_menu(
 
     await feed_callback(dp, bot, "sched_clear", 1001)
 
+    # До подтверждения ничего не удаляем.
+    assert calls == []
+    assert session_fake.edits[-1]["text"] == (
+        "Сбросить личное расписание? Снова будет действовать общее."
+    )
+    assert _buttons(session_fake.edits[-1]["reply_markup"]) == [
+        "sched_clear_ok",
+        "sched_clear_cancel",
+    ]
+
+    await feed_callback(dp, bot, "sched_clear_ok", 1001)
+
     assert calls == [1001]
     assert session_fake.answered[-1]["text"] == "Личное расписание сброшено"
     # Личного больше нет, общее есть: предлагаем скопировать его заново.
@@ -461,6 +473,40 @@ async def test_clear_personal_schedule_redraws_menu(
     assert session_fake.edits[-1]["reply_markup"].inline_keyboard[1][0].text == (
         "📋 Скопировать из группы"
     )
+
+
+@pytest.mark.anyio
+async def test_clear_personal_schedule_cancel_returns_to_manage(
+    dp, bot, session_fake, monkeypatch
+) -> None:
+    calls: list[int] = []
+
+    async def fake_status(telegram_user_id: int) -> dict:
+        return {**GROUP_STATUS, "has_personal_schedule": True}
+
+    async def fake_clear(telegram_user_id: int) -> dict:
+        calls.append(telegram_user_id)
+        return {"deleted_count": 2}
+
+    _patch(
+        monkeypatch,
+        get_my_group=fake_status,
+        clear_personal_schedule=fake_clear,
+    )
+
+    await feed_callback(dp, bot, "sched_clear", 1001)
+    await feed_callback(dp, bot, "sched_clear_cancel", 1001)
+
+    assert calls == []
+    # Вернулись в manage личной области, личное расписание на месте.
+    assert _buttons(session_fake.edits[-1]["reply_markup"]) == [
+        "sched_cfg:group",
+        "sched_cfg:personal",
+        "sched_edit:personal",
+        "sched_imp:start:personal",
+        "sched_clear",
+        "sched_back",
+    ]
 
 
 # --- правка пар по дням ---
@@ -763,7 +809,7 @@ async def test_non_owner_cannot_start_adding_to_group(
 
     await feed_callback(dp, bot, "sched_add:group:2", 1002)
 
-    assert session_fake.answered[-1]["text"] == "Только для владельца"
+    assert session_fake.answered[-1]["text"] == "Доступно только владельцу группы."
     assert session_fake.answered[-1]["show_alert"] is True
     # Выбор типа недели/предмета участнику не показываем.
     assert session_fake.edits == []
@@ -848,7 +894,7 @@ async def test_delete_entry_403_shows_owner_only_alert(
     await feed_callback(dp, bot, "sched_del:group:4:2", 1002)
     await feed_callback(dp, bot, "sched_del_ok:group:4:2", 1002)
 
-    assert session_fake.answered[-1]["text"] == "Только для владельца"
+    assert session_fake.answered[-1]["text"] == "Доступно только владельцу группы."
     assert session_fake.answered[-1]["show_alert"] is True
     assert session_fake.edits == []
 
@@ -976,11 +1022,13 @@ async def test_owner_switches_to_biweekly_with_parity(
     )
 
     await feed_callback(dp, bot, "sched_mode:biweekly", 1001)
-    assert session_fake.edits[-1]["text"] == "Какая неделя идёт сейчас?"
+    assert session_fake.edits[-1]["text"] == (
+        "Какая неделя идёт сейчас?\nСейчас: нечётная."
+    )
     assert _buttons(session_fake.edits[-1]["reply_markup"]) == [
         "sched_parity:odd",
         "sched_parity:even",
-        "sched_add:cancel",
+        "sched_parity_cancel",
     ]
     # До выбора чётности режим не меняем: бэкенду не от чего отсчитывать.
     assert mode_calls == []
@@ -994,8 +1042,7 @@ async def test_owner_switches_to_biweekly_with_parity(
         "sched_cfg:personal",
         "sched_edit:group",
         "sched_imp:start:group",
-        "sched_mode:biweekly",
-        "sched_mode:weekly",
+        "sched_mode",
         "sched_back",
     ]
 
@@ -1025,7 +1072,8 @@ async def test_owner_switches_back_to_weekly(
 
     assert mode_calls == [(1001, "weekly", None)]
     assert session_fake.answered[-1]["text"] == "Включён режим одной недели"
-    assert _buttons(session_fake.edits[-1]["reply_markup"])[-2] == "sched_mode:biweekly"
+    assert "Пары с пометкой (чёт)/(нечёт) останутся" in session_fake.edits[-1]["text"]
+    assert _buttons(session_fake.edits[-1]["reply_markup"])[-2] == "sched_mode"
 
 
 @pytest.mark.anyio
@@ -1039,7 +1087,7 @@ async def test_non_owner_cannot_open_mode_switch(
 
     await feed_callback(dp, bot, "sched_mode:biweekly", 1002)
 
-    assert session_fake.answered[-1]["text"] == "Только для владельца"
+    assert session_fake.answered[-1]["text"] == "Доступно только владельцу группы."
     assert session_fake.answered[-1]["show_alert"] is True
     assert session_fake.edits == []
 
@@ -1053,13 +1101,80 @@ async def test_non_owner_parity_switch_is_rejected_by_backend(
     async def fake_mode(*args, **kwargs) -> dict:
         raise ApiError(403, "Only the group owner can change the schedule")
 
-    _patch(monkeypatch, set_schedule_mode=fake_mode)
+    async def fake_status(telegram_user_id: int) -> dict:
+        return {**GROUP_STATUS, "is_owner": False}
+
+    _patch(monkeypatch, set_schedule_mode=fake_mode, get_my_group=fake_status)
 
     await feed_callback(dp, bot, "sched_parity:even", 1002)
 
-    assert session_fake.answered[-1]["text"] == "Только для владельца"
+    assert session_fake.answered[-1]["text"] == "Доступно только владельцу группы."
     assert session_fake.answered[-1]["show_alert"] is True
+    # Остаёмся в manage, но групповой экран участнику не показываем.
     assert session_fake.edits == []
+
+
+@pytest.mark.anyio
+async def test_mode_menu_shows_current_mode_and_cancel_returns_manage(
+    dp, bot, session_fake, monkeypatch
+) -> None:
+    async def fake_status(telegram_user_id: int) -> dict:
+        return BIWEEKLY_STATUS
+
+    _patch(monkeypatch, get_my_group=fake_status)
+
+    await feed_callback(dp, bot, "sched_mode", 1001)
+
+    text = session_fake.edits[-1]["text"]
+    assert "Режим недели" in text
+    assert "Режим: две недели" in text
+    assert "Текущая неделя: нечётная (" in text
+    assert _buttons(session_fake.edits[-1]["reply_markup"]) == [
+        "sched_mode:weekly",
+        "sched_mode:biweekly",
+        "sched_mode_cancel",
+    ]
+
+    await feed_callback(dp, bot, "sched_mode_cancel", 1001)
+
+    # Отмена вернула в manage без смены режима.
+    assert _buttons(session_fake.edits[-1]["reply_markup"]) == [
+        "sched_cfg:group",
+        "sched_cfg:personal",
+        "sched_edit:group",
+        "sched_imp:start:group",
+        "sched_mode",
+        "sched_back",
+    ]
+
+
+@pytest.mark.anyio
+async def test_mode_error_returns_to_manage_with_alert(
+    dp, bot, session_fake, monkeypatch
+) -> None:
+    async def fake_mode(*args, **kwargs) -> dict:
+        raise ApiError(500, "backend down")
+
+    async def fake_status(telegram_user_id: int) -> dict:
+        return GROUP_STATUS
+
+    _patch(monkeypatch, set_schedule_mode=fake_mode, get_my_group=fake_status)
+
+    await feed_callback(dp, bot, "sched_mode:weekly", 1001)
+
+    assert session_fake.answered[-1]["text"] == (
+        "Сервис временно недоступен, попробуйте через минуту."
+    )
+    assert session_fake.answered[-1]["show_alert"] is True
+    # Пользователь остаётся в manage, а не на промежуточном экране.
+    assert _buttons(session_fake.edits[-1]["reply_markup"]) == [
+        "sched_cfg:group",
+        "sched_cfg:personal",
+        "sched_edit:group",
+        "sched_imp:start:group",
+        "sched_mode",
+        "sched_back",
+    ]
 
 
 # --- импорт расписания (Шаг 14.3б) ---
@@ -1176,7 +1291,7 @@ async def test_import_start_for_group_is_owner_only(
 
     await feed_callback(dp, bot, "sched_imp:start:group", 1002)
 
-    assert session_fake.answered[-1]["text"] == "Только для владельца"
+    assert session_fake.answered[-1]["text"] == "Доступно только владельцу группы."
     assert session_fake.answered[-1]["show_alert"] is True
     assert session_fake.edits == []
     assert await _state(dp, bot, 1002) is None
@@ -2031,7 +2146,7 @@ async def test_import_album_with_too_many_files_keeps_waiting(
     downloads = _patch_download(monkeypatch)
     # Здесь нулевая задержка не годится: 11 последовательных апдейтов не
     # успевают собраться до таймера. Берём задержку с запасом на всю пачку.
-    monkeypatch.setattr(schedule_handlers, "ALBUM_COLLECT_DELAY", 0.1)
+    monkeypatch.setattr(schedule_handlers, "ALBUM_COLLECT_DELAY", 0.6)
 
     await feed_callback(dp, bot, "sched_imp:start:group", 1001)
     for index in range(schedule_handlers.MAX_SCHEDULE_ALBUM_FILES + 1):
@@ -2044,7 +2159,7 @@ async def test_import_album_with_too_many_files_keeps_waiting(
             photo=photo_sizes(file_id=f"photo-{index}", file_size=1024),
             media_group_id="album-big",
         )
-    await asyncio.sleep(0.2)
+    await asyncio.sleep(0.7)
 
     assert draft_calls == []
     assert downloads == []

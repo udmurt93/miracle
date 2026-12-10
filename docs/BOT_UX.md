@@ -831,6 +831,7 @@ input
 | `schedule.scope.group` | `👥 Общее` | Просмотр/управление/импорт | Выбрать общую область | Нет | inline | callback |
 | `schedule.scope.personal` | `👤 Личное` | Просмотр/управление/импорт | Выбрать личную область | Нет | inline | callback |
 | `schedule.manage.open` | `⚙️ Настроить` | `schedule.view.*` | Открыть `schedule.manage` | Нет | inline | callback |
+| `schedule.mode.open` | `🔄 Режим/чётность` | `schedule.manage` (группа) | Открыть выбор режима недели | Нет | inline | callback |
 | `schedule.edit.day.open` | `✏️ Править пары` | `schedule.manage` | Выбрать день | Нет | inline | callback |
 | `schedule.add.start` | `➕ Добавить пару` | `schedule.edit.day` | Запросить предмет/пару | Нет | inline + текст | callback + текст |
 | `schedule.day.fill` | `✍️ Заполнить день текстом` | `schedule.edit.day` | Разобрать день в предпросмотр | Да | inline + текст | callback + текст |

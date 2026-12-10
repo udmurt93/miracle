@@ -664,6 +664,7 @@ async def test_schedule_settings_for_member_identical(tg, vk, backend):
     assert tg_screen.lines == vk_screen.lines
     assert tg_screen.actions == vk_screen.actions
     assert ActionID.SCHEDULE_SCOPE_GROUP not in vk_screen.actions
+    assert ActionID.SCHEDULE_MODE_OPEN not in vk_screen.actions
 
 
 @pytest.mark.anyio
@@ -676,7 +677,7 @@ async def test_schedule_manage_group_identical(tg, vk, backend):
     assert {
         ActionID.SCHEDULE_EDIT_DAY_OPEN,
         ActionID.SCHEDULE_IMPORT_START,
-        ActionID.SCHEDULE_MODE_BIWEEKLY,
+        ActionID.SCHEDULE_MODE_OPEN,
     } <= vk_screen.actions
 
 
@@ -710,10 +711,33 @@ async def test_schedule_copy_and_clear_identical(tg, vk, backend):
     assert tg_copy.lines == vk_copy.lines
     assert vk.result == {"type": "show_snackbar", "text": "Личное расписание создано"}
 
-    tg_clear = _last(await tg.callback("sched_clear"))
-    vk_clear = _last(await vk.callback("sched:clear"))
+    # Сброс — только после подтверждения (раздел 13.2).
+    tg_confirm_screen = _last(await tg.callback("sched_clear"))
+    vk_confirm_screen = _last(await vk.callback("sched:clear"))
+    assert tg_confirm_screen.lines == vk_confirm_screen.lines
+    contains(tg_confirm_screen, "сбросить личное расписание")
+    assert "Да, сбросить" in tg_confirm_screen.buttons
+    assert "Да, сбросить" in vk_confirm_screen.buttons
+
+    tg_clear = _last(await tg.callback("sched_clear_ok"))
+    vk_clear = _last(await vk.callback("sched:clear_ok"))
     assert tg_clear.lines == vk_clear.lines
     assert vk.result == {"type": "show_snackbar", "text": "Личное расписание сброшено"}
+
+
+@pytest.mark.anyio
+async def test_schedule_clear_cancel_identical(tg, vk, backend):
+    backend.group["has_personal_schedule"] = True
+
+    await tg.callback("sched_clear")
+    await vk.callback("sched:clear")
+    tg_screen = _last(await tg.callback("sched_clear_cancel"))
+    vk_screen = _last(await vk.callback("sched:clear_cancel"))
+
+    assert tg_screen.lines == vk_screen.lines
+    assert tg_screen.actions == vk_screen.actions
+    assert backend.group["has_personal_schedule"] is True
+    assert ActionID.SCHEDULE_CLEAR_START in vk_screen.actions
 
 
 # --- 7.2. Расписание: пары по дням ------------------------------------------
@@ -990,6 +1014,70 @@ async def test_vk_schedule_day_pagination_keeps_day_and_scope(vk, backend):
 
 
 # --- 7.3. Расписание: режим недели ------------------------------------------
+
+
+@pytest.mark.anyio
+async def test_schedule_mode_menu_identical(tg, vk, backend):
+    tg_screen = _last(await tg.callback("sched_mode"))
+    vk_screen = _last(await vk.callback("sched:mode_open"))
+
+    assert tg_screen.lines == vk_screen.lines
+    assert tg_screen.actions == vk_screen.actions
+    contains(tg_screen, "режим недели", "режим: одна неделя")
+    assert {
+        ActionID.SCHEDULE_MODE_WEEKLY,
+        ActionID.SCHEDULE_MODE_BIWEEKLY,
+        ActionID.NAV_BACK,
+    } <= vk_screen.actions
+
+
+@pytest.mark.anyio
+async def test_schedule_manage_biweekly_parity_with_dates_identical(
+    tg, vk, backend
+):
+    backend.group["schedule_mode"] = "biweekly"
+    backend.group["current_week_parity"] = "even"
+
+    tg_screen = _last(await tg.callback("sched_cfg:group"))
+    vk_screen = _last(await vk.callback("sched:cfg_scope", scope="group"))
+
+    assert tg_screen.lines == vk_screen.lines
+    assert tg_screen.actions == vk_screen.actions
+    monday = TODAY - timedelta(days=TODAY.weekday())
+    sunday = monday + timedelta(days=6)
+    contains(
+        tg_screen,
+        f"текущая неделя: чётная ({monday:%d.%m}–{sunday:%d.%m})",
+    )
+    assert ActionID.SCHEDULE_MODE_OPEN in vk_screen.actions
+
+
+@pytest.mark.anyio
+async def test_schedule_mode_cancel_returns_to_manage(tg, vk, backend):
+    await tg.callback("sched_mode")
+    await vk.callback("sched:mode_open")
+
+    tg_screen = _last(await tg.callback("sched_mode_cancel"))
+    vk_screen = _last(await vk.callback("sched:mode_cancel"))
+
+    assert tg_screen.lines == vk_screen.lines
+    assert tg_screen.actions == vk_screen.actions
+    assert ActionID.SCHEDULE_MODE_OPEN in vk_screen.actions
+    assert backend.group["schedule_mode"] == "weekly"
+
+
+@pytest.mark.anyio
+async def test_schedule_parity_cancel_keeps_mode(tg, vk, backend):
+    await tg.callback("sched_mode:biweekly")
+    await vk.callback("sched:mode", mode="biweekly")
+
+    tg_screen = _last(await tg.callback("sched_parity_cancel"))
+    vk_screen = _last(await vk.callback("sched:parity_cancel"))
+
+    assert tg_screen.lines == vk_screen.lines
+    assert tg_screen.actions == vk_screen.actions
+    assert backend.group["schedule_mode"] == "weekly"
+    assert backend.group["current_week_parity"] is None
 
 
 @pytest.mark.anyio

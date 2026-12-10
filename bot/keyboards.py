@@ -16,9 +16,7 @@ from bot.formatting import (
     SCOPE_TOGGLE_CALLBACK,
     SCOPE_TOGGLE_TO_GROUP_TEXT,
     SCOPE_TOGGLE_TO_PERSONAL_TEXT,
-    SCHEDULE_ENABLE_BIWEEKLY_BUTTON_TEXT,
     SCHEDULE_ENABLE_BIWEEKLY_CALLBACK,
-    SCHEDULE_ENABLE_WEEKLY_BUTTON_TEXT,
     SCHEDULE_ENABLE_WEEKLY_CALLBACK,
     SCHEDULE_NAV_LABELS,
     SCHEDULE_NAV_ROWS,
@@ -59,8 +57,13 @@ from bot_shared.labels import (
     BTN_IMPORT,
     BTN_LEAVE_GROUP,
     BTN_MEMBERS,
+    BTN_MODE_BIWEEKLY,
+    BTN_MODE_PARITY,
+    BTN_MODE_WEEKLY,
     BTN_NOTIFICATIONS,
     BTN_OPEN_HOMEWORK,
+    BTN_PARITY_EVEN,
+    BTN_PARITY_ODD,
     BTN_QR,
     BTN_RESET,
     BTN_SCHEDULE,
@@ -69,6 +72,7 @@ from bot_shared.labels import (
     BTN_SEARCH,
     BTN_SETTINGS,
     BTN_YES_LEAVE,
+    BTN_YES_RESET,
 )
 
 MAIN_MENU_BUTTONS = frozenset({BTN_HOMEWORK, BTN_SCHEDULE, BTN_SEARCH, BTN_GROUP})
@@ -534,42 +538,22 @@ def schedule_manage_keyboard(
             rows.append(
                 [
                     InlineKeyboardButton(
-                        text=(
-                            "↩️ Вернуться к расписанию группы"
-                            if has_group
-                            else BTN_RESET
-                        ),
+                        text=BTN_RESET,
                         callback_data="sched_clear",
                     )
                 ]
             )
     else:
-        if schedule_mode == "biweekly":
-            rows.append(
-                [
-                    InlineKeyboardButton(
-                        text="🔄 Сменить чётность недели",
-                        callback_data=SCHEDULE_ENABLE_BIWEEKLY_CALLBACK,
-                    )
-                ]
-            )
-            rows.append(
-                [
-                    InlineKeyboardButton(
-                        text=SCHEDULE_ENABLE_WEEKLY_BUTTON_TEXT,
-                        callback_data=SCHEDULE_ENABLE_WEEKLY_CALLBACK,
-                    )
-                ]
-            )
-        else:
-            rows.append(
-                [
-                    InlineKeyboardButton(
-                        text=SCHEDULE_ENABLE_BIWEEKLY_BUTTON_TEXT,
-                        callback_data=SCHEDULE_ENABLE_BIWEEKLY_CALLBACK,
-                    )
-                ]
-            )
+        # Единственный вход в смену режима и чётности — отдельный шаг
+        # внутри `schedule.manage`; в личной области его нет.
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=BTN_MODE_PARITY,
+                    callback_data="sched_mode",
+                )
+            ]
+        )
 
     rows.append(
         [
@@ -580,6 +564,50 @@ def schedule_manage_keyboard(
         ]
     )
     return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def schedule_mode_keyboard() -> InlineKeyboardMarkup:
+    """Выбор режима недели: одна / две недели, отмена возвращает в manage."""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=BTN_MODE_WEEKLY,
+                    callback_data=SCHEDULE_ENABLE_WEEKLY_CALLBACK,
+                ),
+                InlineKeyboardButton(
+                    text=BTN_MODE_BIWEEKLY,
+                    callback_data=SCHEDULE_ENABLE_BIWEEKLY_CALLBACK,
+                ),
+            ],
+            [
+                InlineKeyboardButton(
+                    text=BTN_CANCEL,
+                    callback_data="sched_mode_cancel",
+                )
+            ],
+        ]
+    )
+
+
+def schedule_clear_confirm_keyboard() -> InlineKeyboardMarkup:
+    """Подтверждение сброса личного расписания (раздел 13.2)."""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=BTN_YES_RESET,
+                    callback_data="sched_clear_ok",
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text=BTN_CANCEL,
+                    callback_data="sched_clear_cancel",
+                )
+            ],
+        ]
+    )
 
 
 def schedule_delete_confirm_keyboard(
@@ -739,20 +767,20 @@ def schedule_parity_keyboard() -> InlineKeyboardMarkup:
         inline_keyboard=[
             [
                 InlineKeyboardButton(
-                    text="1️⃣ Нечётная",
+                    text=f"1️⃣ {BTN_PARITY_ODD}",
                     callback_data="sched_parity:odd",
                 )
             ],
             [
                 InlineKeyboardButton(
-                    text="2️⃣ Чётная",
+                    text=f"2️⃣ {BTN_PARITY_EVEN}",
                     callback_data="sched_parity:even",
                 )
             ],
             [
                 InlineKeyboardButton(
-                    text="❌ Отмена",
-                    callback_data="sched_add:cancel",
+                    text=BTN_CANCEL,
+                    callback_data="sched_parity_cancel",
                 )
             ],
         ]

@@ -297,6 +297,95 @@ async def test_non_owner_cannot_import_group_schedule(fake_bot, schedule_backend
     assert "только владелец" in fake_bot.edits[-1]["text"]
 
 
+@pytest.mark.anyio
+async def test_vk_schedule_mode_menu_and_clear_confirmation(
+    fake_bot, schedule_backend
+):
+    _, state = schedule_backend
+    state["status"] = {
+        **STATUS,
+        "schedule_mode": "biweekly",
+        "current_week_parity": "even",
+        "has_personal_schedule": True,
+    }
+
+    await dispatch_callback(
+        fake_bot, callback("sched:cfg_scope", {"scope": "group"})
+    )
+    commands = _commands(fake_bot.edits[-1]["keyboard"])
+    assert "sched:mode_open" in commands
+    assert "Текущая неделя: чётная (" in fake_bot.edits[-1]["text"]
+
+    await dispatch_callback(fake_bot, callback("sched:mode_open"))
+    commands = _commands(fake_bot.edits[-1]["keyboard"])
+    assert commands == ["sched:mode", "sched:mode", "sched:mode_cancel"]
+    assert "Режим недели" in fake_bot.edits[-1]["text"]
+
+    await dispatch_callback(fake_bot, callback("sched:mode_cancel"))
+    assert "sched:mode_open" in _commands(fake_bot.edits[-1]["keyboard"])
+
+    await dispatch_callback(
+        fake_bot, callback("sched:cfg_scope", {"scope": "personal"})
+    )
+    assert "sched:clear" in _commands(fake_bot.edits[-1]["keyboard"])
+
+    await dispatch_callback(fake_bot, callback("sched:clear"))
+    assert fake_bot.edits[-1]["text"] == (
+        "Сбросить личное расписание? Снова будет действовать общее."
+    )
+    assert _commands(fake_bot.edits[-1]["keyboard"]) == [
+        "sched:clear_ok",
+        "sched:clear_cancel",
+    ]
+
+    result = await dispatch_callback(fake_bot, callback("sched:clear_cancel"))
+    assert result is None
+    assert "sched:clear" in _commands(fake_bot.edits[-1]["keyboard"])
+
+
+@pytest.mark.anyio
+async def test_vk_schedule_clear_confirm_calls_backend(
+    fake_bot, schedule_backend, monkeypatch
+):
+    _, state = schedule_backend
+    state["status"] = {**STATUS, "has_personal_schedule": True}
+    calls: list[int] = []
+
+    async def fake_clear(user_id, *, platform="telegram"):
+        calls.append(user_id)
+        state["status"] = {**STATUS, "has_personal_schedule": False}
+        return {"deleted_count": 1}
+
+    monkeypatch.setattr(api_client, "clear_personal_schedule", fake_clear)
+
+    await dispatch_callback(fake_bot, callback("sched:clear"))
+    result = await dispatch_callback(fake_bot, callback("sched:clear_ok"))
+
+    assert calls == [USER]
+    assert result == {"type": "show_snackbar", "text": "Личное расписание сброшено"}
+    assert "sched:copy" in _commands(fake_bot.edits[-1]["keyboard"])
+
+
+@pytest.mark.anyio
+async def test_vk_schedule_mode_error_stays_in_manage(
+    fake_bot, schedule_backend, monkeypatch
+):
+    async def fake_mode(*args, **kwargs):
+        from bot.api_client import ApiError
+
+        raise ApiError(500, "backend down")
+
+    monkeypatch.setattr(api_client, "set_schedule_mode", fake_mode)
+
+    result = await dispatch_callback(
+        fake_bot, callback("sched:mode", {"mode": "weekly"})
+    )
+
+    assert result["type"] == "show_snackbar"
+    assert result["text"] == "Сервис временно недоступен, попробуйте через минуту."
+    assert "sched:mode_open" in _commands(fake_bot.edits[-1]["keyboard"])
+
+
 @pytest.fixture
 def notifications_backend(monkeypatch):
     calls: dict = {"get": [], "update": []}

@@ -54,6 +54,13 @@ BTN_RESET = "🗑 Сбросить"
 BTN_APPEND = "Дополнить"
 BTN_REPLACE_ALL = "Заменить целиком"
 
+# Режим недели и чётность (раздел 6.2, Action catalog).
+BTN_MODE_PARITY = "🔄 Режим/чётность"
+BTN_MODE_WEEKLY = "Одна неделя"
+BTN_MODE_BIWEEKLY = "Две недели"
+BTN_PARITY_ODD = "Нечётная"
+BTN_PARITY_EVEN = "Чётная"
+
 # Область расписания: group / personal (раздел 6.2).
 BTN_SCOPE_GROUP = "👥 Общее"
 BTN_SCOPE_PERSONAL = "👤 Личное"
