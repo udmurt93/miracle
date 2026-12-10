@@ -22,6 +22,8 @@ BTN_CLARIFY = "🔄 Уточнить"
 BTN_ADD = "➕ Добавить"
 BTN_EDIT = "✏️ Изменить"
 BTN_DELETE = "🗑 Удалить"
+BTN_DELETE_CONFIRM = "✅ Удалить"
+BTN_ADD_CONFIRM = "✅ Добавить"
 BTN_FILES = "📎 Файлы"
 
 # --- Группа ---

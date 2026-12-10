@@ -36,8 +36,12 @@ from bot.formatting import (
     format_members,
     format_schedule_day,
     format_schedule_day_edit,
+    format_schedule_day_fill_preview,
+    format_schedule_day_edit_view,
+    format_schedule_delete_confirm,
     format_schedule_draft,
     format_schedule_empty,
+    format_schedule_manage_text,
     format_schedule_week,
     format_search_results,
     parse_deadline_input,
@@ -997,7 +1001,8 @@ def test_format_schedule_day_edit_lists_only_selected_day() -> None:
         "sched_del:group:1:2",
         "sched_del:group:2:2",
         "sched_add:group:2",
-        "sched_edit:group",
+        "sched_fill:group:2",
+        "sched_cfg:group",
     ]
 
 
@@ -1019,8 +1024,12 @@ def test_format_schedule_day_edit_personal_callbacks_and_parity() -> None:
 def test_format_schedule_day_edit_empty_day() -> None:
     text, keyboard = format_schedule_day_edit([], weekday=4, scope="personal")
 
-    assert "На этот день пар нет." in text
-    assert _buttons(keyboard) == ["sched_add:personal:4", "sched_edit:personal"]
+    assert "Занятия не проводятся." in text
+    assert _buttons(keyboard) == [
+        "sched_add:personal:4",
+        "sched_fill:personal:4",
+        "sched_cfg:personal",
+    ]
 
 
 def test_format_schedule_day_edit_truncates_long_subject_in_button_only() -> None:
@@ -1034,6 +1043,115 @@ def test_format_schedule_day_edit_truncates_long_subject_in_button_only() -> Non
     assert keyboard.inline_keyboard[0][0].text == (
         "🗑 " + "М" * SCHEDULE_SUBJECT_BUTTON_LIMIT + "…"
     )
+
+
+def test_format_schedule_manage_text_group_weekly() -> None:
+    text = format_schedule_manage_text(
+        "group",
+        schedule_mode="weekly",
+        current_week_parity=None,
+        has_group=True,
+        has_personal=False,
+    )
+
+    assert "Общее расписание" in text
+    assert "Показываю: 👥 Общее" in text
+    assert "Режим: 1 неделя" in text
+    assert "Эти пары видят все участники группы." in text
+
+
+def test_format_schedule_manage_text_personal_biweekly() -> None:
+    text = format_schedule_manage_text(
+        "personal",
+        schedule_mode="biweekly",
+        current_week_parity="even",
+        has_group=True,
+        has_personal=False,
+    )
+
+    assert "Личное расписание" in text
+    assert "Показываю: 👤 Личное" in text
+    assert "Режим: 2 недели, текущая неделя: чётная" in text
+    assert "Своего расписания пока нет." in text
+    assert "Можно скопировать пары группы" in text
+
+
+def test_format_schedule_day_edit_groups_biweekly_and_marks_empty_parity() -> None:
+    entries = [
+        _slot(1, 2, "Математика", week_type="every"),
+        _slot(2, 2, "Физика", week_type="even"),
+    ]
+
+    text, keyboard = format_schedule_day_edit(
+        entries, weekday=2, scope="group", schedule_mode="biweekly"
+    )
+
+    assert text.index("Каждую неделю") < text.index("Чётная неделя")
+    assert text.index("Чётная неделя") < text.index("Нечётная неделя")
+    assert "• Математика" in text
+    assert "• Физика" in text
+    assert "Пар нет." in text
+    # Пустая группа «нечётная» подписана, но кнопок удаления для неё нет.
+    assert _buttons(keyboard) == [
+        "sched_del:group:1:2",
+        "sched_del:group:2:2",
+        "sched_add:group:2",
+        "sched_fill:group:2",
+        "sched_cfg:group",
+    ]
+
+
+def test_format_schedule_day_edit_view_paginates_and_keeps_scope() -> None:
+    entries = [_slot(number, 1, f"Предмет {number}") for number in range(1, 7)]
+
+    text, visible, pages, page = format_schedule_day_edit_view(
+        entries,
+        weekday=1,
+        scope="personal",
+        page=1,
+        page_size=4,
+    )
+
+    assert pages == 2
+    assert page == 1
+    assert [entry["id"] for entry in visible] == [5, 6]
+    assert "Предмет 5" in text
+    assert "Предмет 1" not in text
+    assert "Страница 2 из 2" in text
+    assert "Показываю: 👤 Личное" in text
+
+
+def test_format_schedule_day_fill_preview_with_parity() -> None:
+    text = format_schedule_day_fill_preview(
+        [
+            {"subject": "Физика", "week_type": "even"},
+            {"subject": "История", "week_type": "odd"},
+        ],
+        weekday=2,
+        scope="group",
+        schedule_mode="biweekly",
+    )
+
+    assert "Будут добавлены пары:" in text
+    assert "• Физика (чётная неделя)" in text
+    assert "• История (нечётная неделя)" in text
+
+
+def test_format_schedule_day_fill_preview_empty() -> None:
+    text = format_schedule_day_fill_preview(
+        [], weekday=2, scope="personal", schedule_mode="weekly"
+    )
+
+    assert "Ничего не распознано." in text
+
+
+def test_format_schedule_delete_confirm_includes_subject() -> None:
+    text = format_schedule_delete_confirm(
+        "✏️ <b>Среда</b>", subject="Физика"
+    )
+
+    assert text.startswith("✏️ <b>Среда</b>")
+    assert "Удалить пару «Физика»?" in text
 
 
 # --- предпросмотр импорта (Шаг 14.3б) ---

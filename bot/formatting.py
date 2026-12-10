@@ -20,14 +20,31 @@ from datetime import date, datetime, timedelta
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from bot_shared.labels import (
+    BTN_ADD_LESSON,
+    BTN_BACK,
     BTN_COPY_FROM_GROUP,
     BTN_CREATE_OWN,
+    BTN_FILL_DAY,
     BTN_SCOPE_GROUP,
     BTN_SCOPE_PERSONAL,
 )
 from bot_shared.texts import (
+    SCHEDULE_DAY_FILL_PREVIEW_EMPTY,
+    SCHEDULE_DAY_FILL_PREVIEW_TITLE,
+    SCHEDULE_DELETE_PAIR_CONFIRM_TEMPLATE,
+    SCHEDULE_MODE_BIWEEKLY_LINE_TEMPLATE,
+    SCHEDULE_MODE_WEEKLY_LINE,
     SCHEDULE_NO_LESSONS_TEXT,
+    SCHEDULE_NO_PARITY_LESSONS_TEXT,
     SCHEDULE_NOT_CONFIGURED_TEXT,
+    SCHEDULE_PARITY_EVEN_TEXT,
+    SCHEDULE_PARITY_ODD_TEXT,
+    SCHEDULE_SCOPE_GROUP_LABEL,
+    SCHEDULE_SCOPE_LINE_TEMPLATE,
+    SCHEDULE_SCOPE_PERSONAL_LABEL,
+    SCHEDULE_WEEK_EVEN_HEADER,
+    SCHEDULE_WEEK_EVERY_HEADER,
+    SCHEDULE_WEEK_ODD_HEADER,
 )
 
 # Подпись для заданий без определённого предмета (LLM не смогла его найти).
@@ -223,7 +240,7 @@ SCHEDULE_EMPTY_HINT_TEXT = (
     "Задания можно вести и без расписания — список всегда доступен по /list."
 )
 SCHEDULE_SUBJECT_BUTTON_LIMIT = 25
-SCHEDULE_ADD_BUTTON_TEXT = "➕ Добавить пары"
+SCHEDULE_ADD_BUTTON_TEXT = BTN_ADD_LESSON
 SCHEDULE_ADD_CALLBACK = "sched_add:start"
 
 # Быстрое заполнение одного дня одним сообщением (Шаг 19): день уже выбран,
@@ -241,6 +258,7 @@ SCHEDULE_DAY_FILL_EMPTY_TEXT = (
     "Не удалось распознать предметы, попробуйте написать иначе"
 )
 SCHEDULE_DAY_FILL_ADDED_TEMPLATE = "✅ Добавлено пар: {count}"
+SCHEDULE_DAY_ADDED_TEXT = "✅ Пара добавлена."
 
 # Просмотр по дням (Шаг 14.3а): подписи источника, пустой день и блок «Вне пар».
 SCHEDULE_SOURCE_PERSONAL = BTN_SCOPE_PERSONAL
@@ -298,6 +316,17 @@ PARITY_EVEN = "even"
 PARITY_WEEK_LABELS = {
     PARITY_ODD: "нечётная неделя",
     PARITY_EVEN: "чётная неделя",
+}
+# Подсказки при добавлении одной пары.
+SUBJECT_PROMPT_SINGLE_TEMPLATE = "День: {day}. Напишите название предмета:"
+SUBJECT_PROMPT_WITH_TYPE_TEMPLATE = (
+    "День: {day} ({week_type}). Напишите название предмета:"
+)
+WEEK_TYPE_PROMPT_TEMPLATE = "День: {day}. На какой неделе проходит предмет?"
+WEEK_TYPE_LABELS = {
+    WEEK_TYPE_EVERY: "каждую неделю",
+    WEEK_TYPE_ODD: "нечётная",
+    WEEK_TYPE_EVEN: "чётная",
 }
 
 # Шапка режима «две недели»: используется на экранах настройки, в просмотре
@@ -1700,6 +1729,156 @@ def format_schedule_day(
     return "\n".join(lines), schedule_nav_keyboard(view_mode, scope)
 
 
+def schedule_scope_line(scope: str) -> str:
+    """Строка области расписания: «Показываю: 👥 Общее»."""
+    label = (
+        SCHEDULE_SCOPE_PERSONAL_LABEL
+        if scope == "personal"
+        else SCHEDULE_SCOPE_GROUP_LABEL
+    )
+    return SCHEDULE_SCOPE_LINE_TEMPLATE.format(scope=label)
+
+
+def schedule_mode_line(
+    schedule_mode: str, current_week_parity: str | None
+) -> str:
+    """Короткая строка режима недели и текущей чётности."""
+    if schedule_mode != SCHEDULE_MODE_BIWEEKLY:
+        return SCHEDULE_MODE_WEEKLY_LINE
+    parity = (
+        SCHEDULE_PARITY_EVEN_TEXT
+        if current_week_parity == PARITY_EVEN
+        else SCHEDULE_PARITY_ODD_TEXT
+    )
+    return SCHEDULE_MODE_BIWEEKLY_LINE_TEMPLATE.format(parity=parity)
+
+
+def format_schedule_manage_text(
+    scope: str,
+    *,
+    schedule_mode: str,
+    current_week_parity: str | None,
+    has_group: bool,
+    has_personal: bool,
+) -> str:
+    """Текст `schedule.manage`: область, режим и краткое описание."""
+    if scope == "personal":
+        lines = ["⚙️ <b>Личное расписание</b>"]
+    else:
+        lines = ["⚙️ <b>Общее расписание</b>"]
+    lines.append(schedule_scope_line(scope))
+    lines.append(schedule_mode_line(schedule_mode, current_week_parity))
+    lines.append("")
+    if scope == "personal":
+        lines.append(
+            "Личные пары перекрывают общее: сроки заданий считаются по ним."
+        )
+        if not has_personal:
+            lines.append("Своего расписания пока нет.")
+            if has_group:
+                lines.append(
+                    "Можно скопировать пары группы и потом поправить под себя."
+                )
+    else:
+        lines.append("Эти пары видят все участники группы.")
+    return "\n".join(lines)
+
+
+def _day_entry_sort_key(entry: dict) -> tuple[int, str, int]:
+    """Порядок пар в дне: номер пары, затем предмет, затем id."""
+    number = entry.get("lesson_number")
+    if isinstance(number, int) and not isinstance(number, bool) and number > 0:
+        key = number
+    else:
+        key = 10**6
+    return (key, str(entry.get("subject") or "").casefold(), int(entry.get("id") or 0))
+
+
+def _day_edit_groups(
+    day_entries: list[dict], schedule_mode: str
+) -> list[tuple[str, str, list[dict]]]:
+    """Группы пар дня в порядке «каждую / чётная / нечётная»."""
+    if schedule_mode != SCHEDULE_MODE_BIWEEKLY:
+        return []
+    return [
+        (
+            week_type,
+            header,
+            [
+                entry
+                for entry in day_entries
+                if (entry.get("week_type") or WEEK_TYPE_EVERY) == week_type
+            ],
+        )
+        for week_type, header in (
+            (WEEK_TYPE_EVERY, SCHEDULE_WEEK_EVERY_HEADER),
+            (WEEK_TYPE_EVEN, SCHEDULE_WEEK_EVEN_HEADER),
+            (WEEK_TYPE_ODD, SCHEDULE_WEEK_ODD_HEADER),
+        )
+    ]
+
+
+def format_schedule_day_edit_view(
+    entries: list[dict],
+    *,
+    weekday: int,
+    scope: str,
+    schedule_mode: str = SCHEDULE_MODE_WEEKLY,
+    page: int = 0,
+    page_size: int | None = None,
+) -> tuple[str, list[dict], int, int]:
+    """Текст `schedule.edit.day` и видимые пары для клавиатуры.
+
+    В режиме двух недель пары группируются: «Каждую неделю», «Чётная неделя»,
+    «Нечётная неделя». Пустая группа подписана «Пар нет.», а день без пар —
+    «Занятия не проводятся.». `page_size=None` отдаёт все пары (Telegram),
+    число — страницу VK.
+    """
+    day_entries = sorted(
+        [entry for entry in entries if entry.get("weekday") == weekday],
+        key=_day_entry_sort_key,
+    )
+    groups = _day_edit_groups(day_entries, schedule_mode)
+    if groups:
+        ordered = [entry for _, _, block in groups for entry in block]
+    else:
+        ordered = list(day_entries)
+
+    if page_size:
+        pages = max(1, (len(ordered) + page_size - 1) // page_size)
+        page = max(0, min(page, pages - 1))
+        visible = ordered[page * page_size : (page + 1) * page_size]
+    else:
+        pages = 1
+        page = 0
+        visible = ordered
+
+    lines = [f"✏️ <b>{_weekday_name(weekday)}</b>", schedule_scope_line(scope)]
+    if not day_entries:
+        lines.append("")
+        lines.append(SCHEDULE_NO_LESSONS_TEXT)
+    elif groups:
+        for _, header, block in groups:
+            block_visible = [entry for entry in visible if entry in block]
+            if block_visible:
+                lines.append("")
+                lines.append(f"<b>{header}</b>")
+                lines.extend(_slot_label(entry) for entry in block_visible)
+            elif not block and page == 0:
+                lines.append("")
+                lines.append(f"<b>{header}</b>")
+                lines.append(SCHEDULE_NO_PARITY_LESSONS_TEXT)
+    else:
+        lines.append("")
+        lines.extend(_slot_label(entry) for entry in visible)
+
+    if pages > 1:
+        lines.append("")
+        lines.append(f"Страница {page + 1} из {pages}")
+
+    return "\n".join(lines), visible, pages, page
+
+
 def format_schedule_day_edit(
     entries: list[dict],
     *,
@@ -1709,21 +1888,13 @@ def format_schedule_day_edit(
 ) -> tuple[str, InlineKeyboardMarkup]:
     """Экран правки одного дня: слоты только этого дня и кнопки действий.
 
-    Удаление доступно лишь для пар выбранного дня — это заменяет прежнюю
-    «стену» кнопок удаления на общем экране. `callback_data` несёт область
-    (`group`/`personal`), id слота и день, чтобы после удаления перерисовать
-    именно этот экран.
+    Удаление доступно лишь для пар выбранного дня. `callback_data` несёт
+    область (`group`/`personal`), id слота и день, чтобы после подтверждения
+    удаления перерисовать именно этот экран.
     """
-    day_entries = [entry for entry in entries if entry.get("weekday") == weekday]
-
-    lines = [f"✏️ <b>{_weekday_name(weekday)}</b>"]
-    if day_entries:
-        for entry in day_entries:
-            # В тексте только номер пары и предмет: время/аудитория/преподаватель
-            # живут в Mini App и в чате только зашумили бы список.
-            lines.append(_slot_label(entry))
-    else:
-        lines.append("На этот день пар нет.")
+    text, day_entries, _, _ = format_schedule_day_edit_view(
+        entries, weekday=weekday, scope=scope, schedule_mode=schedule_mode
+    )
 
     rows: list[list[InlineKeyboardButton]] = []
     for entry in day_entries:
@@ -1750,12 +1921,62 @@ def format_schedule_day_edit(
     rows.append(
         [
             InlineKeyboardButton(
-                text=SCHEDULE_EDIT_BACK_TEXT,
-                callback_data=f"sched_edit:{scope}",
+                text=BTN_FILL_DAY,
+                callback_data=f"sched_fill:{scope}:{weekday}",
             )
         ]
     )
-    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text=BTN_BACK,
+                callback_data=f"sched_cfg:{scope}",
+            )
+        ]
+    )
+    return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def format_schedule_delete_confirm(
+    base_text: str, *, subject: str
+) -> str:
+    """Текст подтверждения удаления пары в том же экране дня."""
+    return (
+        f"{base_text}\n\n"
+        f"{SCHEDULE_DELETE_PAIR_CONFIRM_TEMPLATE.format(subject=_escape(subject))}"
+    )
+
+
+def format_schedule_day_fill_preview(
+    slots: list[dict],
+    *,
+    weekday: int,
+    scope: str,
+    schedule_mode: str = SCHEDULE_MODE_WEEKLY,
+) -> str:
+    """Предпросмотр пар, распознанных из текста для одного дня."""
+    lines = [
+        f"✍️ <b>{_weekday_name(weekday)}</b>",
+        schedule_scope_line(scope),
+        "",
+        SCHEDULE_DAY_FILL_PREVIEW_TITLE,
+    ]
+    if not slots:
+        lines.append(SCHEDULE_DAY_FILL_PREVIEW_EMPTY)
+        return "\n".join(lines)
+
+    for slot in slots:
+        subject = _escape(str(slot.get("subject") or ""))
+        suffix = ""
+        if schedule_mode == SCHEDULE_MODE_BIWEEKLY:
+            week_type = slot.get("week_type") or WEEK_TYPE_EVERY
+            if week_type == WEEK_TYPE_EVEN:
+                suffix = f" ({SCHEDULE_WEEK_EVEN_HEADER.lower()})"
+            elif week_type == WEEK_TYPE_ODD:
+                suffix = f" ({SCHEDULE_WEEK_ODD_HEADER.lower()})"
+        lines.append(f"• {subject}{suffix}")
+    return "\n".join(lines)
+
 
 
 def _import_slot_line(slot: dict) -> str:

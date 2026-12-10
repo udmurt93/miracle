@@ -167,6 +167,8 @@ SCREENS: dict[str, ScreenSpec] = {
             back="schedule.view.today",
             primary=(ActionID.SCHEDULE_EDIT_DAY_OPEN,),
             secondary=(
+                ActionID.SCHEDULE_SCOPE_GROUP,
+                ActionID.SCHEDULE_SCOPE_PERSONAL,
                 ActionID.SCHEDULE_IMPORT_START,
                 ActionID.SCHEDULE_COPY,
                 ActionID.SCHEDULE_CLEAR_START,
@@ -183,7 +185,11 @@ SCREENS: dict[str, ScreenSpec] = {
             title="Правка дня",
             back="schedule.manage",
             primary=(ActionID.SCHEDULE_ADD_START,),
-            secondary=(ActionID.SCHEDULE_DAY_FILL, ActionID.SCHEDULE_DELETE_START),
+            secondary=(
+                ActionID.SCHEDULE_DAY_FILL,
+                ActionID.SCHEDULE_DAY_FILL_CONFIRM,
+                ActionID.SCHEDULE_DELETE_START,
+            ),
             empty="Занятия не проводятся.",
             error="Не удалось сохранить изменение, день перечитан.",
         ),

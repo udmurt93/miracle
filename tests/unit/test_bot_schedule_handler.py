@@ -330,6 +330,8 @@ async def test_group_settings_show_mode_switch(
     await feed_callback(dp, bot, "sched_cfg:group", 1001)
 
     assert _buttons(session_fake.edits[-1]["reply_markup"]) == [
+        "sched_cfg:group",
+        "sched_cfg:personal",
         "sched_edit:group",
         "sched_imp:start:group",
         "sched_mode:biweekly",
@@ -396,12 +398,14 @@ async def test_copy_personal_schedule_redraws_menu(
     assert calls == [1001]
     assert session_fake.answered[-1]["text"] == "Личное расписание создано"
     assert _buttons(session_fake.edits[-1]["reply_markup"]) == [
+        "sched_cfg:group",
+        "sched_cfg:personal",
         "sched_edit:personal",
         "sched_imp:start:personal",
         "sched_clear",
         "sched_back",
     ]
-    assert session_fake.edits[-1]["reply_markup"].inline_keyboard[2][0].text == (
+    assert session_fake.edits[-1]["reply_markup"].inline_keyboard[3][0].text == (
         "↩️ Вернуться к расписанию группы"
     )
 
@@ -447,11 +451,16 @@ async def test_clear_personal_schedule_redraws_menu(
     assert session_fake.answered[-1]["text"] == "Личное расписание сброшено"
     # Личного больше нет, общее есть: предлагаем скопировать его заново.
     assert _buttons(session_fake.edits[-1]["reply_markup"]) == [
+        "sched_cfg:group",
+        "sched_cfg:personal",
         "sched_copy",
         "sched_edit:personal",
         "sched_imp:start:personal",
         "sched_back",
     ]
+    assert session_fake.edits[-1]["reply_markup"].inline_keyboard[1][0].text == (
+        "📋 Скопировать из группы"
+    )
 
 
 # --- правка пар по дням ---
@@ -492,7 +501,8 @@ async def test_group_edit_day_lists_only_that_day(
     assert _buttons(last["reply_markup"]) == [
         "sched_del:group:3:2",
         "sched_add:group:2",
-        "sched_edit:group",
+        "sched_fill:group:2",
+        "sched_cfg:group",
     ]
     assert scopes == ["group"]
 
@@ -524,7 +534,8 @@ async def test_personal_edit_day_uses_personal_scope(
     assert _buttons(session_fake.edits[-1]["reply_markup"]) == [
         "sched_del:personal:8:1",
         "sched_add:personal:1",
-        "sched_edit:personal",
+        "sched_fill:personal:1",
+        "sched_cfg:personal",
     ]
 
 
@@ -579,7 +590,7 @@ async def test_add_entries_full_cycle_for_group(
         list_schedule=fake_schedule,
     )
 
-    await feed_callback(dp, bot, "sched_add:group:2", 1001)
+    await feed_callback(dp, bot, "sched_fill:group:2", 1001)
     assert "все пары на <b>Среда</b>" in session_fake.edits[-1]["text"]
     assert _buttons(session_fake.edits[-1]["reply_markup"]) == ["sched_add:cancel"]
     assert await _state(dp, bot, 1001) == ScheduleStates.waiting_for_subject.state
@@ -590,6 +601,16 @@ async def test_add_entries_full_cycle_for_group(
     await feed_message(dp, bot, "  Математика, физика  ", 1001)
 
     assert drafted == [(1001, "group", "Математика, физика", 2)]
+    # Предпросмотр: до подтверждения ничего не записано.
+    assert saved == []
+    assert "Будут добавлены пары:" in session_fake.sent[-1]["text"]
+    assert _buttons(session_fake.sent[-1]["reply_markup"]) == [
+        "sched_fill_ok:group:2",
+        "sched_fill_cancel:group:2",
+    ]
+
+    await feed_callback(dp, bot, "sched_fill_ok:group:2", 1001)
+
     assert saved == [
         (
             1001,
@@ -601,15 +622,16 @@ async def test_add_entries_full_cycle_for_group(
             False,
         )
     ]
-    sent = session_fake.sent[-1]
+    sent = session_fake.edits[-1]
     assert sent["parse_mode"] == "HTML"
-    assert "✅ Добавлено пар: 2" in sent["text"]
+    assert "Среда" in sent["text"]
     assert "• Математика" in sent["text"]
     assert _buttons(sent["reply_markup"]) == [
         "sched_del:group:5:2",
         "sched_del:group:6:2",
         "sched_add:group:2",
-        "sched_edit:group",
+        "sched_fill:group:2",
+        "sched_cfg:group",
     ]
     # Состояние сброшено: следующий текст — снова новое ДЗ.
     assert await _state(dp, bot, 1001) is None
@@ -659,10 +681,13 @@ async def test_add_entries_full_cycle_for_personal(
         list_schedule=fake_schedule,
     )
 
-    await feed_callback(dp, bot, "sched_add:personal:4", 1002)
+    await feed_callback(dp, bot, "sched_fill:personal:4", 1002)
     await feed_message(dp, bot, "История", 1002)
-
     assert drafted == [(1002, "personal", "История", 4)]
+    assert saved == []
+
+    await feed_callback(dp, bot, "sched_fill_ok:personal:4", 1002)
+
     assert saved == [
         (
             1002,
@@ -671,33 +696,30 @@ async def test_add_entries_full_cycle_for_personal(
             False,
         )
     ]
-    assert _buttons(session_fake.sent[-1]["reply_markup"])[0] == (
+    assert _buttons(session_fake.edits[-1]["reply_markup"])[0] == (
         "sched_del:personal:6:4"
     )
 
 
 @pytest.mark.anyio
-async def test_biweekly_add_asks_fill_prompt_with_parity(
+async def test_biweekly_add_asks_week_type_then_saves_single_pair(
     dp, bot, session_fake, monkeypatch
 ) -> None:
-    """В режиме двух недель сразу просим список пар с чётностью в тексте."""
-    saved: list[tuple] = []
+    """В режиме двух недель сначала явный выбор чётности, затем одна пара."""
+    added: list[tuple] = []
 
     async def fake_status(telegram_user_id: int) -> dict:
         return BIWEEKLY_STATUS
 
-    async def fake_draft(*args, **kwargs) -> dict:
-        return {
-            "slots": [{"weekday": 1, "subject": "Физика", "week_type": "even"}],
-            "new_subjects": [],
-            "schedule_mode": "biweekly",
-        }
-
-    async def fake_bulk(
-        telegram_user_id: int, slots: list[dict], *, scope: str = "group", replace=False
-    ) -> list[dict]:
-        saved.append((telegram_user_id, list(slots), scope, replace))
-        return []
+    async def fake_add(
+        telegram_user_id: int,
+        weekday: int,
+        subject: str,
+        week_type: str = "every",
+        scope: str = "group",
+    ) -> dict:
+        added.append((telegram_user_id, weekday, subject, week_type, scope))
+        return {"id": 5, "weekday": weekday, "subject": subject, "week_type": week_type}
 
     async def fake_schedule(telegram_user_id: int, scope: str = "effective"):
         return [{"id": 5, "weekday": 1, "subject": "Физика", "week_type": "even"}]
@@ -705,23 +727,28 @@ async def test_biweekly_add_asks_fill_prompt_with_parity(
     _patch(
         monkeypatch,
         get_my_group=fake_status,
-        draft_schedule=fake_draft,
-        bulk_save_schedule=fake_bulk,
+        add_schedule_entry=fake_add,
         list_schedule=fake_schedule,
     )
 
     await feed_callback(dp, bot, "sched_add:group:1", 1002)
 
     text = session_fake.edits[-1]["text"]
-    assert "можно указать чётность" in text
-    assert "<b>Вторник</b>" in text
-    assert await _state(dp, bot, 1002) == ScheduleStates.waiting_for_subject.state
-
-    await feed_message(dp, bot, "Физика (чёт)", 1002)
-
-    assert saved[0][1] == [
-        {"weekday": 1, "subject": "Физика", "week_type": "even"}
+    assert "На какой неделе проходит предмет?" in text
+    assert _buttons(session_fake.edits[-1]["reply_markup"]) == [
+        "sched_wtype:group:1:every",
+        "sched_wtype:group:1:even",
+        "sched_wtype:group:1:odd",
+        "sched_add:cancel",
     ]
+    assert await _state(dp, bot, 1002) == ScheduleStates.waiting_for_week_type.state
+
+    await feed_callback(dp, bot, "sched_wtype:group:1:even", 1002)
+    assert "чётная" in session_fake.edits[-1]["text"]
+
+    await feed_message(dp, bot, "Физика", 1002)
+
+    assert added == [(1002, 1, "Физика", "even", "group")]
     assert await _state(dp, bot, 1002) is None
 
 
@@ -758,7 +785,12 @@ async def test_delete_entry_redraws_day_edit_and_answers(
         return GROUP_STATUS
 
     async def fake_schedule(telegram_user_id: int, scope: str = "effective"):
-        return [{**SCHEDULE[0], "weekday": 2}]
+        if calls:
+            return [{**SCHEDULE[0], "weekday": 2}]
+        return [
+            {**SCHEDULE[0], "weekday": 2},
+            {**SCHEDULE[1], "weekday": 2},
+        ]
 
     _patch(
         monkeypatch,
@@ -769,6 +801,17 @@ async def test_delete_entry_redraws_day_edit_and_answers(
 
     await feed_callback(dp, bot, "sched_del:group:4:2", 1001)
 
+    # Сначала подтверждение, без записи.
+    assert calls == []
+    confirm = session_fake.edits[-1]
+    assert "Удалить пару «Физика»?" in confirm["text"]
+    assert _buttons(confirm["reply_markup"]) == [
+        "sched_del_ok:group:4:2",
+        "sched_eday:group:2",
+    ]
+
+    await feed_callback(dp, bot, "sched_del_ok:group:4:2", 1001)
+
     assert calls == [(1001, 4, "group")]
     edited = session_fake.edits[-1]
     assert "• Математика" in edited["text"]
@@ -776,7 +819,8 @@ async def test_delete_entry_redraws_day_edit_and_answers(
     assert _buttons(edited["reply_markup"]) == [
         "sched_del:group:3:2",
         "sched_add:group:2",
-        "sched_edit:group",
+        "sched_fill:group:2",
+        "sched_cfg:group",
     ]
     assert session_fake.answered[-1]["text"] == "Удалено"
 
@@ -788,9 +832,21 @@ async def test_delete_entry_403_shows_owner_only_alert(
     async def fake_delete(*args, **kwargs) -> dict:
         raise ApiError(403, "Only the group owner can change the schedule")
 
-    _patch(monkeypatch, delete_schedule_entry=fake_delete)
+    async def fake_status(telegram_user_id: int) -> dict:
+        return GROUP_STATUS
+
+    async def fake_schedule(telegram_user_id: int, scope: str = "effective"):
+        return [{**SCHEDULE[0], "weekday": 2}]
+
+    _patch(
+        monkeypatch,
+        delete_schedule_entry=fake_delete,
+        get_my_group=fake_status,
+        list_schedule=fake_schedule,
+    )
 
     await feed_callback(dp, bot, "sched_del:group:4:2", 1002)
+    await feed_callback(dp, bot, "sched_del_ok:group:4:2", 1002)
 
     assert session_fake.answered[-1]["text"] == "Только для владельца"
     assert session_fake.answered[-1]["show_alert"] is True
@@ -804,9 +860,21 @@ async def test_delete_entry_404_shows_not_found_alert(
     async def fake_delete(*args, **kwargs) -> dict:
         raise ApiError(404, "Schedule entry not found")
 
-    _patch(monkeypatch, delete_schedule_entry=fake_delete)
+    async def fake_status(telegram_user_id: int) -> dict:
+        return GROUP_STATUS
+
+    async def fake_schedule(telegram_user_id: int, scope: str = "effective"):
+        return [{**SCHEDULE[0], "weekday": 2}]
+
+    _patch(
+        monkeypatch,
+        delete_schedule_entry=fake_delete,
+        get_my_group=fake_status,
+        list_schedule=fake_schedule,
+    )
 
     await feed_callback(dp, bot, "sched_del:personal:99:2", 1001)
+    await feed_callback(dp, bot, "sched_del_ok:personal:99:2", 1001)
 
     assert session_fake.answered[-1]["text"] == "Запись не найдена"
     assert session_fake.answered[-1]["show_alert"] is True
@@ -868,7 +936,7 @@ async def test_text_on_subject_step_does_not_start_homework_draft(
         draft_schedule=fake_schedule_draft,
     )
 
-    await feed_callback(dp, bot, "sched_add:group:2", 1001)
+    await feed_callback(dp, bot, "sched_fill:group:2", 1001)
     await feed_message(dp, bot, "Физика", 1001)
 
     assert homework_drafts == []
@@ -922,6 +990,8 @@ async def test_owner_switches_to_biweekly_with_parity(
     assert mode_calls == [(1001, "biweekly", "odd")]
     assert session_fake.answered[-1]["text"] == "Режим обновлён"
     assert _buttons(session_fake.edits[-1]["reply_markup"]) == [
+        "sched_cfg:group",
+        "sched_cfg:personal",
         "sched_edit:group",
         "sched_imp:start:group",
         "sched_mode:biweekly",
@@ -1668,7 +1738,7 @@ async def test_day_fill_falls_back_to_single_subject_on_503(
         list_schedule=fake_schedule,
     )
 
-    await feed_callback(dp, bot, "sched_add:group:2", 1001)
+    await feed_callback(dp, bot, "sched_fill:group:2", 1001)
     await feed_message(dp, bot, "  Химия  ", 1001)
 
     assert added == [(1001, 2, "Химия", "every", "group")]
@@ -1702,7 +1772,7 @@ async def test_day_fill_multi_list_on_503_reports_unavailable(
         add_schedule_entry=fake_add,
     )
 
-    await feed_callback(dp, bot, "sched_add:group:2", 1001)
+    await feed_callback(dp, bot, "sched_fill:group:2", 1001)
     await feed_message(dp, bot, "Математика, физика (чёт)", 1001)
 
     assert added == []

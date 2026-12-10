@@ -52,6 +52,8 @@ class ActionID(StrEnum):
     SCHEDULE_EDIT_DAY_OPEN = "schedule.edit.day.open"
     SCHEDULE_ADD_START = "schedule.add.start"
     SCHEDULE_DAY_FILL = "schedule.day.fill"
+    SCHEDULE_DAY_FILL_CONFIRM = "schedule.day.fill.confirm"
+    SCHEDULE_DAY_FILL_CANCEL = "schedule.day.fill.cancel"
     SCHEDULE_DELETE_START = "schedule.delete.start"
     SCHEDULE_DELETE_CONFIRM = "schedule.delete.confirm"
     SCHEDULE_DELETE_CANCEL = "schedule.delete.cancel"
@@ -165,7 +167,16 @@ LEGACY_ALIASES: dict[str, ActionID] = {
     "schedule.edit.day": ActionID.SCHEDULE_EDIT_DAY_OPEN,
     "schedule.add": ActionID.SCHEDULE_ADD_START,
     "schedule.add.cancel": ActionID.NAV_BACK,
+    "schedule.add.week_type": ActionID.SCHEDULE_PARITY_SET,
+    "schedule.fill": ActionID.SCHEDULE_DAY_FILL,
+    "schedule.day.fill": ActionID.SCHEDULE_DAY_FILL,
+    "schedule.fill.confirm": ActionID.SCHEDULE_DAY_FILL_CONFIRM,
+    "schedule.day.fill.confirm": ActionID.SCHEDULE_DAY_FILL_CONFIRM,
+    "schedule.fill.cancel": ActionID.SCHEDULE_DAY_FILL_CANCEL,
+    "schedule.day.fill.cancel": ActionID.SCHEDULE_DAY_FILL_CANCEL,
     "schedule.delete": ActionID.SCHEDULE_DELETE_START,
+    "schedule.delete.confirm": ActionID.SCHEDULE_DELETE_CONFIRM,
+    "schedule.delete.cancel": ActionID.SCHEDULE_DELETE_CANCEL,
     "schedule.mode": ActionID.SCHEDULE_MODE_BIWEEKLY,
     "schedule.parity": ActionID.SCHEDULE_PARITY_SET,
     "schedule.copy": ActionID.SCHEDULE_COPY,

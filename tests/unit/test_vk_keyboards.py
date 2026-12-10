@@ -248,7 +248,7 @@ def test_schedule_keyboards_fit_limits():
         for button in _buttons(markup)
         if json.loads(button["action"]["payload"])["command"] == "sched:del"
     ]
-    assert len(delete_buttons) == 8
+    assert len(delete_buttons) == 4
     _assert_inline_limits(keyboards.schedule_add_cancel_keyboard())
     _assert_inline_limits(keyboards.schedule_parity_keyboard())
     _assert_inline_limits(keyboards.schedule_open_keyboard())

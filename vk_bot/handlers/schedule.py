@@ -27,11 +27,14 @@ from bot import formatting as bots_fmt
 from bot.api_client import ApiError
 from vk_bot import media
 from vk_bot.keyboards import (
+    SCHEDULE_DAY_PAGE_SIZE,
     SCHEDULE_PAGE_SIZE,
     empty_inline_keyboard,
     onboarding_keyboard,
     schedule_add_cancel_keyboard,
     schedule_day_edit_keyboard,
+    schedule_day_fill_preview_keyboard,
+    schedule_delete_confirm_keyboard,
     schedule_draft_keyboard,
     schedule_empty_keyboard,
     schedule_import_files_keyboard,
@@ -41,6 +44,7 @@ from vk_bot.keyboards import (
     schedule_parity_keyboard,
     schedule_settings_keyboard,
     schedule_view_keyboard,
+    schedule_week_type_keyboard,
     schedule_weekdays_keyboard,
 )
 
@@ -48,9 +52,10 @@ logger = logging.getLogger("miracle.vk_bot.schedule")
 
 STATE_IMPORT_FILES = "sched_import_files"
 STATE_ADD_SUBJECT = "sched_add_subject"
+STATE_ADD_WEEK_TYPE = "sched_add_week_type"
 STATE_PARITY = "sched_parity"
 SCHEDULE_STATES = frozenset(
-    {STATE_IMPORT_FILES, STATE_ADD_SUBJECT, STATE_PARITY}
+    {STATE_IMPORT_FILES, STATE_ADD_SUBJECT, STATE_ADD_WEEK_TYPE, STATE_PARITY}
 )
 
 MAX_IMPORT_FILES = 10
@@ -97,17 +102,6 @@ IMPORT_UNAVAILABLE_TEXT = (
 SCHEDULE_SAVED_TEMPLATE = "✅ Расписание сохранено ({count} пар)."
 
 CFG_TITLE_TEXT = "⚙️ Настройка расписания\n\nВыберите, что настроить:"
-MANAGE_GROUP_TEXT = (
-    "⚙️ Общее расписание\n\nЭти пары видят все участники группы."
-)
-MANAGE_PERSONAL_TEXT = (
-    "⚙️ Личное расписание\n\n"
-    "Личные пары перекрывают общее: сроки заданий считаются по ним."
-)
-MANAGE_PERSONAL_EMPTY_HINT = "\n\nСвоего расписания пока нет."
-MANAGE_PERSONAL_COPY_HINT = (
-    "\n\nМожно скопировать пары группы и потом поправить под себя."
-)
 COPY_DONE_TEXT = "Личное расписание создано"
 CLEAR_DONE_TEXT = "Личное расписание сброшено"
 GROUP_SCHEDULE_EMPTY_TEXT = "Общее расписание пустое"
@@ -389,14 +383,13 @@ async def handle_schedule(bot, message) -> None:
 
 
 def _manage_text(status: dict, scope: str) -> str:
-    if scope == "group":
-        return MANAGE_GROUP_TEXT
-    text = MANAGE_PERSONAL_TEXT
-    if not _has_personal(status):
-        text += MANAGE_PERSONAL_EMPTY_HINT
-        if _has_group(status):
-            text += MANAGE_PERSONAL_COPY_HINT
-    return text
+    return bots_fmt.format_schedule_manage_text(
+        scope,
+        schedule_mode=_mode(status),
+        current_week_parity=_parity(status),
+        has_group=_has_group(status),
+        has_personal=_has_personal(status),
+    )
 
 
 def _manage_keyboard(status: dict, scope: str) -> dict:
@@ -405,6 +398,7 @@ def _manage_keyboard(status: dict, scope: str) -> dict:
         has_group=_has_group(status),
         has_personal=_has_personal(status),
         schedule_mode=_mode(status),
+        is_owner=bool(status.get("is_owner")),
     )
 
 
@@ -531,8 +525,10 @@ async def _handle_edit_scope(bot, event, scope: str) -> dict | None:
     return None
 
 
-async def _show_day_edit(bot, event, scope: str, weekday: int) -> dict | None:
-    """Экран правки дня: текст TG-форматтера, клавиатура VK."""
+async def _show_day_edit(
+    bot, event, scope: str, weekday: int, *, page: int = 0
+) -> dict | None:
+    """Экран правки дня: текст общий с TG, клавиатура VK с пагинацией."""
     user_id = _user_id(event)
     try:
         status = await _load_status(user_id)
@@ -552,36 +548,99 @@ async def _show_day_edit(bot, event, scope: str, weekday: int) -> dict | None:
         await _show(bot, event, NOT_IN_GROUP_TEXT, onboarding_keyboard())
         return None
 
-    text, _ = bots_fmt.format_schedule_day_edit(
+    text, visible, pages, page = bots_fmt.format_schedule_day_edit_view(
         entries,
         weekday=weekday,
         scope=scope,
         schedule_mode=_mode(status),
+        page=page,
+        page_size=SCHEDULE_DAY_PAGE_SIZE,
     )
-    day_entries = [entry for entry in entries if entry.get("weekday") == weekday]
     await _show(
         bot,
         event,
         text,
-        schedule_day_edit_keyboard(day_entries, scope=scope, weekday=weekday),
+        schedule_day_edit_keyboard(
+            visible, scope=scope, weekday=weekday, page=page, pages=pages
+        ),
     )
     return None
 
 
-async def _handle_eday(bot, event, scope: str, raw_weekday) -> dict | None:
+async def _handle_eday(
+    bot, event, scope: str, raw_weekday, raw_page: int = 0
+) -> dict | None:
     try:
         weekday = int(raw_weekday)
+        page = int(raw_page or 0)
     except (TypeError, ValueError):
         return _snackbar(GENERIC_ERROR_TEXT)
     if scope not in SCOPES or not 0 <= weekday <= 6:
         return _snackbar(GENERIC_ERROR_TEXT)
-    return await _show_day_edit(bot, event, scope, weekday)
+    return await _show_day_edit(bot, event, scope, weekday, page=page)
 
 
-async def _handle_delete(bot, event, scope, raw_weekday, raw_id) -> dict | None:
+async def _handle_delete(
+    bot, event, scope, raw_weekday, raw_id, raw_page: int = 0
+) -> dict | None:
+    """Подтверждение удаления пары в том же экране дня."""
     try:
         weekday = int(raw_weekday)
         entry_id = int(raw_id)
+        page = int(raw_page or 0)
+    except (TypeError, ValueError):
+        return _snackbar(GENERIC_ERROR_TEXT)
+    if scope not in SCOPES or not 0 <= weekday <= 6:
+        return _snackbar(GENERIC_ERROR_TEXT)
+
+    user_id = _user_id(event)
+    try:
+        status = await _load_status(user_id)
+        entries = await _load_entries(user_id, scope)
+    except ApiError as error:
+        _log_error(error, "list_schedule")
+        return _snackbar(_api_error_text(error))
+    except httpx.HTTPError as error:
+        _log_error(error, "list_schedule")
+        return _snackbar(SERVICE_UNAVAILABLE_TEXT)
+    if status is None or entries is None:
+        await _show(bot, event, NOT_IN_GROUP_TEXT, onboarding_keyboard())
+        return None
+    if scope == "group" and not status.get("is_owner"):
+        return _snackbar(OWNER_ONLY_TEXT)
+
+    entry = next(
+        (item for item in entries if int(item.get("id") or 0) == entry_id), None
+    )
+    if entry is None:
+        return _snackbar(ENTRY_NOT_FOUND_TEXT)
+
+    text, _, _, _ = bots_fmt.format_schedule_day_edit_view(
+        entries,
+        weekday=weekday,
+        scope=scope,
+        schedule_mode=_mode(status),
+        page=page,
+        page_size=SCHEDULE_DAY_PAGE_SIZE,
+    )
+    await _show(
+        bot,
+        event,
+        bots_fmt.format_schedule_delete_confirm(
+            text, subject=str(entry.get("subject") or "")
+        ),
+        schedule_delete_confirm_keyboard(scope, entry_id, weekday, page=page),
+    )
+    return None
+
+
+async def _handle_delete_confirm(
+    bot, event, scope, raw_weekday, raw_id, raw_page: int = 0
+) -> dict | None:
+    try:
+        weekday = int(raw_weekday)
+        entry_id = int(raw_id)
+        page = int(raw_page or 0)
     except (TypeError, ValueError):
         return _snackbar(GENERIC_ERROR_TEXT)
     if scope not in SCOPES or not 0 <= weekday <= 6:
@@ -603,7 +662,7 @@ async def _handle_delete(bot, event, scope, raw_weekday, raw_id) -> dict | None:
         return _snackbar(SERVICE_UNAVAILABLE_TEXT)
 
     try:
-        await _show_day_edit(bot, event, scope, weekday)
+        await _show_day_edit(bot, event, scope, weekday, page=page)
     except Exception:  # noqa: BLE001 — удаление важнее перерисовки
         logger.exception("Failed to rerender schedule day after delete")
     return _snackbar(ENTRY_DELETED_TEXT)
@@ -621,7 +680,32 @@ def _day_fill_prompt(weekday: int, mode: str) -> str:
     return _plain(template.format(day=bots_fmt.WEEKDAY_NAMES[weekday]))
 
 
+async def _load_status_for_add(bot, event, scope: str):
+    """Проверить группу и права перед вводом пары. None — уже ответили."""
+    user_id = _user_id(event)
+    try:
+        status = await _load_status(user_id)
+    except (ApiError, httpx.HTTPError) as error:
+        _log_error(error, "get_my_group")
+        await _show(
+            bot,
+            event,
+            _api_error_text(error)
+            if isinstance(error, ApiError)
+            else SERVICE_UNAVAILABLE_TEXT,
+        )
+        return None
+    if status is None:
+        await _show(bot, event, NOT_IN_GROUP_TEXT, onboarding_keyboard())
+        return None
+    if scope == "group" and not status.get("is_owner"):
+        await _show(bot, event, OWNER_ONLY_TEXT)
+        return None
+    return status
+
+
 async def _handle_add(bot, event, scope: str, raw_weekday) -> dict | None:
+    """Начать добавление одной пары: в двух неделях сначала чётность."""
     try:
         weekday = int(raw_weekday)
     except (TypeError, ValueError):
@@ -629,31 +713,114 @@ async def _handle_add(bot, event, scope: str, raw_weekday) -> dict | None:
     if scope not in SCOPES or not 0 <= weekday <= 6:
         return _snackbar(GENERIC_ERROR_TEXT)
 
-    user_id = _user_id(event)
-    try:
-        status = await _load_status(user_id)
-    except (ApiError, httpx.HTTPError) as error:
-        _log_error(error, "get_my_group")
-        return _snackbar(
-            _api_error_text(error)
-            if isinstance(error, ApiError)
-            else SERVICE_UNAVAILABLE_TEXT
-        )
+    status = await _load_status_for_add(bot, event, scope)
     if status is None:
-        await _show(bot, event, NOT_IN_GROUP_TEXT, onboarding_keyboard())
         return None
-    if scope == "group" and not status.get("is_owner"):
-        return _snackbar(OWNER_ONLY_TEXT)
 
+    user_id = _user_id(event)
+    mode = _mode(status)
+    _clear_keep_view_context(bot, user_id)
+    bot.fsm.update_data(
+        user_id,
+        add_scope=scope,
+        add_weekday=weekday,
+        add_schedule_mode=mode,
+        add_mode="single",
+        add_week_type="every",
+    )
+    if mode == bots_fmt.SCHEDULE_MODE_BIWEEKLY:
+        bot.fsm.set_state(user_id, STATE_ADD_WEEK_TYPE)
+        await _show(
+            bot,
+            event,
+            bots_fmt.WEEK_TYPE_PROMPT_TEMPLATE.format(
+                day=bots_fmt.WEEKDAY_NAMES[weekday]
+            ),
+            schedule_week_type_keyboard(scope, weekday),
+        )
+        return None
+
+    bot.fsm.set_state(user_id, STATE_ADD_SUBJECT)
+    await _show(
+        bot,
+        event,
+        bots_fmt.SUBJECT_PROMPT_SINGLE_TEMPLATE.format(
+            day=bots_fmt.WEEKDAY_NAMES[weekday]
+        ),
+        schedule_add_cancel_keyboard(),
+    )
+    return None
+
+
+async def _handle_wtype(
+    bot, event, scope: str, raw_weekday, week_type: str
+) -> dict | None:
+    """Выбран тип недели: просим название одной пары."""
+    try:
+        weekday = int(raw_weekday)
+    except (TypeError, ValueError):
+        return _snackbar(GENERIC_ERROR_TEXT)
+    if (
+        scope not in SCOPES
+        or not 0 <= weekday <= 6
+        or week_type not in ("every", "odd", "even")
+    ):
+        return _snackbar(GENERIC_ERROR_TEXT)
+
+    status = await _load_status_for_add(bot, event, scope)
+    if status is None:
+        return None
+
+    user_id = _user_id(event)
+    bot.fsm.update_data(
+        user_id,
+        add_scope=scope,
+        add_weekday=weekday,
+        add_schedule_mode=_mode(status),
+        add_mode="single",
+        add_week_type=week_type,
+    )
+    bot.fsm.set_state(user_id, STATE_ADD_SUBJECT)
+    await _show(
+        bot,
+        event,
+        bots_fmt.SUBJECT_PROMPT_WITH_TYPE_TEMPLATE.format(
+            day=bots_fmt.WEEKDAY_NAMES[weekday],
+            week_type=bots_fmt.WEEK_TYPE_LABELS.get(week_type, week_type),
+        ),
+        schedule_add_cancel_keyboard(),
+    )
+    return None
+
+
+async def _handle_fill(bot, event, scope: str, raw_weekday) -> dict | None:
+    """Заполнить день текстом: LLM → предпросмотр → подтверждение."""
+    try:
+        weekday = int(raw_weekday)
+    except (TypeError, ValueError):
+        return _snackbar(GENERIC_ERROR_TEXT)
+    if scope not in SCOPES or not 0 <= weekday <= 6:
+        return _snackbar(GENERIC_ERROR_TEXT)
+
+    status = await _load_status_for_add(bot, event, scope)
+    if status is None:
+        return None
+
+    user_id = _user_id(event)
+    mode = _mode(status)
     _clear_keep_view_context(bot, user_id)
     bot.fsm.set_state(user_id, STATE_ADD_SUBJECT)
     bot.fsm.update_data(
         user_id,
         add_scope=scope,
         add_weekday=weekday,
-        add_schedule_mode=_mode(status),
+        add_schedule_mode=mode,
+        add_mode="fill",
+        add_week_type=None,
     )
-    await _show(bot, event, _day_fill_prompt(weekday, _mode(status)), schedule_add_cancel_keyboard())
+    await _show(
+        bot, event, _day_fill_prompt(weekday, mode), schedule_add_cancel_keyboard()
+    )
     return None
 
 
@@ -700,8 +867,12 @@ async def _day_edit_text(user_id: int, scope: str, weekday: int) -> str | None:
     return text
 
 
-async def _finish_day_fill(bot, message, scope: str, weekday: int, count: int) -> None:
-    confirmation = bots_fmt.SCHEDULE_DAY_FILL_ADDED_TEMPLATE.format(count=count)
+async def _finish_day_fill(
+    bot, message, scope: str, weekday: int, count: int, *, confirmation: str | None = None
+) -> None:
+    confirmation = confirmation or bots_fmt.SCHEDULE_DAY_FILL_ADDED_TEMPLATE.format(
+        count=count
+    )
     try:
         text = await _day_edit_text(_user_id(message), scope, weekday)
     except (ApiError, httpx.HTTPError) as error:
@@ -747,15 +918,12 @@ async def _fallback_single_subject(bot, message, scope: str, weekday: int, text:
 
 
 async def _handle_subject_text(bot, message) -> None:
-    """Пары дня одним сообщением: LLM-разбор → сохранение → перерисовка."""
+    """Название одной пары или список пар для заполнения дня."""
     user_id = _user_id(message)
     data = bot.fsm.get_data(user_id)
     scope = data.get("add_scope")
     weekday = data.get("add_weekday")
     text = (message.text or "").strip()
-    if not text:
-        await _show(bot, message, SUBJECT_EMPTY_TEXT, schedule_add_cancel_keyboard())
-        return
     if scope not in SCOPES:
         _clear_keep_view_context(bot, user_id)
         await _show(bot, message, MISSING_SCOPE_TEXT)
@@ -763,6 +931,55 @@ async def _handle_subject_text(bot, message) -> None:
     if not isinstance(weekday, int):
         _clear_keep_view_context(bot, user_id)
         await _show(bot, message, MISSING_WEEKDAY_TEXT)
+        return
+
+    if data.get("add_mode") != "fill":
+        if not text:
+            await _show(bot, message, SUBJECT_EMPTY_TEXT, schedule_add_cancel_keyboard())
+            return
+        week_type = data.get("add_week_type") or "every"
+        try:
+            await api_client.add_schedule_entry(
+                user_id,
+                weekday,
+                text,
+                week_type=week_type,
+                scope=scope,
+                platform="vk",
+            )
+        except ApiError as error:
+            _log_error(error, "add_schedule_entry")
+            if error.status_code == 400:
+                await _show(bot, message, SUBJECT_EMPTY_TEXT, schedule_add_cancel_keyboard())
+                return
+            if error.status_code == 403:
+                _clear_keep_view_context(bot, user_id)
+                await _show(bot, message, OWNER_ONLY_TEXT)
+                return
+            if error.status_code == 404:
+                _clear_keep_view_context(bot, user_id)
+                await _show(bot, message, NOT_IN_GROUP_TEXT, onboarding_keyboard())
+                return
+            await _show(bot, message, _api_error_text(error), schedule_add_cancel_keyboard())
+            return
+        except httpx.HTTPError as error:
+            _log_error(error, "add_schedule_entry")
+            await _show(bot, message, SERVICE_UNAVAILABLE_TEXT)
+            return
+
+        _clear_keep_view_context(bot, user_id)
+        await _finish_day_fill(
+            bot,
+            message,
+            scope,
+            weekday,
+            count=1,
+            confirmation=bots_fmt.SCHEDULE_DAY_ADDED_TEXT,
+        )
+        return
+
+    if not text:
+        await _show(bot, message, SUBJECT_EMPTY_TEXT, schedule_add_cancel_keyboard())
         return
 
     try:
@@ -779,7 +996,12 @@ async def _handle_subject_text(bot, message) -> None:
             await _fallback_single_subject(bot, message, scope, weekday, text)
             return
         if error.status_code == 400:
-            await _show(bot, message, bots_fmt.SCHEDULE_DAY_FILL_EMPTY_TEXT, schedule_add_cancel_keyboard())
+            await _show(
+                bot,
+                message,
+                bots_fmt.SCHEDULE_DAY_FILL_EMPTY_TEXT,
+                schedule_add_cancel_keyboard(),
+            )
             return
         _log_error(error, "draft_schedule")
         _clear_keep_view_context(bot, user_id)
@@ -797,8 +1019,41 @@ async def _handle_subject_text(bot, message) -> None:
 
     slots = _normalize_draft_slots(draft)
     if not slots:
-        await _show(bot, message, bots_fmt.SCHEDULE_DAY_FILL_EMPTY_TEXT, schedule_add_cancel_keyboard())
+        await _show(
+            bot,
+            message,
+            bots_fmt.SCHEDULE_DAY_FILL_EMPTY_TEXT,
+            schedule_add_cancel_keyboard(),
+        )
         return
+
+    bot.fsm.update_data(user_id, fill_slots=slots)
+    preview = bots_fmt.format_schedule_day_fill_preview(
+        slots,
+        weekday=weekday,
+        scope=scope,
+        schedule_mode=data.get("add_schedule_mode") or "weekly",
+    )
+    await _show(
+        bot, message, preview, schedule_day_fill_preview_keyboard(scope, weekday)
+    )
+
+
+async def _handle_fill_confirm(
+    bot, event, scope: str, raw_weekday
+) -> dict | None:
+    try:
+        weekday = int(raw_weekday)
+    except (TypeError, ValueError):
+        return _snackbar(GENERIC_ERROR_TEXT)
+    if scope not in SCOPES or not 0 <= weekday <= 6:
+        return _snackbar(GENERIC_ERROR_TEXT)
+
+    user_id = _user_id(event)
+    data = bot.fsm.get_data(user_id)
+    slots = data.get("fill_slots")
+    if not isinstance(slots, list) or not slots:
+        return _snackbar(bots_fmt.SCHEDULE_DAY_FILL_EMPTY_TEXT)
 
     try:
         await api_client.bulk_save_schedule(
@@ -808,21 +1063,34 @@ async def _handle_subject_text(bot, message) -> None:
         _log_error(error, "bulk_save_schedule")
         if error.status_code == 403:
             _clear_keep_view_context(bot, user_id)
-            await _show(bot, message, OWNER_ONLY_TEXT)
-            return
+            return _snackbar(OWNER_ONLY_TEXT)
         if error.status_code == 404:
             _clear_keep_view_context(bot, user_id)
-            await _show(bot, message, NOT_IN_GROUP_TEXT, onboarding_keyboard())
-            return
-        await _show(bot, message, _api_error_text(error))
-        return
+            return _snackbar(NOT_IN_GROUP_TEXT)
+        return _snackbar(_api_error_text(error))
     except httpx.HTTPError as error:
         _log_error(error, "bulk_save_schedule")
-        await _show(bot, message, SERVICE_UNAVAILABLE_TEXT)
-        return
+        return _snackbar(SERVICE_UNAVAILABLE_TEXT)
 
+    count = len(slots)
     _clear_keep_view_context(bot, user_id)
-    await _finish_day_fill(bot, message, scope, weekday, count=len(slots))
+    await _show_day_edit(bot, event, scope, weekday)
+    return _snackbar(
+        bots_fmt.SCHEDULE_DAY_FILL_ADDED_TEMPLATE.format(count=count)
+    )
+
+
+async def _handle_fill_cancel(
+    bot, event, scope: str, raw_weekday
+) -> dict | None:
+    try:
+        weekday = int(raw_weekday)
+    except (TypeError, ValueError):
+        return _snackbar(GENERIC_ERROR_TEXT)
+    if scope not in SCOPES or not 0 <= weekday <= 6:
+        return _snackbar(GENERIC_ERROR_TEXT)
+    _clear_keep_view_context(bot, _user_id(event))
+    return await _show_day_edit(bot, event, scope, weekday)
 
 
 # --- режим недели ---
@@ -1151,7 +1419,11 @@ async def handle_callback(bot, callback) -> dict | None:
 
     if command == "sched:eday":
         return await _handle_eday(
-            bot, callback, str(payload.get("scope") or ""), payload.get("weekday")
+            bot,
+            callback,
+            str(payload.get("scope") or ""),
+            payload.get("weekday"),
+            payload.get("page") or 0,
         )
 
     if command == "sched:del":
@@ -1161,6 +1433,17 @@ async def handle_callback(bot, callback) -> dict | None:
             str(payload.get("scope") or ""),
             payload.get("weekday"),
             payload.get("id"),
+            payload.get("page") or 0,
+        )
+
+    if command == "sched:del_ok":
+        return await _handle_delete_confirm(
+            bot,
+            callback,
+            str(payload.get("scope") or ""),
+            payload.get("weekday"),
+            payload.get("id"),
+            payload.get("page") or 0,
         )
 
     if command == "sched:add":
@@ -1168,8 +1451,38 @@ async def handle_callback(bot, callback) -> dict | None:
             bot, callback, str(payload.get("scope") or ""), payload.get("weekday")
         )
 
+    if command == "sched:wtype":
+        return await _handle_wtype(
+            bot,
+            callback,
+            str(payload.get("scope") or ""),
+            payload.get("weekday"),
+            str(payload.get("week_type") or ""),
+        )
+
+    if command == "sched:fill":
+        return await _handle_fill(
+            bot, callback, str(payload.get("scope") or ""), payload.get("weekday")
+        )
+
+    if command == "sched:fill_confirm":
+        return await _handle_fill_confirm(
+            bot, callback, str(payload.get("scope") or ""), payload.get("weekday")
+        )
+
+    if command == "sched:fill_cancel":
+        return await _handle_fill_cancel(
+            bot, callback, str(payload.get("scope") or ""), payload.get("weekday")
+        )
+
     if command == "sched:add_cancel":
+        data = bot.fsm.get_data(user_id)
+        scope = data.get("add_scope")
+        weekday = data.get("add_weekday")
         _clear_keep_view_context(bot, user_id)
+        if scope in SCOPES and isinstance(weekday, int):
+            await _show_day_edit(bot, callback, scope, weekday)
+            return None
         await _show(bot, callback, ADD_CANCELLED_TEXT, empty_inline_keyboard())
         return None
 
@@ -1223,6 +1536,23 @@ async def handle_state_text(bot, message) -> bool:
         await _handle_subject_text(bot, message)
         return True
 
+    if state == STATE_ADD_WEEK_TYPE:
+        data = bot.fsm.get_data(user_id)
+        scope = data.get("add_scope")
+        weekday = data.get("add_weekday")
+        if scope in SCOPES and isinstance(weekday, int):
+            await _show(
+                bot,
+                message,
+                bots_fmt.WEEK_TYPE_PROMPT_TEMPLATE.format(
+                    day=bots_fmt.WEEKDAY_NAMES[weekday]
+                ),
+                schedule_week_type_keyboard(scope, weekday),
+            )
+        else:
+            await _show(bot, message, MISSING_WEEKDAY_TEXT)
+        return True
+
     if state == STATE_PARITY:
         await _show(bot, message, PARITY_PROMPT_TEXT, schedule_parity_keyboard())
         return True
@@ -1246,6 +1576,9 @@ async def handle_state_media(bot, message) -> bool:
     if state == STATE_ADD_SUBJECT:
         await _show(bot, message, bots_fmt.TEXT_EXPECTED_HINT)
         return True
+    if state == STATE_ADD_WEEK_TYPE:
+        await _show(bot, message, bots_fmt.TEXT_EXPECTED_HINT)
+        return True
     if state != STATE_IMPORT_FILES:
         return False
     return await _collect_file(bot, message)
@@ -1254,6 +1587,7 @@ async def handle_state_media(bot, message) -> bool:
 __all__ = [
     "SCHEDULE_STATES",
     "STATE_ADD_SUBJECT",
+    "STATE_ADD_WEEK_TYPE",
     "STATE_IMPORT_FILES",
     "STATE_PARITY",
     "handle_callback",

@@ -19,6 +19,7 @@ import pytest
 
 from bot_shared.actions import ActionID
 from tests.parity.harness import (
+    DEADLINE,
     TODAY,
     Screen,
     actions_of,
@@ -27,6 +28,8 @@ from tests.parity.harness import (
     screen_with,
 )
 from tests.unit.conftest import photo_sizes
+
+DEADLINE_LABEL = DEADLINE.strftime("%d.%m")
 
 SECTIONS = {"📋 Задания", "📅 Расписание", "🔍 Поиск", "👥 Группа"}
 DONE_ITEM_ACTIONS = {
@@ -290,7 +293,7 @@ async def test_homework_list_shows_same_items(tg, vk, backend):
     vk_list = _last(await vk.message("/list"))
 
     for screen in (tg_list, vk_list):
-        contains(screen, "математика", "параграф 12, задачи 3-5", "11.12")
+        contains(screen, "математика", "параграф 12, задачи 3-5", DEADLINE_LABEL)
         contains(screen, "физика", "лабораторная работа")
         assert ActionID.HOMEWORK_ARCHIVE_TOGGLE in screen.actions
 
@@ -751,12 +754,28 @@ async def test_schedule_delete_entry_identical(tg, vk, backend):
     before = [dict(entry) for entry in backend.entries]
 
     tg_screen = _last(await tg.callback(f"sched_del:group:1:{WEEKDAY}"))
-    backend.entries = [dict(entry) for entry in before]
     vk_screen = _last(
         await vk.callback("sched:del", scope="group", weekday=WEEKDAY, id=1)
     )
 
+    # Сначала одинаковое подтверждение в том же экране, без удаления.
     assert tg_screen.lines == vk_screen.lines
+    assert tg_screen.actions == vk_screen.actions
+    assert {
+        ActionID.SCHEDULE_DELETE_CONFIRM,
+        ActionID.SCHEDULE_EDIT_DAY_OPEN,
+    } <= vk_screen.actions
+
+    backend.entries = [dict(entry) for entry in before]
+    tg_deleted = _last(await tg.callback(f"sched_del_ok:group:1:{WEEKDAY}"))
+    backend.entries = [dict(entry) for entry in before]
+    vk_deleted = _last(
+        await vk.callback(
+            "sched:del_ok", scope="group", weekday=WEEKDAY, id=1
+        )
+    )
+
+    assert tg_deleted.lines == vk_deleted.lines
     assert [entry["id"] for entry in backend.entries] == [2]
     assert vk.result == {"type": "show_snackbar", "text": "Удалено"}
 
@@ -774,16 +793,29 @@ async def test_schedule_add_prompt_identical(tg, vk, backend):
 
 @pytest.mark.anyio
 async def test_schedule_fill_day_identical(tg, vk, backend):
-    await tg.callback(f"sched_add:group:{WEEKDAY}")
-    await vk.callback("sched:add", scope="group", weekday=WEEKDAY)
+    await tg.callback(f"sched_fill:group:{WEEKDAY}")
+    await vk.callback("sched:fill", scope="group", weekday=WEEKDAY)
     before = [dict(entry) for entry in backend.entries]
 
-    tg_screen = _last(await tg.message("Химия, Биология"))
+    tg_preview = _last(await tg.message("Химия, Биология"))
     backend.entries = [dict(entry) for entry in before]
-    vk_screen = _last(await vk.message("Химия, Биология"))
+    vk_preview = _last(await vk.message("Химия, Биология"))
 
-    assert tg_screen.lines == vk_screen.lines
-    contains(vk_screen, "добавлено пар: 2", "химия", "биология")
+    assert tg_preview.lines == vk_preview.lines
+    contains(vk_preview, "будут добавлены пары", "химия", "биология")
+
+    tg_saved = _last(await tg.callback(f"sched_fill_ok:group:{WEEKDAY}"))
+    backend.entries = [dict(entry) for entry in before]
+    vk_saved = _last(
+        await vk.callback("sched:fill_confirm", scope="group", weekday=WEEKDAY)
+    )
+
+    assert tg_saved.lines == vk_saved.lines
+    contains(vk_saved, "химия", "биология")
+    assert vk.result == {
+        "type": "show_snackbar",
+        "text": "✅ Добавлено пар: 2",
+    }
 
     vk_drafts = [
         call for name, call in backend.calls if name == "draft_schedule"
@@ -799,8 +831,162 @@ async def test_schedule_add_cancel_identical(tg, vk, backend):
     tg_screen = _last(await tg.callback("sched_add:cancel"))
     vk_screen = _last(await vk.callback("sched:add_cancel"))
 
+    # Отмена возвращает на тот же экран дня, а не в пустоту.
     assert tg_screen.lines == vk_screen.lines
-    assert vk_screen.buttons == ()
+    assert {
+        ActionID.SCHEDULE_DELETE_START,
+        ActionID.SCHEDULE_ADD_START,
+    } <= vk_screen.actions
+    assert vk_screen.buttons
+
+
+@pytest.mark.anyio
+async def test_schedule_day_edit_biweekly_groups_identical(tg, vk, backend):
+    backend.group["schedule_mode"] = "biweekly"
+    backend.group["current_week_parity"] = "odd"
+    backend.entries = [
+        {
+            "id": 1,
+            "weekday": WEEKDAY,
+            "subject": "Математика",
+            "lesson_number": 1,
+            "lesson_time": None,
+            "room": None,
+            "teacher": None,
+            "week_type": "every",
+        },
+        {
+            "id": 2,
+            "weekday": WEEKDAY,
+            "subject": "Физика",
+            "lesson_number": 2,
+            "lesson_time": None,
+            "room": None,
+            "teacher": None,
+            "week_type": "even",
+        },
+    ]
+
+    tg_screen = _last(await tg.callback(f"sched_eday:group:{WEEKDAY}"))
+    vk_screen = _last(
+        await vk.callback("sched:eday", scope="group", weekday=WEEKDAY)
+    )
+
+    assert tg_screen.lines == vk_screen.lines
+    assert tg_screen.actions == vk_screen.actions
+    contains(tg_screen, "каждую неделю", "чётная неделя", "нечётная неделя")
+    contains(tg_screen, "пар нет")
+
+
+@pytest.mark.anyio
+async def test_schedule_delete_cancel_identical(tg, vk, backend):
+    backend.entries = [
+        {
+            "id": 1,
+            "weekday": WEEKDAY,
+            "subject": "Математика",
+            "lesson_number": 1,
+            "lesson_time": None,
+            "room": None,
+            "teacher": None,
+            "week_type": "every",
+        }
+    ]
+
+    await tg.callback(f"sched_del:group:1:{WEEKDAY}")
+    await vk.callback("sched:del", scope="group", weekday=WEEKDAY, id=1)
+
+    tg_screen = _last(await tg.callback(f"sched_eday:group:{WEEKDAY}"))
+    vk_screen = _last(
+        await vk.callback("sched:eday", scope="group", weekday=WEEKDAY)
+    )
+
+    assert tg_screen.lines == vk_screen.lines
+    assert tg_screen.actions == vk_screen.actions
+    assert {
+        ActionID.SCHEDULE_DELETE_START,
+        ActionID.SCHEDULE_ADD_START,
+    } <= vk_screen.actions
+
+
+@pytest.mark.anyio
+async def test_schedule_add_biweekly_week_type_identical(tg, vk, backend):
+    backend.group["schedule_mode"] = "biweekly"
+    backend.group["current_week_parity"] = "odd"
+    before = [dict(entry) for entry in backend.entries]
+
+    tg_prompt = _last(await tg.callback(f"sched_add:group:{WEEKDAY}"))
+    vk_prompt = _last(
+        await vk.callback("sched:add", scope="group", weekday=WEEKDAY)
+    )
+
+    assert tg_prompt.lines == vk_prompt.lines
+    assert tg_prompt.actions == vk_prompt.actions
+    assert ActionID.SCHEDULE_PARITY_SET in vk_prompt.actions
+
+    tg_subject = _last(
+        await tg.callback(f"sched_wtype:group:{WEEKDAY}:even")
+    )
+    vk_subject = _last(
+        await vk.callback(
+            "sched:wtype", scope="group", weekday=WEEKDAY, week_type="even"
+        )
+    )
+
+    assert tg_subject.lines == vk_subject.lines
+    assert tg_subject.actions == vk_subject.actions
+
+    await tg.message("Физика")
+    backend.entries = [dict(entry) for entry in before]
+    await vk.message("Физика")
+
+    added = [
+        call for name, call in backend.calls if name == "add_schedule_entry"
+    ]
+    assert added[-1]["week_type"] == "even"
+    assert added[-1]["platform"] == "vk"
+
+
+@pytest.mark.anyio
+async def test_vk_schedule_day_pagination_keeps_day_and_scope(vk, backend):
+    backend.entries = [
+        {
+            "id": 100 + index,
+            "weekday": WEEKDAY,
+            "subject": f"Предмет {index}",
+            "lesson_number": index + 1,
+            "lesson_time": None,
+            "room": None,
+            "teacher": None,
+            "week_type": "every",
+        }
+        for index in range(9)
+    ]
+
+    first = _last(
+        await vk.callback("sched:eday", scope="group", weekday=WEEKDAY)
+    )
+    assert len(first.buttons) <= 10
+    contains(first, "страница 1 из 3", "предмет 0")
+    assert sum(button.startswith("🗑") for button in first.buttons) == 4
+
+    second = _last(
+        await vk.callback(
+            "sched:eday", scope="group", weekday=WEEKDAY, page=1
+        )
+    )
+    assert len(second.buttons) <= 10
+    contains(second, "страница 2 из 3", "предмет 4")
+    assert "предмет 0" not in second.plain.casefold()
+
+    third = _last(
+        await vk.callback(
+            "sched:eday", scope="group", weekday=WEEKDAY, page=2
+        )
+    )
+    assert len(third.buttons) <= 10
+    contains(third, "страница 3 из 3", "предмет 8")
+    assert sum(button.startswith("🗑") for button in third.buttons) == 1
 
 
 # --- 7.3. Расписание: режим недели ------------------------------------------
@@ -956,7 +1142,7 @@ async def test_free_text_homework_preview_identical(tg, vk, backend):
             "для группы",
             "математика",
             "параграф 12, задачи 3-5",
-            "11.12",
+            DEADLINE_LABEL,
         )
         assert DRAFT_ACTIONS <= screen.actions
 
@@ -1052,7 +1238,7 @@ async def test_free_text_confirm_saves_identical(tg, vk, backend):
     vk_screen = _last(await vk.callback("hw:draft_confirm"))
 
     for screen in (tg_screen, vk_screen):
-        contains(screen, "записал", "[математика]", "параграф 12", "срок: 11.12")
+        contains(screen, "записал", "[математика]", "параграф 12", f"срок: {DEADLINE_LABEL}")
     assert tg_screen.lines == vk_screen.lines
 
     assert len(backend.saved) == 2
