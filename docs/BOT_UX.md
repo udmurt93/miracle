@@ -846,11 +846,14 @@ input
 | `schedule.clear.confirm` | `Да, сбросить` | `schedule.manage` | Сбросить личное | Нет | inline | callback |
 | `schedule.clear.cancel` | `❌ Отмена` | `schedule.manage` | Отменить сброс | Нет | inline | callback |
 | `schedule.import.start` | `📥 Импорт` | `schedule.manage` | Открыть `schedule.import` | Нет | inline | callback |
+| `schedule.import.scope` | `👥 Общее` / `👤 Личное` | `schedule.import` (ввод) | Сменить область импорта | Нет | inline | callback |
 | `schedule.import.recognize` | `🤖 Распознать` | `schedule.import` | Разобрать текст/файлы | Да | inline | callback |
 | `schedule.import.append` | `Дополнить` | `schedule.import` | Добавить распознанное | Нет | inline | callback |
 | `schedule.import.replace` | `Заменить целиком` | `schedule.import` | Показать подтверждение замены | Нет | inline | callback |
 | `schedule.import.replace.confirm` | `Да, заменить` | `schedule.import` | Заменить расписание целиком | Нет | inline | callback |
 | `schedule.import.replace.cancel` | `❌ Отмена` | `schedule.import` | Отменить замену | Нет | inline | callback |
+| `schedule.import.discard.confirm` | `Да, отбросить` | `schedule.import` | Отбросить распознанное | Нет | inline | callback |
+| `schedule.import.discard.cancel` | `❌ Отмена` | `schedule.import` | Вернуться к предпросмотру | Нет | inline | callback |
 | `homework.open` | `Открыть` (строка) | `homework.list`, `search.results` | Открыть `homework.card` | Нет | inline | callback |
 | `homework.toggle` | `✅/↩️` | `homework.card` | Отметить/снять выполнение | Нет | inline | callback |
 | `homework.files` | `📎 Файлы` | `homework.card` | Открыть вложения | Нет | inline | callback |

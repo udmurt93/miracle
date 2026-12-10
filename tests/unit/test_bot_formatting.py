@@ -1184,7 +1184,9 @@ def test_format_schedule_draft_groups_by_weekday() -> None:
 
     text, _ = format_schedule_draft(draft, scope="group", has_existing=True)
 
-    assert "📋 <b>Распознанное расписание</b> (для группы)" in text
+    assert "📥 <b>Распознанное расписание</b>" in text
+    assert "Область импорта: 👥 Общее" in text
+    assert "Распознано пар: 3" in text
     assert "<b>Понедельник</b>" in text
     assert "<b>Среда</b>" in text
     assert text.index("<b>Понедельник</b>") < text.index("• Математика")
@@ -1195,7 +1197,9 @@ def test_format_schedule_draft_groups_by_weekday() -> None:
 def test_format_schedule_draft_personal_header() -> None:
     text, _ = format_schedule_draft({"slots": []}, scope="personal", has_existing=False)
 
-    assert "(для себя)" in text
+    assert "Область импорта: 👤 Личное" in text
+    assert "Распознано пар: 0" in text
+    assert "(для себя)" not in text
 
 
 def test_format_schedule_draft_marks_week_types_and_new_subjects() -> None:
@@ -1278,8 +1282,14 @@ def test_format_schedule_draft_empty_area_offers_single_save() -> None:
         {"slots": [_draft_slot(0, "Математика")]}, scope="group", has_existing=False
     )
 
-    assert _buttons(keyboard) == ["sched_imp:save:append", "sched_imp:cancel"]
+    assert _buttons(keyboard) == [
+        "sched_imp:save:append",
+        "sched_imp:discard",
+        "sched_imp:discard",
+    ]
     assert keyboard.inline_keyboard[0][0].text == "✅ Сохранить расписание"
+    assert keyboard.inline_keyboard[1][0].text == "◀️ Назад"
+    assert keyboard.inline_keyboard[2][0].text == "❌ Отмена"
 
 
 def test_format_schedule_draft_existing_area_offers_append_and_replace() -> None:
@@ -1289,8 +1299,9 @@ def test_format_schedule_draft_existing_area_offers_append_and_replace() -> None
 
     assert _buttons(keyboard) == [
         "sched_imp:save:append",
-        "sched_imp:save:replace",
-        "sched_imp:cancel",
+        "sched_imp:replace",
+        "sched_imp:discard",
+        "sched_imp:discard",
     ]
     assert [button.text for button in keyboard.inline_keyboard[0]] == [
         "➕ Дополнить",

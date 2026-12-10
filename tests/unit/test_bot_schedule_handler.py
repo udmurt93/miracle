@@ -1274,10 +1274,17 @@ async def test_import_start_for_group_owner_waits_for_input(
     await feed_callback(dp, bot, "sched_imp:start:group", 1001)
 
     last = session_fake.edits[-1]
+    assert "Область импорта: 👥 Общее" in last["text"]
     assert "Отправьте расписание одним сообщением" in last["text"]
-    assert _buttons(last["reply_markup"]) == ["sched_imp:cancel"]
+    assert _buttons(last["reply_markup"]) == [
+        "sched_imp:scope:group",
+        "sched_imp:scope:personal",
+        "sched_imp:cancel",
+    ]
     assert await _state(dp, bot, 1001) == ScheduleStates.waiting_for_import.state
-    assert (await _data(dp, bot, 1001))["import_scope"] == "group"
+    data = await _data(dp, bot, 1001)
+    assert data["import_scope"] == "group"
+    assert data["import_is_owner"] is True
 
 
 @pytest.mark.anyio
@@ -1311,6 +1318,11 @@ async def test_import_start_for_personal_available_to_participant(
     assert await _state(dp, bot, 1002) == ScheduleStates.waiting_for_import.state
     assert (await _data(dp, bot, 1002))["import_scope"] == "personal"
     assert "Отправьте расписание одним сообщением" in session_fake.edits[-1]["text"]
+    # Участнику доступна только личная область (6.2).
+    assert _buttons(session_fake.edits[-1]["reply_markup"]) == [
+        "sched_imp:scope:personal",
+        "sched_imp:cancel",
+    ]
 
 
 @pytest.mark.anyio
@@ -1348,11 +1360,14 @@ async def test_import_text_sends_draft_and_shows_preview(
 
     last = session_fake.sent[-1]
     assert "Распознанное расписание" in last["text"]
+    assert "Область импорта: 👥 Общее" in last["text"]
+    assert "Распознано пар: 2" in last["text"]
     assert "• Математика" in last["text"]
     assert _buttons(last["reply_markup"]) == [
         "sched_imp:save:append",
-        "sched_imp:save:replace",
-        "sched_imp:cancel",
+        "sched_imp:replace",
+        "sched_imp:discard",
+        "sched_imp:discard",
     ]
     assert await _state(dp, bot, 1001) == ScheduleStates.confirming_import.state
     data = await _data(dp, bot, 1001)
@@ -1557,7 +1572,11 @@ async def test_import_without_slots_keeps_waiting(
     await feed_message(dp, bot, "ничего не понял", 1001, update_id=5)
 
     assert "Не удалось найти пары" in session_fake.sent[-1]["text"]
-    assert _buttons(session_fake.sent[-1]["reply_markup"]) == ["sched_imp:cancel"]
+    assert _buttons(session_fake.sent[-1]["reply_markup"]) == [
+        "sched_imp:scope:group",
+        "sched_imp:scope:personal",
+        "sched_imp:cancel",
+    ]
     assert await _state(dp, bot, 1001) == ScheduleStates.waiting_for_import.state
 
 
@@ -1670,11 +1689,23 @@ async def test_import_save_append_uses_bulk_without_replace(
     async def fake_draft(*args, **kwargs) -> dict:
         return DRAFT_RESPONSE
 
+    async def fake_schedule(
+        telegram_user_id: int, scope: str = "effective", **kwargs
+    ) -> list[dict]:
+        return [
+            {"id": 3, "weekday": TODAY.weekday(), "subject": "Математика", "week_type": "every"}
+        ]
+
+    async def fake_homework(*args, **kwargs) -> list[dict]:
+        return []
+
     _patch(
         monkeypatch,
         get_my_group=fake_status,
         draft_schedule=fake_draft,
         bulk_save_schedule=fake_bulk,
+        list_schedule=fake_schedule,
+        list_homework=fake_homework,
     )
 
     preview_id = await _reach_preview(dp, bot, session_fake, monkeypatch)
@@ -1685,9 +1716,10 @@ async def test_import_save_append_uses_bulk_without_replace(
     assert bulk_calls == [(1001, NORMALIZED_SLOTS, "group", False)]
     assert await _state(dp, bot, 1001) is None
     assert session_fake.answered[-1]["text"] == "Сохранено"
+    # После сохранения открывается «Эта неделя» выбранной области (6.6).
     edited = session_fake.edits[-1]
-    assert edited["text"] == "✅ Расписание сохранено (2 пар)."
-    assert _buttons(edited["reply_markup"]) == ["sched_view:today"]
+    assert "<b>Эта неделя</b>" in edited["text"]
+    assert "Математика" in edited["text"]
 
 
 @pytest.mark.anyio
@@ -1712,21 +1744,54 @@ async def test_import_save_replace_passes_replace_flag(
     async def fake_draft(*args, **kwargs) -> dict:
         return DRAFT_RESPONSE
 
+    async def fake_schedule(
+        telegram_user_id: int, scope: str = "effective", **kwargs
+    ) -> list[dict]:
+        return [
+            {"id": 3, "weekday": TODAY.weekday(), "subject": "Математика", "week_type": "every"}
+        ]
+
+    async def fake_homework(*args, **kwargs) -> list[dict]:
+        return []
+
     _patch(
         monkeypatch,
         get_my_group=fake_status,
         draft_schedule=fake_draft,
         bulk_save_schedule=fake_bulk,
+        list_schedule=fake_schedule,
+        list_homework=fake_homework,
     )
 
     preview_id = await _reach_preview(
-        dp, bot, session_fake, monkeypatch, user_id=1002, scope="personal"
+        dp,
+        bot,
+        session_fake,
+        monkeypatch,
+        user_id=1002,
+        status=PERSONAL_STATUS,
+        scope="personal",
     )
+    # Первый клик только спрашивает подтверждение — ничего не удаляет.
     await feed_callback(
-        dp, bot, "sched_imp:save:replace", 1002, message_id=preview_id, update_id=9
+        dp, bot, "sched_imp:replace", 1002, message_id=preview_id, update_id=9
     )
+    assert bulk_calls == []
+    assert session_fake.edits[-1]["text"] == (
+        "Заменить расписание целиком? Текущие пары будут удалены."
+    )
+    assert _buttons(session_fake.edits[-1]["reply_markup"]) == [
+        "sched_imp:replace:ok",
+        "sched_imp:replace:cancel",
+    ]
 
+    # «Да, заменить» — единственный путь к замене целиком.
+    await feed_callback(
+        dp, bot, "sched_imp:replace:ok", 1002, message_id=preview_id, update_id=10
+    )
     assert bulk_calls == [(1002, NORMALIZED_SLOTS, "personal", True)]
+    assert "<b>Эта неделя</b>" in session_fake.edits[-1]["text"]
+    assert session_fake.answered[-1]["text"] == "Сохранено"
 
 
 @pytest.mark.anyio
@@ -1764,7 +1829,7 @@ async def test_import_stale_preview_button_does_not_save(
 
     assert bulk_calls == []
     assert session_fake.answered[-1]["show_alert"] is True
-    assert "устарело" in session_fake.answered[-1]["text"]
+    assert "устарел" in session_fake.answered[-1]["text"]
     assert await _state(dp, bot, 1001) == ScheduleStates.confirming_import.state
 
 
@@ -1811,9 +1876,149 @@ async def test_import_cancel_clears_state_and_keyboard(
     await feed_callback(dp, bot, "sched_imp:cancel", 1001, update_id=7)
 
     assert await _state(dp, bot, 1001) is None
+    # На экране ввода отбрасывать нечего: сразу назад в `schedule.manage`.
+    assert session_fake.answered[-1]["text"] == "Импорт отменён."
+    assert "Общее расписание" in session_fake.edits[-1]["text"]
+
+
+@pytest.mark.anyio
+async def test_import_scope_switch_at_input_resets_and_reprompts(
+    dp, bot, session_fake, monkeypatch
+) -> None:
+    """Смена области на вводе сбрасывает незавершённый ввод (6.5)."""
+    async def fake_status(telegram_user_id: int) -> dict:
+        return GROUP_STATUS
+
+    _patch(monkeypatch, get_my_group=fake_status)
+
+    await feed_callback(dp, bot, "sched_imp:start:group", 1001)
+    await feed_callback(
+        dp, bot, "sched_imp:scope:personal", 1001, update_id=6
+    )
+
+    data = await _data(dp, bot, 1001)
+    assert data["import_scope"] == "personal"
+    assert data["import_slots"] is None
+    assert data["import_draft"] is None
+    assert await _state(dp, bot, 1001) == ScheduleStates.waiting_for_import.state
     edited = session_fake.edits[-1]
-    assert edited["text"] == "Загрузка расписания отменена."
-    assert edited["reply_markup"].inline_keyboard == []
+    assert "Область импорта: 👤 Личное" in edited["text"]
+    marked = [b for b in edited["reply_markup"].inline_keyboard[0]]
+    assert [b.text for b in marked] == ["👥 Общее", "• 👤 Личное •"]
+    assert not session_fake.answered[-1]["show_alert"]
+
+
+@pytest.mark.anyio
+async def test_import_scope_locked_on_preview(
+    dp, bot, session_fake, monkeypatch
+) -> None:
+    """На предпросмотре область уже зафиксирована (6.5)."""
+    async def fake_status(telegram_user_id: int) -> dict:
+        return GROUP_STATUS
+
+    async def fake_draft(*args, **kwargs) -> dict:
+        return DRAFT_RESPONSE
+
+    _patch(monkeypatch, get_my_group=fake_status, draft_schedule=fake_draft)
+
+    preview_id = await _reach_preview(dp, bot, session_fake, monkeypatch)
+    await feed_callback(
+        dp, bot, "sched_imp:scope:personal", 1001, message_id=preview_id, update_id=9
+    )
+
+    assert session_fake.answered[-1]["text"] == (
+        "Область импорта уже выбрана. Завершите импорт или отмените его."
+    )
+    assert session_fake.answered[-1]["show_alert"] is True
+    data = await _data(dp, bot, 1001)
+    assert data["import_scope"] == "group"
+    assert await _state(dp, bot, 1001) == ScheduleStates.confirming_import.state
+
+
+@pytest.mark.anyio
+async def test_import_back_from_preview_asks_to_discard(
+    dp, bot, session_fake, monkeypatch
+) -> None:
+    """«Назад» и «Отмена» не теряют распознанное молча (6.6)."""
+    async def fake_status(telegram_user_id: int) -> dict:
+        return GROUP_STATUS
+
+    async def fake_draft(*args, **kwargs) -> dict:
+        return DRAFT_RESPONSE
+
+    _patch(monkeypatch, get_my_group=fake_status, draft_schedule=fake_draft)
+
+    preview_id = await _reach_preview(dp, bot, session_fake, monkeypatch)
+    await feed_callback(
+        dp, bot, "sched_imp:discard", 1001, message_id=preview_id, update_id=9
+    )
+
+    assert session_fake.edits[-1]["text"] == "Отбросить распознанное расписание?"
+    assert _buttons(session_fake.edits[-1]["reply_markup"]) == [
+        "sched_imp:discard:ok",
+        "sched_imp:discard:cancel",
+    ]
+    assert await _state(dp, bot, 1001) == ScheduleStates.confirming_import.state
+
+    # «Отмена» возвращает к тому же предпросмотру.
+    await feed_callback(
+        dp, bot, "sched_imp:discard:cancel", 1001, message_id=preview_id, update_id=10
+    )
+    assert "Распознанное расписание" in session_fake.edits[-1]["text"]
+    assert await _state(dp, bot, 1001) == ScheduleStates.confirming_import.state
+
+    # «Да, отбросить» удаляет черновик и возвращает в manage.
+    await feed_callback(
+        dp, bot, "sched_imp:discard", 1001, message_id=preview_id, update_id=11
+    )
+    await feed_callback(
+        dp, bot, "sched_imp:discard:ok", 1001, message_id=preview_id, update_id=12
+    )
+    assert await _state(dp, bot, 1001) is None
+    assert session_fake.answered[-1]["text"] == "Импорт отменён."
+    assert "Общее расписание" in session_fake.edits[-1]["text"]
+
+
+@pytest.mark.anyio
+async def test_import_replace_cancel_returns_to_preview(
+    dp, bot, session_fake, monkeypatch
+) -> None:
+    """«Отмена» в подтверждении замены ничего не удаляет (13.2)."""
+    bulk_calls: list[tuple] = []
+
+    async def fake_bulk(*args, **kwargs) -> list[dict]:
+        bulk_calls.append((args, kwargs))
+        return []
+
+    async def fake_status(telegram_user_id: int) -> dict:
+        return GROUP_STATUS
+
+    async def fake_draft(*args, **kwargs) -> dict:
+        return DRAFT_RESPONSE
+
+    _patch(
+        monkeypatch,
+        get_my_group=fake_status,
+        draft_schedule=fake_draft,
+        bulk_save_schedule=fake_bulk,
+    )
+
+    preview_id = await _reach_preview(dp, bot, session_fake, monkeypatch)
+    await feed_callback(
+        dp, bot, "sched_imp:replace", 1001, message_id=preview_id, update_id=9
+    )
+    await feed_callback(
+        dp, bot, "sched_imp:replace:cancel", 1001, message_id=preview_id, update_id=10
+    )
+
+    assert bulk_calls == []
+    assert "Распознанное расписание" in session_fake.edits[-1]["text"]
+    assert _buttons(session_fake.edits[-1]["reply_markup"]) == [
+        "sched_imp:save:append",
+        "sched_imp:replace",
+        "sched_imp:discard",
+        "sched_imp:discard",
+    ]
 
 
 # --- Шаг 19: быстрое заполнение дня и задания в неделе ---

@@ -225,7 +225,14 @@ _TG_CALLBACK_ACTIONS = (
     ("sched_mode:", "schedule.mode"),
     ("sched_parity:", "schedule.parity"),
     ("sched_imp:start:", "schedule.import"),
+    ("sched_imp:scope:", "schedule.import.scope"),
     ("sched_imp:save:", "schedule.import.save"),
+    ("sched_imp:replace:ok", "schedule.import.replace.confirm"),
+    ("sched_imp:replace:cancel", "schedule.import.replace.cancel"),
+    ("sched_imp:replace", "schedule.import.replace"),
+    ("sched_imp:discard:ok", "schedule.import.discard.confirm"),
+    ("sched_imp:discard:cancel", "schedule.import.discard.cancel"),
+    ("sched_imp:discard", "schedule.import.discard"),
     ("sched_imp:cancel", "schedule.import.cancel"),
     ("search:cancel", "search.cancel"),
     ("notif:open_list", "notifications.open_list"),
@@ -306,6 +313,12 @@ _VK_COMMAND_ACTIONS = {
     "sched:import_scope": "schedule.import.scope",
     "sched:recognize": "schedule.import.recognize",
     "sched:confirm": "schedule.import.save",
+    "sched:replace": "schedule.import.replace",
+    "sched:replace_ok": "schedule.import.replace.confirm",
+    "sched:replace_cancel": "schedule.import.replace.cancel",
+    "sched:discard": "schedule.import.discard",
+    "sched:discard_ok": "schedule.import.discard.confirm",
+    "sched:discard_cancel": "schedule.import.discard.cancel",
     "sched:cancel": "schedule.import.cancel",
     "group:qr": "group.qr",
     "group:members": "group.members.open",
@@ -365,7 +378,7 @@ def _vk_action(label: str, action: dict) -> str | None:
         payload = {}
     command = str(payload.get("command") or "")
 
-    if command in {"sched:scope", "sched:cfg_scope", "sched:import_scope"}:
+    if command in {"sched:scope", "sched:cfg_scope"}:
         if str(payload.get("scope") or "") == "personal":
             return ActionID.SCHEDULE_SCOPE_PERSONAL
         return ActionID.SCHEDULE_SCOPE_GROUP

@@ -45,16 +45,19 @@ from bot.formatting import (
 from bot_shared.labels import (
     BTN_ADD_LESSON,
     BTN_ADD_CONFIRM,
+    BTN_APPEND,
     BTN_BACK,
     BTN_CANCEL,
     BTN_COPY_FROM_GROUP,
     BTN_CREATE_OWN,
     BTN_DELETE_CONFIRM,
+    BTN_DISCARD_CONFIRM,
     BTN_EDIT_LESSONS,
     BTN_FILL_DAY,
     BTN_GROUP,
     BTN_HOMEWORK,
     BTN_IMPORT,
+    BTN_IMPORT_SAVE,
     BTN_LEAVE_GROUP,
     BTN_MEMBERS,
     BTN_MODE_BIWEEKLY,
@@ -65,6 +68,7 @@ from bot_shared.labels import (
     BTN_PARITY_EVEN,
     BTN_PARITY_ODD,
     BTN_QR,
+    BTN_REPLACE_ALL,
     BTN_RESET,
     BTN_SCHEDULE,
     BTN_SCOPE_GROUP,
@@ -72,6 +76,7 @@ from bot_shared.labels import (
     BTN_SEARCH,
     BTN_SETTINGS,
     BTN_YES_LEAVE,
+    BTN_YES_REPLACE,
     BTN_YES_RESET,
 )
 
@@ -689,58 +694,113 @@ def schedule_cancel_keyboard() -> InlineKeyboardMarkup:
     )
 
 
-def schedule_import_cancel_keyboard() -> InlineKeyboardMarkup:
-    """Единственная кнопка «Отмена» — пока ждём фото/файл/текст импорта."""
+def _import_scope_row(scope: str, is_owner: bool) -> list[InlineKeyboardButton]:
+    """Переключатель области импорта: участнику доступна только личная."""
+    values = (
+        (("group", BTN_SCOPE_GROUP), ("personal", BTN_SCOPE_PERSONAL))
+        if is_owner
+        else (("personal", BTN_SCOPE_PERSONAL),)
+    )
+    row: list[InlineKeyboardButton] = []
+    for value, label in values:
+        text = f"• {label} •" if value == scope else label
+        row.append(
+            InlineKeyboardButton(
+                text=text, callback_data=f"sched_imp:scope:{value}"
+            )
+        )
+    return row
+
+
+def schedule_import_input_keyboard(
+    scope: str, *, is_owner: bool
+) -> InlineKeyboardMarkup:
+    """Экран ввода импорта: область и отмена.
+
+    Текст в TG распознаётся сразу, поэтому отдельной кнопки «Распознать»
+    здесь нет — это platform-only отличие VK (раздел 12.1).
+    """
     return InlineKeyboardMarkup(
         inline_keyboard=[
+            _import_scope_row(scope, is_owner),
             [
                 InlineKeyboardButton(
-                    text="❌ Отмена",
-                    callback_data="sched_imp:cancel",
+                    text=BTN_CANCEL, callback_data="sched_imp:cancel"
                 )
-            ]
+            ],
         ]
     )
 
 
 def schedule_import_confirm_keyboard(has_existing: bool) -> InlineKeyboardMarkup:
-    """Подтверждение импорта: дополнить или заменить расписание.
+    """Предпросмотр импорта: дополнить/заменить или отбросить.
 
     В непустой области замена стирает её целиком — поэтому это отдельная
-    кнопка, а не дефолт. В пустой области добавлять нечего: там сохранение
-    одно, и вопрос «дополнить/заменить» пользователю не задаём.
+    кнопка с подтверждением. В пустой области добавлять нечего: там
+    сохранение одно, и вопрос «дополнить/заменить» пользователю не задаём.
+    «Назад» и «Отмена» не теряют распознанное молча: оба спрашивают, отбросить
+    ли черновик.
     """
     if has_existing:
-        rows = [
-            [
-                InlineKeyboardButton(
-                    text="➕ Дополнить",
-                    callback_data="sched_imp:save:append",
-                ),
-                InlineKeyboardButton(
-                    text="♻️ Заменить целиком",
-                    callback_data="sched_imp:save:replace",
-                ),
-            ]
+        save_row = [
+            InlineKeyboardButton(text=BTN_APPEND, callback_data="sched_imp:save:append"),
+            InlineKeyboardButton(
+                text=BTN_REPLACE_ALL, callback_data="sched_imp:replace"
+            ),
         ]
     else:
-        rows = [
-            [
-                InlineKeyboardButton(
-                    text="✅ Сохранить расписание",
-                    callback_data="sched_imp:save:append",
-                )
-            ]
-        ]
-    rows.append(
-        [
+        save_row = [
             InlineKeyboardButton(
-                text="❌ Отмена",
-                callback_data="sched_imp:cancel",
+                text=BTN_IMPORT_SAVE, callback_data="sched_imp:save:append"
             )
         ]
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            save_row,
+            [InlineKeyboardButton(text=BTN_BACK, callback_data="sched_imp:discard")],
+            [
+                InlineKeyboardButton(
+                    text=BTN_CANCEL, callback_data="sched_imp:discard"
+                )
+            ],
+        ]
     )
-    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def schedule_import_replace_confirm_keyboard() -> InlineKeyboardMarkup:
+    """Подтверждение замены расписания целиком (раздел 13.2)."""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=BTN_YES_REPLACE, callback_data="sched_imp:replace:ok"
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text=BTN_CANCEL, callback_data="sched_imp:replace:cancel"
+                )
+            ],
+        ]
+    )
+
+
+def schedule_import_discard_confirm_keyboard() -> InlineKeyboardMarkup:
+    """Подтверждение отбрасывания распознанного черновика."""
+    return InlineKeyboardMarkup(
+        inline_keyboard=[
+            [
+                InlineKeyboardButton(
+                    text=BTN_DISCARD_CONFIRM, callback_data="sched_imp:discard:ok"
+                )
+            ],
+            [
+                InlineKeyboardButton(
+                    text=BTN_CANCEL, callback_data="sched_imp:discard:cancel"
+                )
+            ],
+        ]
+    )
 
 
 def schedule_open_keyboard() -> InlineKeyboardMarkup:

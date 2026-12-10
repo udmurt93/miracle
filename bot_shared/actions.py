@@ -66,11 +66,14 @@ class ActionID(StrEnum):
     SCHEDULE_CLEAR_CONFIRM = "schedule.clear.confirm"
     SCHEDULE_CLEAR_CANCEL = "schedule.clear.cancel"
     SCHEDULE_IMPORT_START = "schedule.import.start"
+    SCHEDULE_IMPORT_SCOPE = "schedule.import.scope"
     SCHEDULE_IMPORT_RECOGNIZE = "schedule.import.recognize"
     SCHEDULE_IMPORT_APPEND = "schedule.import.append"
     SCHEDULE_IMPORT_REPLACE = "schedule.import.replace"
     SCHEDULE_IMPORT_REPLACE_CONFIRM = "schedule.import.replace.confirm"
     SCHEDULE_IMPORT_REPLACE_CANCEL = "schedule.import.replace.cancel"
+    SCHEDULE_IMPORT_DISCARD_CONFIRM = "schedule.import.discard.confirm"
+    SCHEDULE_IMPORT_DISCARD_CANCEL = "schedule.import.discard.cancel"
 
     # Домашние задания
     HOMEWORK_OPEN = "homework.open"
@@ -183,9 +186,16 @@ LEGACY_ALIASES: dict[str, ActionID] = {
     "schedule.copy": ActionID.SCHEDULE_COPY,
     "schedule.clear": ActionID.SCHEDULE_CLEAR_START,
     "schedule.import": ActionID.SCHEDULE_IMPORT_START,
-    "schedule.import.scope": ActionID.SCHEDULE_SCOPE_GROUP,
+    "schedule.import.scope": ActionID.SCHEDULE_IMPORT_SCOPE,
     "schedule.import.recognize": ActionID.SCHEDULE_IMPORT_RECOGNIZE,
     "schedule.import.save": ActionID.SCHEDULE_IMPORT_APPEND,
+    "schedule.import.append": ActionID.SCHEDULE_IMPORT_APPEND,
+    "schedule.import.replace": ActionID.SCHEDULE_IMPORT_REPLACE,
+    "schedule.import.replace.confirm": ActionID.SCHEDULE_IMPORT_REPLACE_CONFIRM,
+    "schedule.import.replace.cancel": ActionID.SCHEDULE_IMPORT_REPLACE_CANCEL,
+    "schedule.import.discard": ActionID.NAV_BACK,
+    "schedule.import.discard.confirm": ActionID.SCHEDULE_IMPORT_DISCARD_CONFIRM,
+    "schedule.import.discard.cancel": ActionID.SCHEDULE_IMPORT_DISCARD_CANCEL,
     "schedule.import.cancel": ActionID.NAV_BACK,
     # Поиск
     "search.cancel": ActionID.SEARCH_CANCEL,

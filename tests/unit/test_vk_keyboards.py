@@ -252,8 +252,10 @@ def test_schedule_keyboards_fit_limits():
     _assert_inline_limits(keyboards.schedule_add_cancel_keyboard())
     _assert_inline_limits(keyboards.schedule_parity_keyboard())
     _assert_inline_limits(keyboards.schedule_open_keyboard())
-    _assert_inline_limits(keyboards.schedule_import_scope_keyboard(True))
-    _assert_inline_limits(keyboards.schedule_import_files_keyboard())
+    _assert_inline_limits(keyboards.schedule_import_input_keyboard("group", True))
+    _assert_inline_limits(keyboards.schedule_import_input_keyboard("personal", False))
+    _assert_inline_limits(keyboards.schedule_import_replace_keyboard())
+    _assert_inline_limits(keyboards.schedule_import_discard_keyboard())
     _assert_inline_limits(keyboards.schedule_draft_keyboard(has_existing=True))
     _assert_inline_limits(keyboards.schedule_draft_keyboard(has_existing=False))
 

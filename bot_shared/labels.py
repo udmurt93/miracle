@@ -51,8 +51,10 @@ BTN_RECOGNIZE = "🤖 Распознать"
 BTN_COPY_FROM_GROUP = "📋 Скопировать из группы"
 BTN_CREATE_OWN = "✏️ Создать своё"
 BTN_RESET = "🗑 Сбросить"
-BTN_APPEND = "Дополнить"
-BTN_REPLACE_ALL = "Заменить целиком"
+BTN_APPEND = "➕ Дополнить"
+BTN_REPLACE_ALL = "♻️ Заменить целиком"
+BTN_IMPORT_SAVE = "✅ Сохранить расписание"
+BTN_DISCARD_CONFIRM = "Да, отбросить"
 
 # Режим недели и чётность (раздел 6.2, Action catalog).
 BTN_MODE_PARITY = "🔄 Режим/чётность"

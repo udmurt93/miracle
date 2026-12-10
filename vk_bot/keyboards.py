@@ -12,16 +12,19 @@ import json
 from bot_shared.labels import (
     BTN_ADD_CONFIRM,
     BTN_ADD_LESSON,
+    BTN_APPEND,
     BTN_BACK,
     BTN_CANCEL,
     BTN_COPY_FROM_GROUP,
     BTN_CREATE_OWN,
     BTN_DELETE_CONFIRM,
+    BTN_DISCARD_CONFIRM,
     BTN_EDIT_LESSONS,
     BTN_FILL_DAY,
     BTN_GROUP,
     BTN_HOMEWORK,
     BTN_IMPORT,
+    BTN_IMPORT_SAVE,
     BTN_LEAVE_GROUP,
     BTN_MEMBERS,
     BTN_MODE_BIWEEKLY,
@@ -32,6 +35,7 @@ from bot_shared.labels import (
     BTN_PARITY_EVEN,
     BTN_PARITY_ODD,
     BTN_QR,
+    BTN_REPLACE_ALL,
     BTN_RESET,
     BTN_SCHEDULE,
     BTN_SCOPE_GROUP,
@@ -39,6 +43,7 @@ from bot_shared.labels import (
     BTN_SEARCH,
     BTN_SETTINGS,
     BTN_YES_LEAVE,
+    BTN_YES_REPLACE,
     BTN_YES_RESET,
 )
 from bot.formatting import (
@@ -1117,47 +1122,82 @@ def schedule_open_keyboard() -> dict:
     )
 
 
-def schedule_import_scope_keyboard(can_edit_group: bool) -> dict:
-    """Область импорта: общее расписание (владельцу) или личное."""
-    rows: list[list[dict]] = []
-    if can_edit_group:
-        rows.append(
-            [callback_button("👥 Общее", "sched:import_scope", scope="group")]
-        )
-    rows.append(
-        [callback_button("👤 Личное", "sched:import_scope", scope="personal")]
+def _import_scope_row(scope: str, can_edit_group: bool) -> list[dict]:
+    """Переключатель области прямо на экране импорта (раздел 6.5)."""
+    values = (
+        (("group", BTN_SCOPE_GROUP), ("personal", BTN_SCOPE_PERSONAL))
+        if can_edit_group
+        else (("personal", BTN_SCOPE_PERSONAL),)
     )
-    rows.append([callback_button("❌ Отмена", "sched:cancel")])
-    return keyboard(rows, inline=True)
+    row: list[dict] = []
+    for value, label in values:
+        text = f"• {label} •" if value == scope else label
+        row.append(
+            callback_button(text, "sched:import_scope", scope=value)
+        )
+    return row
 
 
-def schedule_import_files_keyboard() -> dict:
-    """Сбор файлов импорта: распознать или отменить."""
+def schedule_import_input_keyboard(scope: str, can_edit_group: bool) -> dict:
+    """Экран ввода импорта: область, распознать (VK-only) и отмена.
+
+    В TG текст распознаётся сразу, поэтому кнопки «Распознать» там нет —
+    platform-only отличие из раздела 12.1.
+    """
     return keyboard(
         [
+            _import_scope_row(scope, can_edit_group),
             [callback_button("🤖 Распознать", "sched:recognize")],
-            [callback_button("❌ Отмена", "sched:cancel")],
+            [callback_button(BTN_CANCEL, "sched:cancel")],
         ],
         inline=True,
     )
 
 
 def schedule_draft_keyboard(has_existing: bool = True) -> dict:
-    """Предпросмотр импорта: дополнить, заменить или отменить.
+    """Предпросмотр импорта: дополнить, заменить или отбросить.
 
     В пустой области заменять нечего: там одна кнопка сохранения, как в TG.
+    «Назад» и «Отмена» не теряют распознанное молча: оба спрашивают, отбросить
+    ли черновик.
     """
     if has_existing:
         save_row = [
-            callback_button("➕ Дополнить", "sched:confirm", mode="append"),
-            callback_button("♻️ Заменить целиком", "sched:confirm", mode="replace"),
+            callback_button(BTN_APPEND, "sched:confirm", mode="append"),
+            callback_button(BTN_REPLACE_ALL, "sched:replace"),
         ]
     else:
         save_row = [
-            callback_button("✅ Сохранить расписание", "sched:confirm", mode="append")
+            callback_button(BTN_IMPORT_SAVE, "sched:confirm", mode="append")
         ]
     return keyboard(
-        [save_row, [callback_button("❌ Отмена", "sched:cancel")]],
+        [
+            save_row,
+            [callback_button(BTN_BACK, "sched:discard")],
+            [callback_button(BTN_CANCEL, "sched:discard")],
+        ],
+        inline=True,
+    )
+
+
+def schedule_import_replace_keyboard() -> dict:
+    """Подтверждение замены расписания целиком (раздел 13.2)."""
+    return keyboard(
+        [
+            [callback_button(BTN_YES_REPLACE, "sched:replace_ok")],
+            [callback_button(BTN_CANCEL, "sched:replace_cancel")],
+        ],
+        inline=True,
+    )
+
+
+def schedule_import_discard_keyboard() -> dict:
+    """Подтверждение отбрасывания распознанного черновика."""
+    return keyboard(
+        [
+            [callback_button(BTN_DISCARD_CONFIRM, "sched:discard_ok")],
+            [callback_button(BTN_CANCEL, "sched:discard_cancel")],
+        ],
         inline=True,
     )
 

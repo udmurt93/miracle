@@ -1166,7 +1166,70 @@ async def test_schedule_import_save_identical(tg, vk, backend):
 
     assert tg_screen.lines == vk_screen.lines
     assert vk.result == {"type": "show_snackbar", "text": "Сохранено"}
-    assert "📅 Открыть расписание" in vk_screen.buttons
+    # После сохранения открывается «Эта неделя» в той же области (6.6).
+    assert "• Эта неделя •" in vk_screen.buttons
+    assert ActionID.SCHEDULE_VIEW_TAB in vk_screen.actions
+
+
+@pytest.mark.anyio
+async def test_schedule_import_scope_switch_identical(tg, vk, backend):
+    tg_screen = _last(await tg.callback("sched_imp:start:group"))
+    vk_screen = _last(await vk.callback("sched:imp_start", scope="group"))
+    assert ActionID.SCHEDULE_IMPORT_SCOPE in tg_screen.actions
+    # «🤖 Распознать» — platform-only отличие VK (раздел 12.1).
+    assert vk_screen.actions - tg_screen.actions == {
+        ActionID.SCHEDULE_IMPORT_RECOGNIZE
+    }
+    assert tg_screen.actions <= vk_screen.actions
+
+    tg_switch = _last(await tg.callback("sched_imp:scope:personal"))
+    vk_switch = _last(await vk.callback("sched:import_scope", scope="personal"))
+
+    assert tg_switch.lines == vk_switch.lines
+    assert "область импорта: 👤 личное" in vk_switch.lines
+    assert vk_switch.actions - tg_switch.actions == {
+        ActionID.SCHEDULE_IMPORT_RECOGNIZE
+    }
+
+
+@pytest.mark.anyio
+async def test_schedule_import_replace_confirm_identical(tg, vk, backend):
+    await tg.callback("sched_imp:start:group")
+    await vk.callback("sched:imp_start", scope="group")
+    await tg.message("Пн: математика, физика")
+    await vk.message("Пн: математика, физика")
+
+    tg_screen = _last(
+        await tg.callback(
+            "sched_imp:replace", message_id=tg.session.sent[-1]["message_id"]
+        )
+    )
+    vk_screen = _last(await vk.callback("sched:replace"))
+
+    assert tg_screen.lines == vk_screen.lines
+    assert ActionID.SCHEDULE_IMPORT_REPLACE_CONFIRM in tg_screen.actions
+    assert vk_screen.actions == tg_screen.actions
+
+
+@pytest.mark.anyio
+async def test_schedule_import_back_from_preview_identical(tg, vk, backend):
+    await tg.callback("sched_imp:start:group")
+    await vk.callback("sched:imp_start", scope="group")
+    await tg.message("Пн: математика, физика")
+    await vk.message("Пн: математика, физика")
+
+    tg_screen = _last(
+        await tg.callback(
+            "sched_imp:discard", message_id=tg.session.sent[-1]["message_id"]
+        )
+    )
+    vk_screen = _last(await vk.callback("sched:discard"))
+
+    assert tg_screen.lines == vk_screen.lines
+    assert "отбросить распознанное расписание?" in vk_screen.lines
+    assert tg_screen.actions == vk_screen.actions
+    assert ActionID.SCHEDULE_IMPORT_DISCARD_CONFIRM in tg_screen.actions
+    assert ActionID.SCHEDULE_IMPORT_DISCARD_CANCEL in tg_screen.actions
 
 
 # --- 8. Поиск ---------------------------------------------------------------

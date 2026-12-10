@@ -38,18 +38,35 @@ from vk_bot.keyboards import (
     schedule_delete_confirm_keyboard,
     schedule_draft_keyboard,
     schedule_empty_keyboard,
-    schedule_import_files_keyboard,
-    schedule_import_scope_keyboard,
+    schedule_import_discard_keyboard,
+    schedule_import_input_keyboard,
+    schedule_import_replace_keyboard,
     schedule_manage_keyboard,
     schedule_mode_keyboard,
-    schedule_open_keyboard,
     schedule_parity_keyboard,
     schedule_settings_keyboard,
     schedule_view_keyboard,
     schedule_week_type_keyboard,
     schedule_weekdays_keyboard,
 )
-from bot_shared.texts import SCHEDULE_CLEAR_CONFIRM_TEXT
+from bot_shared.texts import (
+    SCHEDULE_CLEAR_CONFIRM_TEXT,
+    SCHEDULE_IMPORT_CANCELLED_TEXT,
+    SCHEDULE_IMPORT_DISCARD_CONFIRM_TEXT,
+    SCHEDULE_IMPORT_EMPTY_TEXT,
+    SCHEDULE_IMPORT_FILES_ADDED_MANY_TEXT,
+    SCHEDULE_IMPORT_FILES_ADDED_TEXT,
+    SCHEDULE_IMPORT_FILES_LIMIT_TEXT,
+    SCHEDULE_IMPORT_FILES_PROMPT_TEMPLATE,
+    SCHEDULE_IMPORT_PARSE_ERROR_TEXT,
+    SCHEDULE_IMPORT_PROMPT_TEMPLATE,
+    SCHEDULE_IMPORT_REPLACE_CONFIRM_TEXT,
+    SCHEDULE_IMPORT_SAVED_TOAST,
+    SCHEDULE_IMPORT_SCOPE_LOCKED_TEXT,
+    SCHEDULE_IMPORT_STALE_TEXT,
+    SCHEDULE_SCOPE_GROUP_LABEL,
+    SCHEDULE_SCOPE_PERSONAL_LABEL,
+)
 
 logger = logging.getLogger("miracle.vk_bot.schedule")
 
@@ -89,19 +106,9 @@ MISSING_SCOPE_TEXT = (
 )
 MODE_UPDATED_TEXT = "Режим обновлён"
 WEEKLY_MODE_TEXT = "Включён режим одной недели"
-IMPORT_CANCELLED_TEXT = "Импорт отменён."
-IMPORT_EMPTY_TEXT = "Не удалось найти пары. Попробуйте отправить другое фото/файл или написать текстом."
-IMPORT_SAVED_TOAST = "Сохранено"
-IMPORT_PROMPT_TEXT = (
-    "Отправьте расписание одним сообщением:\n"
-    "• фото или скриншот (JPG/PNG)\n"
-    "• таблицу (CSV или XLSX, до 10 МБ)\n"
-    "• или список текстом (например: «Пн: математика, физика»)"
-)
 IMPORT_UNAVAILABLE_TEXT = (
     "Сервис распознавания временно недоступен, попробуйте позже."
 )
-SCHEDULE_SAVED_TEMPLATE = "✅ Расписание сохранено ({count} пар)."
 
 CFG_TITLE_TEXT = "⚙️ Настройка расписания\n\nВыберите, что настроить:"
 COPY_DONE_TEXT = "Личное расписание создано"
@@ -1240,9 +1247,43 @@ async def _handle_parity(bot, event, parity: str) -> dict | None:
 # --- импорт расписания ---
 
 
-async def _start_import(bot, event) -> None:
+def _import_scope_label(scope: str) -> str:
+    """Каноническая подпись области импорта (раздел 6.2)."""
+    return (
+        SCHEDULE_SCOPE_PERSONAL_LABEL
+        if scope == "personal"
+        else SCHEDULE_SCOPE_GROUP_LABEL
+    )
+
+
+def _import_prompt_text(scope: str, files_count: int = 0) -> str:
+    """Приглашение экрана ввода импорта; VK показывает счётчик файлов."""
+    text = SCHEDULE_IMPORT_PROMPT_TEMPLATE.format(
+        scope=_import_scope_label(scope)
+    )
+    if files_count:
+        text = SCHEDULE_IMPORT_FILES_PROMPT_TEMPLATE.format(
+            prompt=text, count=files_count, limit=MAX_IMPORT_FILES
+        )
+    return text
+
+
+def _import_can_edit_group(data: dict) -> bool:
+    return bool(data.get("import_can_edit_group"))
+
+
+def _import_input_keyboard(data: dict) -> dict:
+    return schedule_import_input_keyboard(
+        str(data.get("import_scope") or "personal"),
+        _import_can_edit_group(data),
+    )
+
+
+async def _start_import(bot, event, scope: str | None = None) -> None:
+    """Открыть `schedule.import` в выбранной области."""
+    user_id = _user_id(event)
     try:
-        status = await _load_status(_user_id(event))
+        status = await _load_status(user_id)
     except (ApiError, httpx.HTTPError) as error:
         _log_error(error, "get_my_group")
         await _show(bot, event, SERVICE_UNAVAILABLE_TEXT)
@@ -1250,50 +1291,86 @@ async def _start_import(bot, event) -> None:
     if status is None:
         await _show(bot, event, NOT_IN_GROUP_TEXT, onboarding_keyboard())
         return
-    bot.fsm.clear(_user_id(event))
-    await _show(
-        bot,
-        event,
-        "🤖 Импорт расписания\nЧью область расписания загружаем?",
-        schedule_import_scope_keyboard(bool(status.get("is_owner"))),
-    )
 
-
-async def _import_scope(bot, event, scope: str) -> None:
-    user_id = _user_id(event)
+    is_owner = bool(status.get("is_owner"))
     if scope not in SCOPES:
-        return
-    if scope == "group":
-        try:
-            status = await _load_status(user_id)
-        except (ApiError, httpx.HTTPError) as error:
-            _log_error(error, "get_my_group")
-            await _show(bot, event, SERVICE_UNAVAILABLE_TEXT)
-            return
-        if not (status and status.get("is_owner")):
-            await _show(
-                bot,
-                event,
-                "Общее расписание может менять только владелец группы. "
-                "Доступен личный импорт.",
-            )
-            return
+        # Участнику доступна только личная область (раздел 6.2).
+        scope = "group" if is_owner else "personal"
+    if scope == "group" and not is_owner:
+        scope = "personal"
+
     _clear_keep_view_context(bot, user_id)
     bot.fsm.set_state(user_id, STATE_IMPORT_FILES)
     bot.fsm.update_data(
         user_id,
         import_scope=scope,
+        import_can_edit_group=is_owner,
         import_files=[],
         import_text=None,
+        import_draft=None,
+        import_has_existing=None,
     )
-    await _show(bot, event, IMPORT_PROMPT_TEXT, schedule_import_files_keyboard())
+    await _show(
+        bot,
+        event,
+        _import_prompt_text(scope),
+        schedule_import_input_keyboard(scope, is_owner),
+    )
+
+
+async def _import_scope(bot, event, scope: str) -> None:
+    """Сменить область на экране ввода: незавершённый ввод сбрасывается."""
+    user_id = _user_id(event)
+    if scope not in SCOPES:
+        return
+    try:
+        status = await _load_status(user_id)
+    except (ApiError, httpx.HTTPError) as error:
+        _log_error(error, "get_my_group")
+        await _show(bot, event, SERVICE_UNAVAILABLE_TEXT)
+        return
+    if status is None:
+        _clear_keep_view_context(bot, user_id)
+        await _show(bot, event, NOT_IN_GROUP_TEXT, onboarding_keyboard())
+        return
+    is_owner = bool(status.get("is_owner"))
+    if scope == "group" and not is_owner:
+        await _show(bot, event, OWNER_ONLY_TEXT)
+        return
+
+    data = bot.fsm.get_data(user_id)
+    if data.get("import_draft"):
+        # На этапе предпросмотра область уже не меняется.
+        return _snackbar(SCHEDULE_IMPORT_SCOPE_LOCKED_TEXT)
+
+    _clear_keep_view_context(bot, user_id)
+    bot.fsm.set_state(user_id, STATE_IMPORT_FILES)
+    bot.fsm.update_data(
+        user_id,
+        import_scope=scope,
+        import_can_edit_group=is_owner,
+        import_files=[],
+        import_text=None,
+        import_draft=None,
+        import_has_existing=None,
+    )
+    await _show(
+        bot,
+        event,
+        _import_prompt_text(scope),
+        schedule_import_input_keyboard(scope, is_owner),
+    )
+    return None
 
 
 async def _show_import_prompt(bot, event, toast: str | None = None) -> None:
-    text = IMPORT_PROMPT_TEXT
+    data = bot.fsm.get_data(_user_id(event))
+    scope = str(data.get("import_scope") or "personal")
+    files = list(data.get("import_files") or [])
+    text = _import_prompt_text(scope, files_count=len(files))
     if toast:
         text = f"{toast}\n\n{text}"
-    await _show(bot, event, text, schedule_import_files_keyboard())
+    await _show(bot, event, text, _import_input_keyboard(data))
 
 
 async def _import_has_existing(user_id: int, scope: str) -> bool | None:
@@ -1307,14 +1384,31 @@ async def _import_has_existing(user_id: int, scope: str) -> bool | None:
     return _has_personal(status) if scope == "personal" else _has_group(status)
 
 
+def _import_api_error(error: ApiError) -> str:
+    """Текст ошибки распознавания; 400/413 объясняют, что делать дальше."""
+    if error.status_code == 403:
+        return OWNER_ONLY_TEXT
+    if error.status_code == 404:
+        return NOT_IN_GROUP_TEXT
+    if error.status_code == 400:
+        return SCHEDULE_IMPORT_PARSE_ERROR_TEXT
+    if error.status_code == 413:
+        return "Файл слишком большой: максимум 10 МБ."
+    if error.status_code in (502, 503) or error.status_code >= 500:
+        return SERVICE_UNAVAILABLE_TEXT
+    return GENERIC_ERROR_TEXT
+
+
 async def _recognize(bot, event) -> dict | None:
     user_id = _user_id(event)
+    if bot.fsm.get_state(user_id) != STATE_IMPORT_FILES:
+        return _snackbar(SCHEDULE_IMPORT_STALE_TEXT)
     data = bot.fsm.get_data(user_id)
     scope = str(data.get("import_scope") or "personal")
     files = list(data.get("import_files") or [])
     raw_text = data.get("import_text")
     if not files and not raw_text:
-        return _snackbar(IMPORT_EMPTY_TEXT)
+        return _snackbar(SCHEDULE_IMPORT_EMPTY_TEXT)
     try:
         draft = await api_client.draft_schedule(
             user_id,
@@ -1325,63 +1419,160 @@ async def _recognize(bot, event) -> dict | None:
         )
     except ApiError as error:
         _log_error(error, "draft_schedule")
-        if error.status_code in (400, 413, 502, 503):
+        if error.status_code in (403, 404):
             _clear_keep_view_context(bot, user_id)
-        return _snackbar(_api_error_text(error))
+        # 400/413/5xx оставляют экран ввода: пользователь повторит ввод.
+        return _snackbar(_import_api_error(error))
     except httpx.HTTPError as error:
         _log_error(error, "draft_schedule")
         return _snackbar(SERVICE_UNAVAILABLE_TEXT)
 
-    bot.fsm.update_data(user_id, import_draft=draft)
+    if not (draft.get("slots") or []):
+        # Ошибка распознавания не пишет частичные данные и не теряет ввод.
+        bot.fsm.update_data(user_id, import_draft=None)
+        await _show(
+            bot, event, SCHEDULE_IMPORT_EMPTY_TEXT, _import_input_keyboard(data)
+        )
+        return None
+
     has_existing = await _import_has_existing(user_id, scope)
     if has_existing is None:
         _clear_keep_view_context(bot, user_id)
         return _snackbar(NOT_IN_GROUP_TEXT)
 
+    bot.fsm.update_data(
+        user_id,
+        import_draft=draft,
+        import_has_existing=has_existing,
+    )
     text, _ = bots_fmt.format_schedule_draft(
         draft, scope=scope, has_existing=has_existing
     )
     await _show(
-        bot,
-        event,
-        text,
-        schedule_draft_keyboard(has_existing)
-        if draft.get("slots")
-        else schedule_import_files_keyboard(),
+        bot, event, _plain(text), schedule_draft_keyboard(has_existing)
     )
     return None
 
 
-async def _confirm(bot, event, mode: str) -> dict | None:
+def _fresh_preview(data: dict) -> bool:
+    """Актуальный предпросмотр: черновик со слотами ещё в FSM."""
+    draft = data.get("import_draft") or {}
+    return bool(draft.get("slots"))
+
+
+async def _show_preview(bot, event) -> dict | None:
+    """Вернуться из подтверждения к предпросмотру без потери черновика."""
     user_id = _user_id(event)
     data = bot.fsm.get_data(user_id)
-    draft = data.get("import_draft") or {}
-    slots = list(draft.get("slots") or [])
-    if not slots:
-        return _snackbar(IMPORT_EMPTY_TEXT)
+    if bot.fsm.get_state(user_id) != STATE_IMPORT_FILES or not _fresh_preview(
+        data
+    ):
+        return _snackbar(SCHEDULE_IMPORT_STALE_TEXT)
     scope = str(data.get("import_scope") or "personal")
+    has_existing = bool(data.get("import_has_existing"))
+    text, _ = bots_fmt.format_schedule_draft(
+        data["import_draft"], scope=scope, has_existing=has_existing
+    )
+    await _show(bot, event, _plain(text), schedule_draft_keyboard(has_existing))
+    return None
+
+
+async def _save_import(bot, event, *, replace: bool) -> dict | None:
+    """Записать предпросмотр и открыть «Эта неделя» в той же области."""
+    user_id = _user_id(event)
+    data = bot.fsm.get_data(user_id)
+    if bot.fsm.get_state(user_id) != STATE_IMPORT_FILES or not _fresh_preview(
+        data
+    ):
+        return _snackbar(SCHEDULE_IMPORT_STALE_TEXT)
+    scope = str(data.get("import_scope") or "personal")
+    slots = list(data["import_draft"]["slots"])
     try:
         await api_client.bulk_save_schedule(
             user_id,
             slots,
             scope=scope,
-            replace=mode == "replace",
+            replace=replace,
             platform="vk",
         )
     except ApiError as error:
         _log_error(error, "bulk_save_schedule")
-        return _snackbar(_api_error_text(error))
+        if error.status_code in (403, 404):
+            _clear_keep_view_context(bot, user_id)
+        # Ошибка сохранения не теряет предпросмотр: можно повторить.
+        return _snackbar(_import_api_error(error))
     except httpx.HTTPError as error:
         _log_error(error, "bulk_save_schedule")
         return _snackbar(SERVICE_UNAVAILABLE_TEXT)
     _clear_keep_view_context(bot, user_id)
+    await _show_schedule(
+        bot, event, view=bots_fmt.SCHEDULE_NAV_THIS_WEEK, scope=scope
+    )
+    return _snackbar(SCHEDULE_IMPORT_SAVED_TOAST)
+
+
+async def _confirm(bot, event, mode: str) -> dict | None:
+    """Старый callback `sched:confirm`: замена теперь только через confirm."""
+    if mode == "replace":
+        return await _start_replace(bot, event)
+    return await _save_import(bot, event, replace=False)
+
+
+async def _start_replace(bot, event) -> dict | None:
+    """«Заменить целиком»: показать подтверждение, ничего не удаляя."""
+    user_id = _user_id(event)
+    data = bot.fsm.get_data(user_id)
+    if bot.fsm.get_state(user_id) != STATE_IMPORT_FILES or not _fresh_preview(
+        data
+    ):
+        return _snackbar(SCHEDULE_IMPORT_STALE_TEXT)
+    if not bool(data.get("import_has_existing")):
+        # В пустой области заменять нечего — сохраняем как обычно.
+        return await _save_import(bot, event, replace=False)
     await _show(
         bot,
         event,
-        SCHEDULE_SAVED_TEMPLATE.format(count=len(slots)),
-        schedule_open_keyboard(),
+        SCHEDULE_IMPORT_REPLACE_CONFIRM_TEXT,
+        schedule_import_replace_keyboard(),
     )
-    return _snackbar(IMPORT_SAVED_TOAST)
+    return None
+
+
+async def _replace_confirm(bot, event) -> dict | None:
+    return await _save_import(bot, event, replace=True)
+
+
+async def _cancel_import(bot, event) -> dict | None:
+    """Отменить импорт и вернуться в `schedule.manage` выбранной области."""
+    user_id = _user_id(event)
+    data = bot.fsm.get_data(user_id)
+    scope = str(data.get("import_scope") or "personal")
+    _clear_keep_view_context(bot, user_id)
+    if scope not in SCOPES:
+        scope = "personal"
+    await _show_manage(bot, event, scope)
+    return _snackbar(SCHEDULE_IMPORT_CANCELLED_TEXT)
+
+
+async def _start_discard(bot, event) -> dict | None:
+    """«Назад»/«Отмена»: на вводе — сразу в manage, в предпросмотре — вопрос."""
+    user_id = _user_id(event)
+    data = bot.fsm.get_data(user_id)
+    if bot.fsm.get_state(user_id) == STATE_IMPORT_FILES and not _fresh_preview(
+        data
+    ):
+        return await _cancel_import(bot, event)
+    if bot.fsm.get_state(user_id) != STATE_IMPORT_FILES or not _fresh_preview(
+        data
+    ):
+        return _snackbar(SCHEDULE_IMPORT_STALE_TEXT)
+    await _show(
+        bot,
+        event,
+        SCHEDULE_IMPORT_DISCARD_CONFIRM_TEXT,
+        schedule_import_discard_keyboard(),
+    )
+    return None
 
 
 async def _collect_file(bot, message) -> bool:
@@ -1398,7 +1589,7 @@ async def _collect_file(bot, message) -> bool:
         if len(files) >= MAX_IMPORT_FILES:
             await bot.send(
                 _peer_id(message),
-                f"К импорту можно приложить не больше {MAX_IMPORT_FILES} файлов.",
+                SCHEDULE_IMPORT_FILES_LIMIT_TEXT.format(limit=MAX_IMPORT_FILES),
             )
             break
         try:
@@ -1424,7 +1615,9 @@ async def _collect_file(bot, message) -> bool:
     await _show_import_prompt(
         bot,
         message,
-        "✅ Файл добавлен." if added == 1 else "✅ Файлы добавлены.",
+        SCHEDULE_IMPORT_FILES_ADDED_TEXT
+        if added == 1
+        else SCHEDULE_IMPORT_FILES_ADDED_MANY_TEXT,
     )
     return True
 
@@ -1600,30 +1793,49 @@ async def handle_callback(bot, callback) -> dict | None:
         )
 
     if command == "sched:imp_start":
-        await _import_scope(
-            bot, callback, str(payload.get("scope") or "group")
+        await _start_import(
+            bot, callback, str(payload.get("scope") or "") or None
         )
         return None
 
     if command == "sched:import":
-        # Старая кнопка «Импорт из файлов»: сначала выбор области.
-        await _start_import(bot, callback)
+        # Старый вход «Импорт»: экран тот же, область — по правам.
+        await _start_import(bot, callback, str(payload.get("scope") or "") or None)
         return None
 
     if command == "sched:import_scope":
-        await _import_scope(bot, callback, str(payload.get("scope") or ""))
-        return None
+        return await _import_scope(
+            bot, callback, str(payload.get("scope") or "")
+        )
 
     if command == "sched:recognize":
         return await _recognize(bot, callback)
 
     if command == "sched:confirm":
-        return await _confirm(bot, callback, str(payload.get("mode") or "append"))
+        return await _confirm(
+            bot, callback, str(payload.get("mode") or "append")
+        )
+
+    if command == "sched:replace":
+        return await _start_replace(bot, callback)
+
+    if command == "sched:replace_ok":
+        return await _replace_confirm(bot, callback)
+
+    if command == "sched:replace_cancel":
+        return await _show_preview(bot, callback)
+
+    if command == "sched:discard":
+        return await _start_discard(bot, callback)
+
+    if command == "sched:discard_ok":
+        return await _cancel_import(bot, callback)
+
+    if command == "sched:discard_cancel":
+        return await _show_preview(bot, callback)
 
     if command == "sched:cancel":
-        _clear_keep_view_context(bot, user_id)
-        await _show(bot, callback, IMPORT_CANCELLED_TEXT, empty_inline_keyboard())
-        return None
+        return await _start_discard(bot, callback)
 
     logger.info("Unknown VK schedule callback: %s", command)
     return None

@@ -85,16 +85,31 @@ from bot.keyboards import (
     schedule_day_fill_preview_keyboard,
     schedule_delete_confirm_keyboard,
     schedule_edit_weekdays_keyboard,
-    schedule_import_cancel_keyboard,
+    schedule_import_discard_confirm_keyboard,
+    schedule_import_input_keyboard,
+    schedule_import_replace_confirm_keyboard,
     schedule_manage_keyboard,
     schedule_mode_keyboard,
-    schedule_open_keyboard,
     schedule_parity_keyboard,
     schedule_scope_choice_keyboard,
     schedule_week_type_keyboard,
 )
 from bot.states import ScheduleStates
-from bot_shared.texts import SCHEDULE_CLEAR_CONFIRM_TEXT
+from bot_shared.texts import (
+    SCHEDULE_CLEAR_CONFIRM_TEXT,
+    SCHEDULE_IMPORT_CANCELLED_TEXT,
+    SCHEDULE_IMPORT_DISCARD_CONFIRM_TEXT,
+    SCHEDULE_IMPORT_EMPTY_TEXT,
+    SCHEDULE_IMPORT_OTHER_MEDIA_TEXT,
+    SCHEDULE_IMPORT_PARSE_ERROR_TEXT,
+    SCHEDULE_IMPORT_PROMPT_TEMPLATE,
+    SCHEDULE_IMPORT_REPLACE_CONFIRM_TEXT,
+    SCHEDULE_IMPORT_SAVED_TOAST,
+    SCHEDULE_IMPORT_SCOPE_LOCKED_TEXT,
+    SCHEDULE_IMPORT_STALE_TEXT,
+    SCHEDULE_SCOPE_GROUP_LABEL,
+    SCHEDULE_SCOPE_PERSONAL_LABEL,
+)
 
 logger = logging.getLogger("miracle.bot.schedule")
 
@@ -161,15 +176,6 @@ SCHEDULE_DOCUMENT_MIME_TYPES = {
     ".png": "image/png",
     ".webp": "image/webp",
 }
-SCHEDULE_IMPORT_PROMPT_TEXT = (
-    "Отправьте расписание одним сообщением:\n"
-    "• фото или скриншот (JPG/PNG)\n"
-    "• таблицу (CSV или XLSX, до 10 МБ)\n"
-    "• или список текстом (например: «Пн: математика, физика»)"
-)
-SCHEDULE_IMPORT_PARSE_ERROR_TEXT = (
-    "Не удалось разобрать файл или текст. Проверьте формат и попробуйте ещё раз."
-)
 SCHEDULE_XLS_FORMAT_TEXT = (
     "Формат .xls не поддерживается. Пересохраните файл в .xlsx или .csv "
     "и отправьте снова."
@@ -188,28 +194,12 @@ SCHEDULE_ALBUM_TOO_MANY_TEXT = (
 # Задержка сбора частей альбома: Telegram присылает их отдельными апдейтами
 # почти одновременно. Константа вынесена, чтобы тесты ставили 0.0.
 ALBUM_COLLECT_DELAY = 0.7
-SCHEDULE_IMPORT_OTHER_MEDIA_TEXT = (
-    "Отправьте фото, таблицу (CSV/XLSX) или текст расписания."
-)
 SCHEDULE_IMPORT_DOWNLOAD_ERROR_TEXT = (
     "Не удалось получить файл. Попробуйте отправить его ещё раз."
-)
-SCHEDULE_IMPORT_EMPTY_TEXT = (
-    "Не удалось найти пары. Попробуйте отправить другое фото/файл "
-    "или написать текстом."
-)
-SCHEDULE_IMPORT_OWNER_ONLY_TEXT = (
-    "Эта операция доступна только владельцу группы."
 )
 SCHEDULE_IMPORT_UNAVAILABLE_TEXT = (
     "Сервис распознавания временно недоступен, попробуйте позже."
 )
-SCHEDULE_IMPORT_STALE_TEXT = (
-    "Это подтверждение устарело, загрузите расписание заново"
-)
-SCHEDULE_SAVED_TEMPLATE = "✅ Расписание сохранено ({count} пар)."
-SCHEDULE_SAVED_TOAST = "Сохранено"
-SCHEDULE_IMPORT_CANCELLED_TEXT = "Загрузка расписания отменена."
 
 # Какую дату показывает каждая вкладка просмотра.
 VIEW_OFFSETS = {
@@ -419,7 +409,7 @@ async def _start_view(
     state: FSMContext,
     view_mode: str,
     scope: str | None = None,
-) -> None:
+) -> bool:
     """Общий вход в просмотр: и для команды, и для колбэка вкладки/области.
 
     `send=True` — отправить новое сообщение (команда `/schedule`), иначе
@@ -448,21 +438,21 @@ async def _start_view(
             await target.answer(_error_text(error))
         else:
             await target.answer(_error_text(error), show_alert=True)
-        return
+        return False
     except (httpx.ConnectError, httpx.TimeoutException) as error:
         logger.warning("Backend unavailable on get_my_group: %s", error)
         if send:
             await target.answer(SERVICE_UNAVAILABLE_TEXT)
         else:
             await target.answer(SERVICE_UNAVAILABLE_TEXT, show_alert=True)
-        return
+        return False
 
     if group is None:
         if send:
             await target.answer(NOT_IN_GROUP_TEXT, reply_markup=onboarding_keyboard())
         else:
             await target.answer(NOT_IN_GROUP_TEXT, show_alert=True)
-        return
+        return False
 
     if scope not in SCOPES:
         scope = _default_scope(group)
@@ -477,7 +467,7 @@ async def _start_view(
             has_personal=_has_personal_schedule(group),
         )
         await _answer(text, keyboard)
-        return
+        return True
 
     try:
         rendered = await _render_view(user_id, group, view_mode, scope)
@@ -487,23 +477,24 @@ async def _start_view(
             await target.answer(_error_text(error))
         else:
             await target.answer(_error_text(error), show_alert=True)
-        return
+        return False
     except (httpx.ConnectError, httpx.TimeoutException) as error:
         logger.warning("Backend unavailable on list_schedule: %s", error)
         if send:
             await target.answer(SERVICE_UNAVAILABLE_TEXT)
         else:
             await target.answer(SERVICE_UNAVAILABLE_TEXT, show_alert=True)
-        return
+        return False
 
     if rendered is None:
         if send:
             await target.answer(NOT_IN_GROUP_TEXT, reply_markup=onboarding_keyboard())
         else:
             await target.answer(NOT_IN_GROUP_TEXT, show_alert=True)
-        return
+        return False
 
     await _answer(*rendered)
+    return True
 
 
 @router.message(Command("schedule"))
@@ -1778,6 +1769,32 @@ async def _current_import_scope(message: Message, state: FSMContext) -> str | No
     return scope
 
 
+def _import_scope_label(scope: str) -> str:
+    """Каноническая подпись области импорта (раздел 6.2)."""
+    return (
+        SCHEDULE_SCOPE_PERSONAL_LABEL
+        if scope == "personal"
+        else SCHEDULE_SCOPE_GROUP_LABEL
+    )
+
+
+def _import_prompt_text(scope: str) -> str:
+    """Текст экрана ввода импорта с явно выбранной областью."""
+    return SCHEDULE_IMPORT_PROMPT_TEMPLATE.format(
+        scope=_import_scope_label(scope)
+    )
+
+
+async def _import_input_markup(
+    state: FSMContext, scope: str
+) -> InlineKeyboardMarkup:
+    """Клавиатура ввода импорта: смена области и отмена."""
+    data = await state.get_data()
+    return schedule_import_input_keyboard(
+        scope, is_owner=bool(data.get("import_is_owner"))
+    )
+
+
 async def _parse_import_source(
     message: Message,
     state: FSMContext,
@@ -1813,19 +1830,18 @@ async def _parse_import_source(
                 error.detail,
             )
             await message.answer(
-                text,
-                reply_markup=schedule_import_cancel_keyboard(),
+                text, reply_markup=await _import_input_markup(state, scope)
             )
             return
         if error.status_code == 413:
             await message.answer(
                 SCHEDULE_FILE_TOO_LARGE_TEXT,
-                reply_markup=schedule_import_cancel_keyboard(),
+                reply_markup=await _import_input_markup(state, scope),
             )
             return
         if error.status_code == 403:
             await _clear_keep_view_context(state)
-            await message.answer(SCHEDULE_IMPORT_OWNER_ONLY_TEXT)
+            await message.answer(OWNER_ONLY_TEXT)
             return
         if error.status_code == 404:
             await _clear_keep_view_context(state)
@@ -1846,7 +1862,7 @@ async def _parse_import_source(
         # Ничего не распознано — остаёмся в ожидании другого ввода.
         await message.answer(
             SCHEDULE_IMPORT_EMPTY_TEXT,
-            reply_markup=schedule_import_cancel_keyboard(),
+            reply_markup=await _import_input_markup(state, scope),
         )
         return
 
@@ -1881,6 +1897,8 @@ async def _parse_import_source(
     await state.update_data(
         import_scope=scope,
         import_slots=slots,
+        import_draft=draft,
+        import_has_existing=has_existing,
         import_draft_message_id=sent.message_id,
     )
 
@@ -1917,9 +1935,67 @@ async def handle_import_start(callback: CallbackQuery, state: FSMContext) -> Non
         return
 
     await state.set_state(ScheduleStates.waiting_for_import)
-    await state.update_data(import_scope=scope)
+    await state.update_data(
+        import_scope=scope,
+        import_is_owner=bool(group.get("is_owner")),
+    )
     await _edit_message(
-        callback, SCHEDULE_IMPORT_PROMPT_TEXT, schedule_import_cancel_keyboard()
+        callback,
+        _import_prompt_text(scope),
+        schedule_import_input_keyboard(
+            scope, is_owner=bool(group.get("is_owner"))
+        ),
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("sched_imp:scope:"))
+async def handle_import_scope(callback: CallbackQuery, state: FSMContext) -> None:
+    """Сменить область на экране ввода: незавершённый ввод сбрасывается."""
+    scope = callback.data.split(":", 2)[2]
+    if scope not in SCOPES:
+        await callback.answer(GENERIC_ERROR_TEXT, show_alert=True)
+        return
+
+    if await state.get_state() != ScheduleStates.waiting_for_import.state:
+        # На этапе предпросмотра область уже зафиксирована.
+        await callback.answer(SCHEDULE_IMPORT_SCOPE_LOCKED_TEXT, show_alert=True)
+        return
+
+    try:
+        group = await _load_group(callback.from_user.id)
+    except ApiError as error:
+        _log_api_error(error, "get_my_group")
+        await callback.answer(_error_text(error), show_alert=True)
+        return
+    except (httpx.ConnectError, httpx.TimeoutException) as error:
+        logger.warning("Backend unavailable on get_my_group: %s", error)
+        await callback.answer(SERVICE_UNAVAILABLE_TEXT, show_alert=True)
+        return
+
+    if group is None:
+        await _clear_keep_view_context(state)
+        await callback.answer(NOT_IN_GROUP_TEXT, show_alert=True)
+        return
+    is_owner = bool(group.get("is_owner"))
+    if scope == "group" and not is_owner:
+        await callback.answer(OWNER_ONLY_TEXT, show_alert=True)
+        return
+
+    # Смена области отбрасывает незавершённый альбом и накопленные данные.
+    _reset_album_buffers()
+    await state.update_data(
+        import_scope=scope,
+        import_is_owner=is_owner,
+        import_slots=None,
+        import_draft=None,
+        import_has_existing=None,
+        import_draft_message_id=None,
+    )
+    await _edit_message(
+        callback,
+        _import_prompt_text(scope),
+        schedule_import_input_keyboard(scope, is_owner=is_owner),
     )
     await callback.answer()
 
@@ -1932,16 +2008,16 @@ async def handle_import_start(callback: CallbackQuery, state: FSMContext) -> Non
 )
 async def handle_import_text(message: Message, state: FSMContext) -> None:
     """Импорт из текста: список пар в свободной форме."""
+    scope = await _current_import_scope(message, state)
+    if scope is None:
+        return
+
     text = (message.text or "").strip()
     if not text:
         await message.answer(
-            SCHEDULE_IMPORT_PROMPT_TEXT,
-            reply_markup=schedule_import_cancel_keyboard(),
+            _import_prompt_text(scope),
+            reply_markup=await _import_input_markup(state, scope),
         )
-        return
-
-    scope = await _current_import_scope(message, state)
-    if scope is None:
         return
 
     await _parse_import_source(message, state, scope, {"raw_text": text})
@@ -2068,7 +2144,7 @@ async def _parse_import_album(
     if len(parts) > MAX_SCHEDULE_ALBUM_FILES:
         await message.answer(
             SCHEDULE_ALBUM_TOO_MANY_TEXT,
-            reply_markup=schedule_import_cancel_keyboard(),
+            reply_markup=await _import_input_markup(state, scope),
         )
         return
 
@@ -2080,14 +2156,14 @@ async def _parse_import_album(
             # частично значило бы сохранить расписание неполным.
             await message.answer(
                 SCHEDULE_UNSUPPORTED_FORMAT_TEXT,
-                reply_markup=schedule_import_cancel_keyboard(),
+                reply_markup=await _import_input_markup(state, scope),
             )
             return
         file_size = candidate.get("file_size")
         if file_size is not None and file_size > MAX_SCHEDULE_FILE_BYTES:
             await message.answer(
                 SCHEDULE_FILE_TOO_LARGE_TEXT,
-                reply_markup=schedule_import_cancel_keyboard(),
+                reply_markup=await _import_input_markup(state, scope),
             )
             return
         candidates.append(candidate)
@@ -2102,7 +2178,7 @@ async def _parse_import_album(
             )
             await message.answer(
                 SCHEDULE_IMPORT_DOWNLOAD_ERROR_TEXT,
-                reply_markup=schedule_import_cancel_keyboard(),
+                reply_markup=await _import_input_markup(state, scope),
             )
             return
         files.append(
@@ -2145,7 +2221,7 @@ async def handle_import_file(message: Message, state: FSMContext) -> None:
         # .pdf/.docx и прочее: состояние не сбрасываем, ждём другой файл.
         await message.answer(
             SCHEDULE_UNSUPPORTED_FORMAT_TEXT,
-            reply_markup=schedule_import_cancel_keyboard(),
+            reply_markup=await _import_input_markup(state, scope),
         )
         return
 
@@ -2153,7 +2229,7 @@ async def handle_import_file(message: Message, state: FSMContext) -> None:
     if file_size is not None and file_size > MAX_SCHEDULE_FILE_BYTES:
         await message.answer(
             SCHEDULE_FILE_TOO_LARGE_TEXT,
-            reply_markup=schedule_import_cancel_keyboard(),
+            reply_markup=await _import_input_markup(state, scope),
         )
         return
 
@@ -2165,7 +2241,7 @@ async def handle_import_file(message: Message, state: FSMContext) -> None:
         )
         await message.answer(
             SCHEDULE_IMPORT_DOWNLOAD_ERROR_TEXT,
-            reply_markup=schedule_import_cancel_keyboard(),
+            reply_markup=await _import_input_markup(state, scope),
         )
         return
 
@@ -2186,32 +2262,64 @@ async def handle_import_file(message: Message, state: FSMContext) -> None:
     StateFilter(ScheduleStates.waiting_for_import),
     ~F.text,
 )
-async def handle_import_other_media(message: Message) -> None:
+async def handle_import_other_media(
+    message: Message, state: FSMContext
+) -> None:
     """Стикер, голосовое и прочее: просим фото, таблицу или текст."""
+    scope = await _current_import_scope(message, state)
+    if scope is None:
+        return
     await message.answer(
         SCHEDULE_IMPORT_OTHER_MEDIA_TEXT,
-        reply_markup=schedule_import_cancel_keyboard(),
+        reply_markup=await _import_input_markup(state, scope),
     )
 
 
-@router.callback_query(F.data.startswith("sched_imp:save:"))
-async def handle_import_save(callback: CallbackQuery, state: FSMContext) -> None:
-    """Сохранить предпросмотр: дополнить расписание или заменить целиком."""
-    parts = callback.data.split(":")
-    if len(parts) != 3 or parts[2] not in ("append", "replace"):
-        await callback.answer(GENERIC_ERROR_TEXT, show_alert=True)
-        return
-    mode = parts[2]
-
+async def _fresh_import_data(
+    callback: CallbackQuery, state: FSMContext
+) -> dict | None:
+    """Данные актуального предпросмотра; None — кнопки устарели."""
     data = await state.get_data()
-    current_state = await state.get_state()
-    slots = data.get("import_slots") or []
+    current = await state.get_state()
     if (
-        current_state != ScheduleStates.confirming_import.state
-        or not slots
+        current != ScheduleStates.confirming_import.state
+        or not data.get("import_draft")
+        or not (data.get("import_slots") or [])
         or callback.message is None
         or callback.message.message_id != data.get("import_draft_message_id")
     ):
+        return None
+    return data
+
+
+async def _render_import_preview(
+    callback: CallbackQuery, state: FSMContext
+) -> None:
+    """Вернуться из подтверждения к предпросмотру без потери черновика."""
+    data = await _fresh_import_data(callback, state)
+    if data is None:
+        await callback.answer(SCHEDULE_IMPORT_STALE_TEXT, show_alert=True)
+        return
+    scope = data.get("import_scope")
+    if scope not in SCOPES:
+        await _clear_keep_view_context(state)
+        await callback.answer(MISSING_SCOPE_TEXT, show_alert=True)
+        return
+    text, keyboard = format_schedule_draft(
+        data["import_draft"],
+        scope=scope,
+        has_existing=bool(data.get("import_has_existing")),
+    )
+    await _edit_message(callback, text, keyboard)
+    await callback.answer()
+
+
+async def _save_import(
+    callback: CallbackQuery, state: FSMContext, *, replace: bool
+) -> None:
+    """Записать предпросмотр и открыть «Эта неделя» в той же области."""
+    data = await _fresh_import_data(callback, state)
+    if data is None:
         # Кнопки старого предпросмотра: состояние уже другое или это не то
         # сообщение. Сохранять по ним нельзя — иначе подтвердится чужой набор.
         await callback.answer(SCHEDULE_IMPORT_STALE_TEXT, show_alert=True)
@@ -2222,18 +2330,23 @@ async def handle_import_save(callback: CallbackQuery, state: FSMContext) -> None
         await _clear_keep_view_context(state)
         await callback.answer(MISSING_SCOPE_TEXT, show_alert=True)
         return
+    slots = data["import_slots"]
 
     try:
         await api_client.bulk_save_schedule(
             callback.from_user.id,
             slots,
             scope=scope,
-            replace=(mode == "replace"),
+            replace=replace,
         )
     except ApiError as error:
         if error.status_code == 403:
             await _clear_keep_view_context(state)
             await callback.answer(OWNER_ONLY_TEXT, show_alert=True)
+            return
+        if error.status_code == 404:
+            await _clear_keep_view_context(state)
+            await callback.answer(NOT_IN_GROUP_TEXT, show_alert=True)
             return
         _log_api_error(error, "bulk_save_schedule")
         # Состояние не сбрасываем: кнопку можно нажать повторно.
@@ -2245,20 +2358,109 @@ async def handle_import_save(callback: CallbackQuery, state: FSMContext) -> None
         return
 
     await _clear_keep_view_context(state)
-    await callback.answer(SCHEDULE_SAVED_TOAST)
+    rendered = await _start_view(
+        send=False,
+        target=callback,
+        state=state,
+        view_mode=SCHEDULE_NAV_THIS_WEEK,
+        scope=scope,
+    )
+    if rendered:
+        await callback.answer(SCHEDULE_IMPORT_SAVED_TOAST)
+
+
+@router.callback_query(F.data == "sched_imp:save:append")
+async def handle_import_append(callback: CallbackQuery, state: FSMContext) -> None:
+    """«Дополнить»: добавить распознанное к существующим парам."""
+    await _save_import(callback, state, replace=False)
+
+
+@router.callback_query(F.data == "sched_imp:save:replace")
+@router.callback_query(F.data == "sched_imp:replace")
+async def handle_import_replace(callback: CallbackQuery, state: FSMContext) -> None:
+    """«Заменить целиком»: сначала подтверждение, потом запись."""
+    data = await _fresh_import_data(callback, state)
+    if data is None:
+        await callback.answer(SCHEDULE_IMPORT_STALE_TEXT, show_alert=True)
+        return
+    if not bool(data.get("import_has_existing")):
+        # В пустой области заменять нечего — сохраняем как обычно.
+        await _save_import(callback, state, replace=False)
+        return
     await _edit_message(
         callback,
-        SCHEDULE_SAVED_TEMPLATE.format(count=len(slots)),
-        schedule_open_keyboard(),
+        SCHEDULE_IMPORT_REPLACE_CONFIRM_TEXT,
+        schedule_import_replace_confirm_keyboard(),
     )
+    await callback.answer()
+
+
+@router.callback_query(F.data == "sched_imp:replace:ok")
+async def handle_import_replace_confirm(
+    callback: CallbackQuery, state: FSMContext
+) -> None:
+    """«Да, заменить» — единственный путь к замене расписания целиком."""
+    await _save_import(callback, state, replace=True)
+
+
+@router.callback_query(F.data == "sched_imp:replace:cancel")
+async def handle_import_replace_cancel(
+    callback: CallbackQuery, state: FSMContext
+) -> None:
+    """«Отмена» в подтверждении замены — назад в предпросмотр."""
+    await _render_import_preview(callback, state)
+
+
+async def _cancel_import(callback: CallbackQuery, state: FSMContext) -> None:
+    """Отменить импорт и вернуться в `schedule.manage` выбранной области."""
+    data = await state.get_data()
+    scope = data.get("import_scope")
+    _reset_album_buffers()
+    await _clear_keep_view_context(state)
+    if scope not in SCOPES:
+        scope = "personal"
+    await _render_manage(
+        callback, scope, toast=SCHEDULE_IMPORT_CANCELLED_TEXT
+    )
+
+
+@router.callback_query(F.data == "sched_imp:discard")
+async def handle_import_discard(callback: CallbackQuery, state: FSMContext) -> None:
+    """«Назад»/«Отмена» с экрана ввода или предпросмотра."""
+    current = await state.get_state()
+    if current == ScheduleStates.waiting_for_import.state:
+        # На экране ввода отбрасывать нечего: сразу в manage.
+        await _cancel_import(callback, state)
+        return
+    data = await _fresh_import_data(callback, state)
+    if data is None:
+        await callback.answer(SCHEDULE_IMPORT_STALE_TEXT, show_alert=True)
+        return
+    await _edit_message(
+        callback,
+        SCHEDULE_IMPORT_DISCARD_CONFIRM_TEXT,
+        schedule_import_discard_confirm_keyboard(),
+    )
+    await callback.answer()
 
 
 @router.callback_query(F.data == "sched_imp:cancel")
 async def handle_import_cancel(callback: CallbackQuery, state: FSMContext) -> None:
-    """Отменить импорт и убрать клавиатуру."""
-    _reset_album_buffers()
-    await _clear_keep_view_context(state)
-    await callback.message.edit_text(
-        SCHEDULE_IMPORT_CANCELLED_TEXT, reply_markup=empty_keyboard()
-    )
-    await callback.answer()
+    """Старый callback «Отмена»: ведёт туда же, что «Назад» из импорта."""
+    await handle_import_discard(callback, state)
+
+
+@router.callback_query(F.data == "sched_imp:discard:ok")
+async def handle_import_discard_confirm(
+    callback: CallbackQuery, state: FSMContext
+) -> None:
+    """«Да, отбросить»: черновик удаляется, возвращаемся в manage."""
+    await _cancel_import(callback, state)
+
+
+@router.callback_query(F.data == "sched_imp:discard:cancel")
+async def handle_import_discard_cancel(
+    callback: CallbackQuery, state: FSMContext
+) -> None:
+    """«Отмена» в подтверждении отбрасывания — назад в предпросмотр."""
+    await _render_import_preview(callback, state)

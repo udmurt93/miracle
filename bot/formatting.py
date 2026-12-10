@@ -365,8 +365,9 @@ SCHEDULE_ENABLE_WEEKLY_CALLBACK = "sched_mode:weekly"
 
 # Импорт расписания (Шаг 14.3б): предпросмотр распознанных слотов и кнопка
 # возврата к расписанию после сохранения.
-SCHEDULE_IMPORT_HEADER_GROUP = "📋 <b>Распознанное расписание</b> (для группы)"
-SCHEDULE_IMPORT_HEADER_PERSONAL = "📋 <b>Распознанное расписание</b> (для себя)"
+SCHEDULE_IMPORT_HEADER = "📥 <b>Распознанное расписание</b>"
+SCHEDULE_IMPORT_SCOPE_LINE_TEMPLATE = "Область импорта: {scope}"
+SCHEDULE_IMPORT_COUNT_TEMPLATE = "Распознано пар: {count}"
 # Двухнедельный импорт разделяется на два блока, а не смешивается с метками
 # (чёт)/(нечёт) у каждого предмета.
 SCHEDULE_IMPORT_ODD_HEADER = "📆 <b>Нечётная неделя</b>"
@@ -2120,6 +2121,7 @@ def format_schedule_draft(
     предмет — как в просмотре расписания. «✨» отмечает новые предметы.
     `has_existing` управляет набором кнопок: в непустой области предлагаем
     «Дополнить» или «Заменить целиком», в пустой — одну кнопку сохранения.
+    Область импорта и число распознанных пар видны в самом предпросмотре.
 
     Если в черновике есть `odd`/`even`-слоты, предпросмотр делится на блоки
     «Нечётная неделя» и «Чётная неделя» (каждый — `every` + своя чётность),
@@ -2132,10 +2134,17 @@ def format_schedule_draft(
 
     slots = list(draft.get("slots") or [])
     new_subjects = list(draft.get("new_subjects") or [])
-    header = (
-        SCHEDULE_IMPORT_HEADER_PERSONAL
+    scope_label = (
+        SCHEDULE_SCOPE_PERSONAL_LABEL
         if scope == "personal"
-        else SCHEDULE_IMPORT_HEADER_GROUP
+        else SCHEDULE_SCOPE_GROUP_LABEL
+    )
+    header = "\n".join(
+        (
+            SCHEDULE_IMPORT_HEADER,
+            SCHEDULE_IMPORT_SCOPE_LINE_TEMPLATE.format(scope=scope_label),
+            SCHEDULE_IMPORT_COUNT_TEMPLATE.format(count=len(slots)),
+        )
     )
     split_by_parity = _has_parity_split(slots)
 

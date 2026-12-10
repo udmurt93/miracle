@@ -703,7 +703,10 @@ async def test_vk_schedule_view_and_multi_file_import(session_factory, monkeypat
             VK_USER, scope="group", platform="vk"
         )
         assert any(entry["subject"] == "Химия" for entry in entries)
-        assert "Расписание сохранено" in vk.edits[-1]["text"]
+        # После сохранения открывается «Эта неделя» в той же области (6.6).
+        assert "Эта неделя" in vk.edits[-1]["text"]
+        assert "Химия" in vk.edits[-1]["text"]
+        assert vk.answers[-1]["event_data"]["text"] == "Сохранено"
 
 
 @pytest.mark.anyio

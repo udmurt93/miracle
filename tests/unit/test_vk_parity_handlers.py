@@ -212,13 +212,17 @@ async def test_schedule_import_collects_file_text_and_saves(
     calls, state = schedule_backend
 
     await dispatch_callback(fake_bot, callback("sched:import"))
+    # Экран импорта сразу показывает область и кнопки ввода (6.5).
+    assert fake_bot.fsm.get_state(USER) == schedule_module.STATE_IMPORT_FILES
+    payloads = [
+        json.loads(button["action"]["payload"])
+        for row in fake_bot.edits[-1]["keyboard"]["buttons"]
+        for button in row
+    ]
     assert any(
-        payload.get("scope") in ("group", "personal")
-        for payload in [
-            json.loads(button["action"]["payload"])
-            for row in fake_bot.edits[-1]["keyboard"]["buttons"]
-            for button in row
-        ]
+        payload.get("command") == "sched:import_scope"
+        and payload.get("scope") in ("group", "personal")
+        for payload in payloads
     )
 
     await dispatch_callback(
@@ -257,11 +261,14 @@ async def test_schedule_import_collects_file_text_and_saves(
     assert kwargs["files"] and kwargs["raw_text"] == "Понедельник: физика"
     assert "Химия" in fake_bot.edits[-1]["text"]
 
-    result = await dispatch_callback(
-        fake_bot, callback("sched:confirm", {"mode": "replace"})
-    )
+    result = await dispatch_callback(fake_bot, callback("sched:replace"))
+
+    assert result is None
+    assert "Заменить расписание целиком?" in fake_bot.edits[-1]["text"]
+    result = await dispatch_callback(fake_bot, callback("sched:replace_ok"))
 
     assert result["type"] == "show_snackbar"
+    assert result["text"] == "Сохранено"
     assert calls["bulk_save_schedule"][-1] == (
         USER,
         state["draft"]["slots"],
@@ -269,6 +276,8 @@ async def test_schedule_import_collects_file_text_and_saves(
         True,
         "vk",
     )
+    # После сохранения открывается «Эта неделя» в той же области (6.6).
+    assert "Эта неделя" in fake_bot.edits[-1]["text"]
     assert fake_bot.fsm.get_state(USER) is None
 
 
@@ -293,8 +302,273 @@ async def test_non_owner_cannot_import_group_schedule(fake_bot, schedule_backend
         fake_bot, callback("sched:import_scope", {"scope": "group"})
     )
 
+    assert "только владельцу" in fake_bot.edits[-1]["text"]
+    # Участник остаётся в личной области: общая ему недоступна (6.2).
+    assert fake_bot.fsm.get_data(USER)["import_scope"] == "personal"
+
+
+async def _vk_preview(fake_bot) -> None:
+    """Дойти до предпросмотра импорта: вход + текст (распознаётся сразу)."""
+    await dispatch_callback(fake_bot, callback("sched:import"))
+    await dispatch_message(fake_bot, message("Понедельник: химия"))
+
+
+@pytest.mark.anyio
+async def test_schedule_import_scope_switch_resets_input(
+    fake_bot, schedule_backend
+):
+    """Смена области на вводе сбрасывает накопленное и перерисовывает экран."""
+    _, state = schedule_backend
+
+    await dispatch_callback(fake_bot, callback("sched:import"))
+    assert fake_bot.fsm.get_data(USER)["import_scope"] == "group"
+    await dispatch_callback(
+        fake_bot, callback("sched:import_scope", {"scope": "personal"})
+    )
+
+    data = fake_bot.fsm.get_data(USER)
+    assert data["import_scope"] == "personal"
+    assert data["import_files"] == []
+    assert data["import_text"] is None
+    assert data["import_draft"] is None
+    assert fake_bot.fsm.get_state(USER) == schedule_module.STATE_IMPORT_FILES
+    text = fake_bot.edits[-1]["text"]
+    assert "Область импорта: 👤 Личное" in text
+    assert "sched:import_scope" in _commands(fake_bot.edits[-1]["keyboard"])
+
+
+@pytest.mark.anyio
+async def test_schedule_import_scope_locked_on_preview(
+    fake_bot, schedule_backend
+):
+    await _vk_preview(fake_bot)
+    assert fake_bot.fsm.get_data(USER)["import_draft"]
+
+    result = await dispatch_callback(
+        fake_bot, callback("sched:import_scope", {"scope": "personal"})
+    )
+
+    assert result == {
+        "type": "show_snackbar",
+        "text": "Область импорта уже выбрана. Завершите импорт или отмените его.",
+    }
+    assert fake_bot.fsm.get_data(USER)["import_scope"] == "group"
+
+
+@pytest.mark.anyio
+async def test_schedule_import_scope_keyboard_owner_and_member(
+    fake_bot, schedule_backend
+):
+    _, state = schedule_backend
+    await dispatch_callback(fake_bot, callback("sched:import"))
+    owner_payloads = [
+        json.loads(button["action"]["payload"])
+        for row in fake_bot.edits[-1]["keyboard"]["buttons"]
+        for button in row
+        if json.loads(button["action"]["payload"]).get("command")
+        == "sched:import_scope"
+    ]
+    assert [p["scope"] for p in owner_payloads] == ["group", "personal"]
+
+    state["status"] = {**STATUS, "is_owner": False}
+    await dispatch_callback(fake_bot, callback("sched:import"))
+    member_payloads = [
+        json.loads(button["action"]["payload"])
+        for row in fake_bot.edits[-1]["keyboard"]["buttons"]
+        for button in row
+        if json.loads(button["action"]["payload"]).get("command")
+        == "sched:import_scope"
+    ]
+    assert [p["scope"] for p in member_payloads] == ["personal"]
+
+
+@pytest.mark.anyio
+async def test_schedule_import_back_and_cancel_ask_to_discard(
+    fake_bot, schedule_backend
+):
+    calls, _ = schedule_backend
+    await _vk_preview(fake_bot)
+
+    # «Назад» с предпросмотра спрашивает, отбросить ли распознанное.
+    result = await dispatch_callback(fake_bot, callback("sched:discard"))
+    assert result is None
+    assert fake_bot.edits[-1]["text"] == "Отбросить распознанное расписание?"
+    assert _commands(fake_bot.edits[-1]["keyboard"]) == [
+        "sched:discard_ok",
+        "sched:discard_cancel",
+    ]
+
+    # «Отмена» возвращает к тому же предпросмотру.
+    await dispatch_callback(fake_bot, callback("sched:discard_cancel"))
+    assert "Распознанное расписание" in fake_bot.edits[-1]["text"]
+    assert calls["bulk_save_schedule"] == []
+
+    # «Да, отбросить» удаляет черновик и возвращает в manage.
+    await dispatch_callback(fake_bot, callback("sched:discard"))
+    result = await dispatch_callback(fake_bot, callback("sched:discard_ok"))
+    assert result == {"type": "show_snackbar", "text": "Импорт отменён."}
     assert fake_bot.fsm.get_state(USER) is None
-    assert "только владелец" in fake_bot.edits[-1]["text"]
+    assert "Общее расписание" in fake_bot.edits[-1]["text"]
+    assert calls["bulk_save_schedule"] == []
+
+
+@pytest.mark.anyio
+async def test_schedule_import_replace_needs_confirmation(
+    fake_bot, schedule_backend
+):
+    calls, state = schedule_backend
+    await _vk_preview(fake_bot)
+
+    result = await dispatch_callback(fake_bot, callback("sched:replace"))
+    assert result is None
+    assert fake_bot.edits[-1]["text"] == (
+        "Заменить расписание целиком? Текущие пары будут удалены."
+    )
+    assert _commands(fake_bot.edits[-1]["keyboard"]) == [
+        "sched:replace_ok",
+        "sched:replace_cancel",
+    ]
+    assert calls["bulk_save_schedule"] == []
+
+    await dispatch_callback(fake_bot, callback("sched:replace_cancel"))
+    assert "Распознанное расписание" in fake_bot.edits[-1]["text"]
+    assert calls["bulk_save_schedule"] == []
+
+    await dispatch_callback(fake_bot, callback("sched:replace"))
+    result = await dispatch_callback(fake_bot, callback("sched:replace_ok"))
+    assert result == {"type": "show_snackbar", "text": "Сохранено"}
+    assert calls["bulk_save_schedule"][-1][3] is True
+    assert "Эта неделя" in fake_bot.edits[-1]["text"]
+
+
+@pytest.mark.anyio
+async def test_schedule_import_append_saves_and_opens_this_week(
+    fake_bot, schedule_backend
+):
+    calls, state = schedule_backend
+    await _vk_preview(fake_bot)
+
+    result = await dispatch_callback(fake_bot, callback("sched:confirm"))
+
+    assert result == {"type": "show_snackbar", "text": "Сохранено"}
+    user_id, slots, scope, replace, platform = calls["bulk_save_schedule"][-1]
+    assert (user_id, scope, replace, platform) == (USER, "group", False, "vk")
+    assert slots == state["draft"]["slots"]
+    assert calls["list_schedule"][-1] == (USER, "group", "vk")
+    assert "Эта неделя" in fake_bot.edits[-1]["text"]
+
+
+@pytest.mark.anyio
+async def test_schedule_import_save_error_keeps_preview_retryable(
+    fake_bot, schedule_backend, monkeypatch
+):
+    """Ошибка сохранения не теряет предпросмотр и не пишет частично."""
+    calls, state = schedule_backend
+    await _vk_preview(fake_bot)
+
+    async def failing_save(user_id, slots, **kwargs):
+        calls["bulk_save_schedule"].append((user_id, slots, "group", False, "vk"))
+        raise api_client.ApiError(500, "boom")
+
+    monkeypatch.setattr(api_client, "bulk_save_schedule", failing_save)
+
+    result = await dispatch_callback(fake_bot, callback("sched:confirm"))
+
+    assert result == {
+        "type": "show_snackbar",
+        "text": "Сервис временно недоступен, попробуйте через минуту.",
+    }
+    assert len(calls["bulk_save_schedule"]) == 1
+    assert fake_bot.fsm.get_state(USER) == schedule_module.STATE_IMPORT_FILES
+    assert fake_bot.fsm.get_data(USER)["import_draft"]["slots"]
+
+
+@pytest.mark.anyio
+async def test_schedule_import_stale_preview_does_not_save(
+    fake_bot, schedule_backend
+):
+    calls, _ = schedule_backend
+
+    # Кнопки предпросмотра без черновика в FSM — устаревшее сообщение.
+    result = await dispatch_callback(fake_bot, callback("sched:confirm"))
+    assert result == {
+        "type": "show_snackbar",
+        "text": "Этот предпросмотр устарел. Загрузите заново.",
+    }
+    assert calls["bulk_save_schedule"] == []
+
+    result = await dispatch_callback(fake_bot, callback("sched:replace"))
+    assert result == {
+        "type": "show_snackbar",
+        "text": "Этот предпросмотр устарел. Загрузите заново.",
+    }
+    assert calls["bulk_save_schedule"] == []
+
+
+@pytest.mark.anyio
+async def test_schedule_import_parse_error_writes_nothing(
+    fake_bot, schedule_backend, monkeypatch
+):
+    """Ошибка распознавания не пишет частично и не теряет ввод."""
+    calls, state = schedule_backend
+    await dispatch_callback(fake_bot, callback("sched:import"))
+    await dispatch_message(
+        fake_bot,
+        message(
+            raw={
+                "attachments": [
+                    {
+                        "type": "photo",
+                        "photo": {
+                            "sizes": [
+                                {
+                                    "url": "https://vk/p1",
+                                    "width": 800,
+                                    "height": 600,
+                                }
+                            ]
+                        },
+                    }
+                ]
+            }
+        ),
+    )
+    assert fake_bot.fsm.get_data(USER)["import_files"]
+
+    async def failing_draft(*args, **kwargs):
+        calls["draft_schedule"].append((args, kwargs))
+        raise api_client.ApiError(400, "bad file")
+
+    monkeypatch.setattr(api_client, "draft_schedule", failing_draft)
+
+    result = await dispatch_callback(fake_bot, callback("sched:recognize"))
+
+    assert result == {
+        "type": "show_snackbar",
+        "text": (
+            "Не удалось разобрать файл или текст. "
+            "Проверьте формат и попробуйте ещё раз."
+        ),
+    }
+    assert calls["bulk_save_schedule"] == []
+    data = fake_bot.fsm.get_data(USER)
+    assert data["import_draft"] is None
+    assert data["import_files"]
+    assert fake_bot.fsm.get_state(USER) == schedule_module.STATE_IMPORT_FILES
+
+
+@pytest.mark.anyio
+async def test_schedule_import_empty_draft_saves_nothing(
+    fake_bot, schedule_backend
+):
+    calls, state = schedule_backend
+    state["draft"] = {"slots": [], "new_subjects": []}
+
+    await _vk_preview(fake_bot)
+
+    assert fake_bot.fsm.get_data(USER)["import_draft"] is None
+    assert "Не удалось найти пары" in fake_bot.sent[-1]["text"]
+    assert calls["bulk_save_schedule"] == []
 
 
 @pytest.mark.anyio
