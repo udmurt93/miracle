@@ -783,23 +783,10 @@ async def handle_edit_scope(callback: CallbackQuery, state: FSMContext) -> None:
     await callback.answer()
 
 
-@router.callback_query(F.data.startswith("sched_eday:"))
-async def handle_edit_day(callback: CallbackQuery, state: FSMContext) -> None:
-    """Показать экран правки выбранного дня."""
-    parts = callback.data.split(":")
-    if len(parts) != 3:
-        await callback.answer(GENERIC_ERROR_TEXT, show_alert=True)
-        return
-    _, scope, raw_weekday = parts
-    try:
-        weekday = int(raw_weekday)
-    except ValueError:
-        await callback.answer(GENERIC_ERROR_TEXT, show_alert=True)
-        return
-    if scope not in SCOPES or not 0 <= weekday < len(WEEKDAY_NAMES):
-        await callback.answer(GENERIC_ERROR_TEXT, show_alert=True)
-        return
-
+async def _show_day_edit_screen(
+    callback: CallbackQuery, state: FSMContext, scope: str, weekday: int
+) -> None:
+    """Перечитать область и показать экран правки дня."""
     await _clear_keep_view_context(state)
     try:
         group = await _load_group(callback.from_user.id)
@@ -842,6 +829,43 @@ async def handle_edit_day(callback: CallbackQuery, state: FSMContext) -> None:
     )
     await _edit_message(callback, text, keyboard)
     await callback.answer()
+
+
+def _parse_day_callback(data: str) -> tuple[str, int] | None:
+    """Разобрать `<prefix>:<scope>:<weekday>`; None — битые данные."""
+    parts = data.split(":")
+    if len(parts) != 3:
+        return None
+    _, scope, raw_weekday = parts
+    try:
+        weekday = int(raw_weekday)
+    except ValueError:
+        return None
+    if scope not in SCOPES or not 0 <= weekday < len(WEEKDAY_NAMES):
+        return None
+    return scope, weekday
+
+
+@router.callback_query(F.data.startswith("sched_eday:"))
+async def handle_edit_day(callback: CallbackQuery, state: FSMContext) -> None:
+    """Показать экран правки выбранного дня."""
+    parsed = _parse_day_callback(callback.data)
+    if parsed is None:
+        await callback.answer(GENERIC_ERROR_TEXT, show_alert=True)
+        return
+    scope, weekday = parsed
+    await _show_day_edit_screen(callback, state, scope, weekday)
+
+
+@router.callback_query(F.data.startswith("sched_del_cancel:"))
+async def handle_delete_cancel(callback: CallbackQuery, state: FSMContext) -> None:
+    """«❌ Отмена» в подтверждении удаления пары — назад в тот же день."""
+    parsed = _parse_day_callback(callback.data)
+    if parsed is None:
+        await callback.answer(GENERIC_ERROR_TEXT, show_alert=True)
+        return
+    scope, weekday = parsed
+    await _show_day_edit_screen(callback, state, scope, weekday)
 
 
 @router.callback_query(F.data.startswith("sched_del:"))

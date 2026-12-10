@@ -1352,7 +1352,7 @@ def schedule_delete_confirm_keyboard(
             [
                 callback_button(
                     BTN_CANCEL,
-                    "sched:eday",
+                    "sched:del_cancel",
                     scope=scope,
                     weekday=weekday,
                     page=page,

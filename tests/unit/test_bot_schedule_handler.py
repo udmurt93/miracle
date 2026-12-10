@@ -853,7 +853,7 @@ async def test_delete_entry_redraws_day_edit_and_answers(
     assert "Удалить пару «Физика»?" in confirm["text"]
     assert _buttons(confirm["reply_markup"]) == [
         "sched_del_ok:group:4:2",
-        "sched_eday:group:2",
+        "sched_del_cancel:group:2",
     ]
 
     await feed_callback(dp, bot, "sched_del_ok:group:4:2", 1001)

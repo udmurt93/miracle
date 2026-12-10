@@ -999,7 +999,7 @@ async def test_schedule_delete_entry_identical(tg, vk, backend):
     assert tg_screen.actions == vk_screen.actions
     assert {
         ActionID.SCHEDULE_DELETE_CONFIRM,
-        ActionID.SCHEDULE_EDIT_DAY_OPEN,
+        ActionID.SCHEDULE_DELETE_CANCEL,
     } <= vk_screen.actions
 
     backend.entries = [dict(entry) for entry in before]
@@ -1132,13 +1132,14 @@ async def test_schedule_delete_cancel_identical(tg, vk, backend):
     await tg.callback(f"sched_del:group:1:{WEEKDAY}")
     await vk.callback("sched:del", scope="group", weekday=WEEKDAY, id=1)
 
-    tg_screen = _last(await tg.callback(f"sched_eday:group:{WEEKDAY}"))
+    tg_screen = _last(await tg.callback(f"sched_del_cancel:group:{WEEKDAY}"))
     vk_screen = _last(
-        await vk.callback("sched:eday", scope="group", weekday=WEEKDAY)
+        await vk.callback("sched:del_cancel", scope="group", weekday=WEEKDAY)
     )
 
     assert tg_screen.lines == vk_screen.lines
     assert tg_screen.actions == vk_screen.actions
+    assert ActionID.SCHEDULE_DELETE_CANCEL not in vk_screen.actions
     assert {
         ActionID.SCHEDULE_DELETE_START,
         ActionID.SCHEDULE_ADD_START,
@@ -1525,6 +1526,21 @@ async def test_api_error_text_identical(tg, vk, backend):
 
     assert tg_screen.plain.strip() == vk_screen.plain.strip()
     assert "сервис временно недоступен" in tg_screen.plain.casefold()
+
+
+@pytest.mark.anyio
+async def test_schedule_5xx_is_service_text_not_group_or_llm(tg, vk, backend):
+    """5xx на просмотре расписания не выдаётся за «нет группы» или сбой LLM."""
+    backend.fail("list_schedule", 503)
+
+    tg_screen = _last(await tg.message("/schedule"))
+    vk_screen = _last(await vk.message("/schedule"))
+
+    assert tg_screen.plain.strip() == vk_screen.plain.strip()
+    plain = tg_screen.plain.casefold()
+    assert "сервис временно недоступен" in plain
+    assert "не в группе" not in plain
+    assert "распознавания" not in plain
 
 
 # --- 10. Приём ДЗ свободным текстом ------------------------------------------

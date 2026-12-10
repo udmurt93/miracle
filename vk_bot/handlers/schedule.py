@@ -165,8 +165,9 @@ def _api_error_text(error: ApiError) -> str:
         return "Не удалось разобрать расписание. Проверьте файл или текст."
     if error.status_code == 413:
         return "Файл слишком большой: максимум 10 МБ."
-    if error.status_code in (502, 503):
-        return IMPORT_UNAVAILABLE_TEXT
+    # 5xx и сеть — всегда «сервис недоступен». Текст про распознавание
+    # показываем только в самом импорте (`_fallback_single_subject`), иначе
+    # ошибка list_schedule выглядела бы как сбой LLM.
     if error.status_code >= 500:
         return SERVICE_UNAVAILABLE_TEXT
     return GENERIC_ERROR_TEXT
@@ -1714,6 +1715,16 @@ async def handle_callback(bot, callback) -> dict | None:
             str(payload.get("scope") or ""),
             payload.get("weekday"),
             payload.get("id"),
+            payload.get("page") or 0,
+        )
+
+    if command == "sched:del_cancel":
+        # «Отмена» в подтверждении удаления возвращает в тот же день.
+        return await _handle_eday(
+            bot,
+            callback,
+            str(payload.get("scope") or ""),
+            payload.get("weekday"),
             payload.get("page") or 0,
         )
 

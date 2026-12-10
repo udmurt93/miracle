@@ -190,6 +190,7 @@ SCREENS: dict[str, ScreenSpec] = {
                 ActionID.SCHEDULE_DAY_FILL,
                 ActionID.SCHEDULE_DAY_FILL_CONFIRM,
                 ActionID.SCHEDULE_DELETE_START,
+                ActionID.SCHEDULE_DELETE_CANCEL,
             ),
             empty="Занятия не проводятся.",
             error="Не удалось сохранить изменение, день перечитан.",

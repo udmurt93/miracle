@@ -773,7 +773,7 @@ def schedule_delete_confirm_keyboard(
             [
                 InlineKeyboardButton(
                     text=BTN_CANCEL,
-                    callback_data=f"sched_eday:{scope}:{weekday}",
+                    callback_data=f"sched_del_cancel:{scope}:{weekday}",
                 )
             ],
         ]

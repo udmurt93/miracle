@@ -1,13 +1,14 @@
 # Контракт паритета Telegram-бота и VK-бота
 
-Статус: Шаг 29.2 (общий слой `bot_shared`). Источник целевого UX —
+Статус: Шаг 29.9 (финальный UX-аудит фазы 29). Источник целевого UX —
 [`docs/BOT_UX.md`](BOT_UX.md): экраны, действия, подписи и переходы
 описывает он. Этот документ — только про паритет сценариев: как один и тот
 же сценарий измеряется на стенде `tests/parity/`.
 
-Эталон — Telegram-бот (`bot/`). VK-бот (`vk_bot/`) обязан
-повторять его пользовательские сценарии; различия допустимы только там, где
-их диктует транспорт VK.
+Оба бота — равноправные реализации контракта. Telegram не является
+эталоном: `bot/` и `vk_bot/` обязаны давать одинаковый логический экран,
+различия допустимы только там, где их диктует транспорт (раздел
+«Разрешённые различия»).
 
 Документ и стенд `tests/parity/` — единый измеримый контракт: сценарий
 считается паритетным, когда один и тот же сценарий, прогнанный через оба
@@ -33,16 +34,16 @@
 | `buttons` | подписи кнопок в порядке показа                                |
 | `actions` | логические действия, извлечённые из кнопок                     |
 
-`actions` — не callback-имена, а смысл кнопки: `homework.toggle`,
-`homework.files`, `homework.edit`, `homework.delete`, `homework.archive`,
-`homework.sort`, `homework.open` (platform-only карточка VK), `homework.back`,
-`homework.draft.confirm`,
-`homework.draft.clarify`, `homework.draft.cancel`,
-`homework.draft.duplicate_skip`, `homework.draft.scope`, `menu:<подпись>`
-для кнопок нижнего меню, `app:open` для кнопки Mini App, `group.qr`,
-`group.settings`, `group.leave`, `notifications.open`, `members.permission`
-и `members.policy` для групповых экранов. Поэтому `toggle:<id>`
-в TG и `{"command":"hw:toggle"}` в VK — одно действие, а разные подписи
+`actions` — не callback-имена, а смысл кнопки из каталога
+`bot_shared/actions.py`: `homework.open`, `homework.card.back`,
+`homework.toggle`, `homework.files`, `homework.edit.start`,
+`homework.delete.start`, `homework.archive.toggle`, `homework.sort.toggle`,
+`homework.add.preview.*`, `homework.edit.preview.*`,
+`schedule.delete.cancel`, `group.members.open`, `group.qr`,
+`group.settings.open`, `group.leave.start`, `notifications.toggle.enabled`,
+`members.permission`, `members.policy`, `menu:<подпись>` для кнопок нижнего
+меню, `app.open` для кнопки Mini App. Поэтому `toggle:<id>` в TG и
+`{"command":"hw:toggle"}` в VK — одно действие, а разные подписи
 (`📎 Файлы (1)` / `📎 Вложения (1/5)`) сводятся по префиксу иконки.
 
 Сравнение в тестах идёт по трём уровням:
@@ -71,14 +72,15 @@
 | 7 | Расписание: 4 вкладки (сегодня/завтра/эта/следующая), пары дня и недели | `schedule.py` `/schedule`, `sched_view:*` | `schedule.py` `handle_schedule`, `sched:view` | `test_schedule_*` |
 | 11 | Расписание: настройка области, копия/сброс личного, режим и чётность недели, правка/удаление/заполнение дня, импорт | `schedule.py` `sched_cfg`, `sched_manage`, `sched_imp:*` | `schedule.py` `sched:cfg*`, `sched:copy/clear/edit/eday/del/add/mode/parity/imp_start/confirm` | `test_schedule_manage_*`, `test_schedule_copy_*`, `test_schedule_day_edit_*`, `test_schedule_*lesson*`, `test_schedule_biweekly_*`, `test_schedule_import_*` |
 | 8 | Поиск по заданиям | `homework.py` `/search` | `homework.py` `handle_search` | `test_search_*` |
-| 9 | Ошибка API (5xx) на списке ДЗ и типизированные тексты ошибок | `homework.py` `_handle_api_error`, `notifications.py` `_error_text` | `homework.py` `_api_error_text`, `notifications.py` `_api_error_text` | `test_api_error_*`, `test_notifications_*_error_*` |
+| 9 | Ошибка API (5xx) на списке ДЗ и расписании, типизированные тексты ошибок | `homework.py` `_handle_api_error`, `schedule.py` `_error_text`, `notifications.py` `_error_text` | `homework.py` `_api_error_text`, `schedule.py` `_api_error_text`, `notifications.py` `_api_error_text` | `test_api_error_*`, `test_schedule_5xx_*`, `test_notifications_*_error_*` |
 | 10 | Приём ДЗ свободным текстом: предпросмотр, дубликат, уточнение, подтверждение, отмена и вложение | `homework.py` `handle_homework_text`, `_start_draft`, `_confirm_draft` | `homework.py` `handle_free_text`, `_start_draft`, `_handle_draft_callback` | `test_free_text_*` |
 | 12 | Уведомления: экран настроек, переключатели, дни, время (пресеты и ручной ввод), часовой пояс и ошибки | `notifications.py` | `notifications.py` | `test_notification*`, `test_*_toggle_*`, `test_time*`, `test_timezone*` |
+| 13 | Онбординг без группы: `/start`, создание с confirm, вход по коду, ошибки и старые callback'и | `start.py` | `start.py` | `test_start_without_group_*`, `test_create_*`, `test_invalid_invite_*`, `test_old_onboarding_*` |
 
 Шаг 28.6 закрыл уведомления и типизированные ошибки: VK повторяет экран
 настроек, переключатели, дни, время (пресеты и ручной ввод), часовой пояс и
-тексты ошибок TG. Вне стенда остаётся онбординг без группы (создать группу /
-войти по коду) — platform-only сценарий, паритетом не измеряется.
+тексты ошибок TG. Онбординг без группы закрыт в 29.8 и измеряется
+`tests/parity/test_parity_onboarding.py`.
 
 Шаг 28.7 — финальный аудит: стенд зелёный, `xfail`/`skip` нет, реестр
 расхождений пуст. Проверено, что в VK нет команд `/today`, `/import`, `/add`,
@@ -91,7 +93,9 @@ stale-текстов про «следующее обновление».
 
 
 Правка и удаление ДЗ закрыты в Шаге 28.4: VK показывает те же тексты меню
-правки и подтверждения удаления, что TG.
+правки и подтверждения удаления, что TG. Шаг 29.4 сделал карточку ДЗ общей:
+в обоих ботах она открывается из списка и поиска, а действия над заданием
+живут в карточке, не в строке списка.
 
 Расписание закрыто в Шаге 28.5: VK повторяет все сценарии TG — четыре
 вкладки, настройку общей/личной области, добавление, удаление и заполнение
@@ -109,10 +113,9 @@ stale-текстов про «следующее обновление».
 3. **Пагинация**: в VK списки (ДЗ, расписание, участники) разбиты на страницы,
    в TG показываются целиком/с «Показаны первые N». По той же причине часовые
    пояса в VK разбиты на две страницы, а в TG — одним экраном.
-4. **Карточка ДЗ в VK** (`homework.open`): отдельный экран с фактами задания и
-   действиями «отметить / файлы / изменить / удалить». В TG отдельной карточки
-   нет — те же действия доступны из списка и меню правки. Это platform-only
-   дополнение VK; действия и тексты меню правки/удаления совпадают с TG.
+4. **Карточка ДЗ** (`homework.card`): общая для обоих ботов. Список и
+   результаты поиска ведут в карточку; действия «отметить / файлы / изменить /
+   удалить» находятся в ней, а не в строке списка.
 5. **Кнопка приложения**: TG — inline web_app при `WEBAPP_URL`, VK —
    `open_app` при `VK_APP_ID`.
 6. **Нижнее меню**: TG — reply-клавиатура, VK — обычная клавиатура/кнопки.
@@ -132,6 +135,13 @@ stale-текстов про «следующее обновление».
 
 Известных расхождений нет: реестр пуст, тесты паритета зелёные без
 `xfail(strict=True)`.
+
+Шаг 29.9 закрыл последние UX-расхождения: `schedule.delete.cancel` стал
+отдельным действием каталога, а VK на общий 5xx `list_schedule` снова
+показывает «Сервис временно недоступен», а не текст сбоя распознавания.
+Остаточные gaps (выход владельца без передачи, «день не учебный», часть
+дублированных текстов) описаны в `BOT_UX.md` §15.2 и не меняют сценарии
+стенда.
 
 Шаг 28.8 удалил VK-only ручной визард добавления ДЗ (`add:start`): добавление
 возможно только свободным текстом → черновик → предпросмотр → подтверждение,
