@@ -39,6 +39,12 @@ export const settings = (size = 22) => svg(
   size,
 );
 
+export const sun = (size = 22) => svg(
+  '<circle cx="12" cy="12" r="4"/>' +
+  '<path d="M12 2.5v2M12 19.5v2M2.5 12h2M19.5 12h2M5.3 5.3l1.4 1.4M17.3 17.3l1.4 1.4M5.3 18.7l1.4-1.4M17.3 6.7l1.4-1.4"/>',
+  size,
+);
+
 export const plus = (size = 22) => svg('<path d="M12 5v14M5 12h14"/>', size);
 
 export const check = (size = 22) => svg('<path d="m4.5 12.5 5 5 10-11"/>', size);
@@ -51,6 +57,12 @@ export const clock = (size = 22) => svg(
 export const archive = (size = 22) => svg(
   '<rect x="3.5" y="4" width="17" height="5" rx="1.5"/>' +
   '<path d="M5 9v9.5A1.5 1.5 0 0 0 6.5 20h11a1.5 1.5 0 0 0 1.5-1.5V9M10 13h4"/>',
+  size,
+);
+
+export const book = (size = 22) => svg(
+  '<path d="M12 6.5C10.4 5 8.3 4.5 4.5 4.5v13c3.8 0 5.9.5 7.5 2 1.6-1.5 3.7-2 7.5-2v-13c-3.8 0-5.9.5-7.5 2Z"/>' +
+  '<path d="M12 6.5v13"/>',
   size,
 );
 

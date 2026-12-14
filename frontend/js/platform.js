@@ -12,6 +12,11 @@ const VK_WAIT_MS = 1500;
 const VK_PROFILE_TIMEOUT_MS = 1500;
 const POLL_MS = 50;
 
+// Текущая схема VK: приходит из VKWebAppGetConfig и VKWebAppUpdateConfig.
+// null означает «ещё не знаем» — тогда работает системная prefers-color-scheme.
+let vkColorScheme = null;
+const colorSchemeListeners = new Set();
+
 export const PLATFORM_TELEGRAM = 'telegram';
 export const PLATFORM_VK = 'vk';
 export const PLATFORM_DEV = 'dev';
@@ -294,6 +299,7 @@ export function setupVkViewport() {
         return;
       }
       applyVkInsets(detail.data?.insets);
+      updateVkColorScheme(detail.data);
     });
   } catch {
     // Старые версии bridge могут не поддерживать subscribe.
@@ -310,6 +316,9 @@ export async function initVk() {
   }
   setupVkViewport();
   await vkSend('VKWebAppInit', {}, VK_PROFILE_TIMEOUT_MS);
+  // Конфиг содержит appearance текущей темы VK. Метод необязателен:
+  // без него тему подхватит событие VKWebAppUpdateConfig.
+  updateVkColorScheme(await vkSend('VKWebAppGetConfig', {}, VK_PROFILE_TIMEOUT_MS));
   await vkSend(
     'VKWebAppSetViewSettings',
     { status_bar_style: 'dark', action_bar_color: '#ffffff' },
@@ -332,13 +341,68 @@ export function getLocalTimezoneOffsetMinutes() {
 }
 
 export function getColorScheme() {
-  const scheme = telegram()?.colorScheme;
-  if (scheme === 'dark' || scheme === 'light') {
-    return scheme;
+  // В VK Telegram-схема не должна перебивать тему ВКонтакте: SDK Telegram
+  // может присутствовать на странице и отдавать значение по умолчанию.
+  if (isVk()) {
+    if (vkColorScheme === 'dark' || vkColorScheme === 'light') {
+      return vkColorScheme;
+    }
+  } else {
+    const scheme = telegram()?.colorScheme;
+    if (scheme === 'dark' || scheme === 'light') {
+      return scheme;
+    }
   }
   return window.matchMedia?.('(prefers-color-scheme: dark)').matches
     ? 'dark'
     : 'light';
+}
+
+/** Подписка на смену схемы Telegram/VK/браузера. Возвращает отписку. */
+export function onColorSchemeChange(callback) {
+  if (typeof callback !== 'function') {
+    return () => {};
+  }
+  colorSchemeListeners.add(callback);
+  return () => colorSchemeListeners.delete(callback);
+}
+
+function notifyColorSchemeChange() {
+  for (const callback of colorSchemeListeners) {
+    try {
+      callback();
+    } catch {
+      // Ошибка одного подписчика не должна ломать остальные.
+    }
+  }
+}
+
+/**
+ * Схема из VK-конфига. Актуальное поле — `appearance`; устаревшие клиенты
+ * присылают `scheme` строкой (`bright_light`, `space_gray`, `vkcom_dark`).
+ */
+function normalizeVkScheme(config) {
+  if (!config || typeof config !== 'object') {
+    return null;
+  }
+  const appearance = String(config.appearance || '').toLowerCase();
+  if (appearance === 'dark' || appearance === 'light') {
+    return appearance;
+  }
+  const scheme = String(config.scheme || '').toLowerCase();
+  if (!scheme) {
+    return null;
+  }
+  return scheme.includes('dark') || scheme === 'space_gray' ? 'dark' : 'light';
+}
+
+function updateVkColorScheme(config) {
+  const scheme = normalizeVkScheme(config);
+  if (!scheme || scheme === vkColorScheme) {
+    return;
+  }
+  vkColorScheme = scheme;
+  notifyColorSchemeChange();
 }
 
 /** Тактильный отклик: типы selection | impact | success | error | warning. */

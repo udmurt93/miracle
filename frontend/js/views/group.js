@@ -14,6 +14,7 @@ import * as icons from '../icons.js';
 import { copyText, haptic, inviteLinkFor } from '../platform.js';
 import { el, icon, initials } from '../ui.js';
 import * as notificationsView from './notifications.js';
+import * as settingsView from './settings.js';
 
 const POLICY_SHORT = {
   owner_only: 'только владелец',
@@ -455,21 +456,39 @@ function renderGroupMain(container, ctx, group, members) {
         icon(icons.users(17)),
         el('span', { text: `Кто ведёт ДЗ группы: ${policy}` }),
       ),
-      // Переход в настройки уведомлений доступен ЛЮБОМУ участнику,
-      // включая владельца: это личные настройки, а не группы.
+      // Личные настройки участника: уведомления и оформление. Держим их
+      // одной карточкой, чтобы они не конкурировали с «Настройками группы».
       el(
-        'button',
-        {
-          class: 'group-nav-item',
-          type: 'button',
-          onClick: () => {
-            ctx.state.groupScreen = 'notifications';
-            renderGroup(container, ctx);
+        'div',
+        { class: 'group-nav' },
+        el(
+          'button',
+          {
+            class: 'group-nav-item',
+            type: 'button',
+            onClick: () => {
+              ctx.state.groupScreen = 'notifications';
+              renderGroup(container, ctx);
+            },
           },
-        },
-        el('span', { class: 'group-nav-icon', html: icons.bell(19) }),
-        el('span', { class: 'group-nav-label', text: 'Уведомления' }),
-        el('span', { class: 'group-nav-chevron', html: icons.chevron(18) }),
+          el('span', { class: 'group-nav-icon', html: icons.bell(20) }),
+          el('span', { class: 'group-nav-label', text: 'Уведомления' }),
+          el('span', { class: 'group-nav-chevron', html: icons.chevron(16) }),
+        ),
+        el(
+          'button',
+          {
+            class: 'group-nav-item',
+            type: 'button',
+            onClick: () => {
+              ctx.state.groupScreen = 'preferences';
+              renderGroup(container, ctx);
+            },
+          },
+          el('span', { class: 'group-nav-icon', html: icons.sun(20) }),
+          el('span', { class: 'group-nav-label', text: 'Оформление' }),
+          el('span', { class: 'group-nav-chevron', html: icons.chevron(16) }),
+        ),
       ),
       el(
         'section',
@@ -766,6 +785,11 @@ export async function renderGroup(container, ctx) {
 
   if (ctx.state.groupScreen === 'notifications') {
     await notificationsView.renderNotifications(container, ctx);
+    return;
+  }
+
+  if (ctx.state.groupScreen === 'preferences') {
+    settingsView.renderSettings(container, ctx);
     return;
   }
 

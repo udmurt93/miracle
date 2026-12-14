@@ -700,3 +700,89 @@ def test_views_use_authoritative_completed_flag(client, webapp_env) -> None:
     assert modal.status_code == 200
     assert "typeof current.completed === 'boolean'" in modal.text
     assert "completed: result.completed," in modal.text
+
+
+# --- Шаг 32: тема Mini App и поиск с заданиями по умолчанию ---
+
+
+def test_theme_setting_is_wired(client, webapp_env) -> None:
+    """Личная тема: Системная / Светлая / Тёмная с сохранением выбора."""
+    theme = client.get("/app/js/theme.js")
+    assert theme.status_code == 200
+    text = theme.text
+    for marker in (
+        "miracle.theme",
+        "THEME_SYSTEM",
+        "THEME_LIGHT",
+        "THEME_DARK",
+        "getThemePreference",
+        "setThemePreference",
+        "resolveTheme",
+        "initTheme",
+        "data-theme",
+    ):
+        assert marker in text
+
+    settings = client.get("/app/js/views/settings.js")
+    assert settings.status_code == 200
+    assert "renderSettings" in settings.text
+    assert "getThemePreference" in settings.text
+    assert "setThemePreference" in settings.text
+    assert "Тема" in settings.text
+
+    group = client.get("/app/js/views/group.js")
+    assert group.status_code == 200
+    assert "settingsView" in group.text
+    assert "Настройки" in group.text
+    assert "groupScreen = 'preferences'" in group.text
+
+    app = client.get("/app/js/app.js")
+    assert app.status_code == 200
+    assert "initTheme" in app.text
+    assert "theme.js" in app.text
+
+
+def test_theme_follows_telegram_vk_and_browser(client, webapp_env) -> None:
+    """«Системная» тема учитывает Telegram, VK и prefers-color-scheme."""
+    platform = client.get("/app/js/platform.js")
+    assert platform.status_code == 200
+    text = platform.text
+
+    assert "export function getColorScheme(" in text
+    assert "export function onColorSchemeChange(" in text
+    assert "VKWebAppGetConfig" in text
+    assert "VKWebAppUpdateConfig" in text
+    assert "appearance" in text
+    assert "normalizeVkScheme" in text
+    assert "space_gray" in text
+    assert "prefers-color-scheme: dark" in text
+
+    tokens = client.get("/app/css/tokens.css")
+    assert tokens.status_code == 200
+    assert ':root[data-theme="dark"]' in tokens.text
+
+    # Ранняя тема до загрузки модулей — без мигания светлой темой.
+    html = client.get("/app").text
+    assert "localStorage.getItem('miracle.theme')" in html
+
+
+def test_search_shows_homework_before_typing(client, webapp_env) -> None:
+    """Пустой запрос показывает задания, ввод — фильтрует результаты."""
+    view = client.get("/app/js/views/search.js")
+    assert view.status_code == 200
+    text = view.text
+
+    # Задания по умолчанию и поиск по вводу.
+    assert "listHomework({ sortBy: 'deadline' })" in text
+    assert "searchHomework(needle)" in text
+    assert "loadDefault" in text
+    assert "runSearch" in text
+
+    # Заглушка «начните вводить» больше не перекрывает список.
+    assert "search-hint" not in text
+    assert "Найдите задание по предмету или описанию" not in text
+
+    # Пустые состояния различают «нет данных» и «нет совпадений».
+    assert "Заданий пока нет" in text
+    assert "Ничего не найдено" in text
+    assert "Расписание пока пустое" in text

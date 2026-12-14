@@ -8,6 +8,7 @@ import * as api from './api.js';
 import * as icons from './icons.js';
 import * as platform from './platform.js';
 import { el, icon } from './ui.js';
+import { applyTheme, initTheme } from './theme.js';
 import * as addSheet from './views/add_sheet.js';
 import * as groupView from './views/group.js';
 import * as homeView from './views/home.js';
@@ -116,15 +117,6 @@ function showTabbar(visible) {
   // На под-экранах (архив, настройки группы, уведомления) нижняя навигация
   // не показывается, поэтому нижний отступ страницы тоже уменьшается.
   screen.classList.toggle('screen--no-tabbar', !visible);
-}
-
-function applyTheme() {
-  const scheme = platform.getColorScheme();
-  document.documentElement.dataset.theme = scheme;
-  const meta = document.querySelector('meta[name="theme-color"]');
-  if (meta) {
-    meta.setAttribute('content', scheme === 'dark' ? '#121214' : '#F7F7F8');
-  }
 }
 
 function loadingScreen() {
@@ -313,18 +305,6 @@ const ctx = {
   openAddSheet: () => addSheet.openAddSheet(ctx),
 };
 
-function registerPlatformEvents() {
-  const tg = window.Telegram?.WebApp;
-  if (!tg?.onEvent) {
-    return;
-  }
-  try {
-    tg.onEvent('themeChanged', applyTheme);
-  } catch {
-    // Старые клиенты могут не поддерживать событие.
-  }
-}
-
 async function main() {
   applyTheme();
   await platform.waitForPlatform();
@@ -332,7 +312,7 @@ async function main() {
   platform.expand();
   // VK Bridge необязателен: инициализация мягкая и не блокирует вход.
   await platform.initVk();
-  registerPlatformEvents();
+  initTheme();
   applyTheme();
   await bootstrap();
 }

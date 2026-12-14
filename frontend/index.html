@@ -9,6 +9,20 @@
   <meta name="theme-color" content="#F7F7F8">
   <meta name="color-scheme" content="light dark">
   <title>Miracle — трекер домашних заданий</title>
+  <script>
+    // Ранняя тема: ручной выбор из настроек, чтобы не мигать светлой темой
+    // до загрузки ES-модуля. Ключ совпадает с frontend/js/theme.js.
+    (function () {
+      try {
+        var theme = localStorage.getItem('miracle.theme');
+        if (theme === 'light' || theme === 'dark') {
+          document.documentElement.dataset.theme = theme;
+        }
+      } catch (e) {
+        // Запрет localStorage не должен ломать запуск.
+      }
+    })();
+  </script>
   <link rel="stylesheet" href="/app/css/tokens.css">
   <link rel="stylesheet" href="/app/css/styles.css">
 </head>
