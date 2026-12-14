@@ -252,6 +252,22 @@ async def test_download_bytes_returns_content():
 
 
 @pytest.mark.anyio
+async def test_download_bytes_follows_vk_document_redirect():
+    """Документы VK отдают 302 на psv4; без follow_redirects это ошибка."""
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url == "https://vk.com/doc1_2":
+            return httpx.Response(
+                302, headers={"location": "https://cdn.vk.test/file.txt"}
+            )
+        assert request.url == "https://cdn.vk.test/file.txt"
+        return httpx.Response(200, content=b"hello")
+
+    api = _api(handler)
+    assert await api.download_bytes("https://vk.com/doc1_2") == b"hello"
+
+
+@pytest.mark.anyio
 async def test_http_get_raises_on_error_payload():
     api = _api(
         lambda request: httpx.Response(

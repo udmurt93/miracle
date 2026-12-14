@@ -310,8 +310,14 @@ class VkApi:
         return f"doc{document['owner_id']}_{document['id']}"
 
     async def download_bytes(self, url: str) -> bytes:
-        """Скачать файл по URL (вложения сообщений, Шаг 27.4)."""
-        response = await self._client.get(url)
+        """Скачать файл по URL (вложения сообщений, Шаг 27.4).
+
+        VK отдаёт документы ссылкой `vk.com/doc...`, которая отвечает 302 на
+        `psv4.userapi.com`, поэтому редиректы обязательно разворачиваем: без
+        этого `raise_for_status()` считает 3xx ошибкой, и бот показывает
+        «сервис недоступен» вместо файла. Фото лежат на CDN без редиректа.
+        """
+        response = await self._client.get(url, follow_redirects=True)
         response.raise_for_status()
         return response.content
 
