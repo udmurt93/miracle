@@ -12,7 +12,7 @@
 получать напоминания не реже, чем раньше.
 
 Revision ID: 4d7c1a9e2b60
-Revises: 9f1a2b3c4d5e
+Revises: e8b2c4d6a901
 Create Date: 2026-12-14 10:00:00.000000
 
 """
@@ -23,8 +23,11 @@ import sqlalchemy as sa
 
 
 # revision identifiers, used by Alembic.
+# ВАЖНО: миграция работает с notification_settings, которая создаётся в
+# c5f2a8e13d47, поэтому она продолжает актуальную ветку e8b2c4d6a901, а не
+# общий предок 9f1a2b3c4d5e (иначе Alembic получил бы два head).
 revision: str = '4d7c1a9e2b60'
-down_revision: Union[str, Sequence[str], None] = '9f1a2b3c4d5e'
+down_revision: Union[str, Sequence[str], None] = 'e8b2c4d6a901'
 branch_labels: Union[str, Sequence[str], None] = None
 depends_on: Union[str, Sequence[str], None] = None
 
@@ -94,17 +97,18 @@ def downgrade() -> None:
 
     table = sa.table(
         'notification_settings',
+        sa.column('user_id', sa.Integer()),
         sa.column('days_before', sa.String(length=50)),
         sa.column('lead_days', sa.Integer()),
     )
     bind = op.get_bind()
     rows = bind.execute(
-        sa.select(table.c.lead_days)
+        sa.select(table.c.user_id, table.c.lead_days)
     ).all()
-    for (lead_days,) in rows:
-        op.execute(
+    for user_id, lead_days in rows:
+        bind.execute(
             table.update()
-            .where(table.c.lead_days == lead_days)
+            .where(table.c.user_id == user_id)
             .values(days_before=str(lead_days))
         )
 
