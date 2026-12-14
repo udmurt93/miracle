@@ -2945,6 +2945,30 @@ async def test_delete_requires_confirmation_then_deletes(
 
 
 @pytest.mark.anyio
+async def test_delete_from_card_with_list_context_deletes(
+    dp, bot, session_fake, editable_api
+) -> None:
+    """Карточка кладёт в callback контекст списка — id должен читаться.
+
+    Регрессия: `split(":", 1)` оставлял в id хвост `:archive:sort:page:source`,
+    и подтверждение удаления падало с ValueError ещё до запроса к бэкенду.
+    """
+    context = "1:subject:2:search"
+    await feed_callback(dp, bot, f"hw_del:7:{context}", 2115, update_id=3)
+
+    confirm = session_fake.edits[-1]
+    assert _buttons(confirm["reply_markup"]) == [
+        f"hw_del_ok:7:{context}",
+        f"hw_del_cancel:7:{context}",
+    ]
+
+    await feed_callback(dp, bot, f"hw_del_ok:7:{context}", 2115, update_id=4)
+
+    assert editable_api["delete"] == [(2115, 7)]
+    assert session_fake.edits[-1]["text"] == EDIT_DELETE_DONE_TEXT
+
+
+@pytest.mark.anyio
 async def test_delete_cancel_returns_to_edit_menu(
     dp, bot, session_fake, editable_api
 ) -> None:

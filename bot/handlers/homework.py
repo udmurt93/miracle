@@ -2558,7 +2558,10 @@ async def handle_edit_cancel(callback: CallbackQuery, state: FSMContext) -> None
 @router.callback_query(F.data.startswith(DELETE_CONFIRM_CALLBACK_PREFIX))
 async def handle_delete_confirm(callback: CallbackQuery, state: FSMContext) -> None:
     """`🗑 Да, удалить` — удалить задание и вернуть актуальный список."""
-    homework_id = int(callback.data.split(":", 1)[1])
+    # В callback из карточки после id идёт контекст списка
+    # (`<id>:<archive>:<sort>:<page>:<source>`), поэтому режем по всем
+    # двоеточиям: `split(":", 1)` оставил бы id вместе с хвостом.
+    homework_id = int(callback.data.split(":")[1])
     item = await _fetch_editable_item(callback, homework_id)
     if item is None:
         return
