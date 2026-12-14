@@ -60,6 +60,7 @@ class FakeBot:
         self.edits: list[dict] = []
         self.menus: list[str] = []
         self.vk_app_id = None
+        self.group_id = None
 
     async def send(self, peer_id, text, keyboard=None, attachment=None):
         self.sent.append(

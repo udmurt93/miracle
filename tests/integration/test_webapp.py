@@ -589,9 +589,12 @@ def test_platform_js_has_vk_detection_bridge_and_copy(client, webapp_env) -> Non
         "VKWebAppCopyText",
         "VKWebAppUpdateConfig",
         "--vk-inset-top",
-        "https://vk.com/app",
     ):
         assert marker in text
+
+    # Приглашение ведёт в VK-бота, а не в диплинк Mini App.
+    assert "export function inviteLinkFor(" in text
+    assert "https://vk.com/app" not in text
 
     # Диплинк #join_CODE и #CODE.
     assert "export function getVkInviteCode(" in text

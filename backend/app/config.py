@@ -65,6 +65,9 @@ class Settings(BaseSettings):
     # ID приложения VK: если задан, `vk_app_id` из launch params обязан
     # совпадать. None — проверка выключена (локальная разработка и тесты).
     vk_app_id: int | None = None
+    # Числовой ID сообщества VK (без минуса): из него собирается ссылка
+    # приглашения в бота — https://vk.com/write-<id>?ref=join_<code>.
+    vk_group_id: int | None = None
     # Секрет JWT. Если не задан, используется SHA-256 от токена бота: отдельная
     # настройка нужна, чтобы можно было менять её независимо от токена.
     auth_secret: str | None = None
@@ -109,10 +112,10 @@ class Settings(BaseSettings):
         """`DATABASE_URL` из окружения всегда приходит в диалекте проекта."""
         return normalize_database_url(value)
 
-    @field_validator("vk_app_id", mode="before")
+    @field_validator("vk_app_id", "vk_group_id", mode="before")
     @classmethod
-    def _empty_vk_app_id_to_none(cls, value):
-        """Пустой `VK_APP_ID=` в .env — это «не задан», а не ошибка int."""
+    def _empty_vk_id_to_none(cls, value):
+        """Пустые `VK_APP_ID=`/`VK_GROUP_ID=` — «не задан», а не ошибка int."""
         if isinstance(value, str) and not value.strip():
             return None
         return value

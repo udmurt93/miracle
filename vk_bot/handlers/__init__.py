@@ -36,6 +36,11 @@ _UNEXPECTED_MEDIA_TEXT = (
 
 
 async def dispatch_message(bot, message) -> None:
+    # Ссылка-приглашение `vk.com/write-...?ref=join_<code>`: вступаем сразу,
+    # не дожидаясь команды. Если юзер уже в группе, обрабатываем как обычно.
+    if await start.handle_invite_ref(bot, message):
+        return
+
     text = (message.text or "").strip()
     command = message.payload.get("command") if message.payload else None
 

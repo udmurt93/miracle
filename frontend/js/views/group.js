@@ -240,7 +240,7 @@ async function openQrModal(ctx, group) {
     el('div', { class: 'qr-code', text: group.invite_code || '' }),
     el('div', {
       class: 'qr-link',
-      text: inviteLinkFor(group.invite_code, group.invite_link),
+      text: inviteLinkFor(group.invite_code, group.invite_link, group.vk_invite_link),
     }),
     error,
   );
@@ -314,7 +314,7 @@ function confirmLeave(ctx) {
 function renderGroupMain(container, ctx, group, members) {
   const isOwner = Boolean(group.is_owner);
   const policy = POLICY_SHORT[group.posting_policy] || 'только владелец';
-  const inviteLink = inviteLinkFor(group.invite_code, group.invite_link);
+  const inviteLink = inviteLinkFor(group.invite_code, group.invite_link, group.vk_invite_link);
 
   const qrButton = el(
     'button',

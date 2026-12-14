@@ -14,7 +14,7 @@ from backend.app.auth import (
     resolve_user_identity,
 )
 from backend.app.db import get_db
-from backend.app.invites import build_invite_link
+from backend.app.invites import build_invite_link, build_vk_invite_link
 from backend.app.models import Group, User
 from backend.app.routers.auth import normalize_profile_name, normalize_username
 from backend.app.schemas import (
@@ -73,6 +73,7 @@ def _to_group_status(session: Session, user: User, group: Group) -> GroupStatusO
         name=group.name,
         invite_code=group.invite_code,
         invite_link=build_invite_link(group.invite_code),
+        vk_invite_link=build_vk_invite_link(group.invite_code),
         posting_policy=group.posting_policy,
         is_owner=user.id == group.owner_user_id,
         can_post=crud.user_can_post(session, user),

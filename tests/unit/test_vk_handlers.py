@@ -112,12 +112,18 @@ class FakeBot:
         self.menus.append(text)
 
 
-def message(text: str = "", user_id: int = 100, payload: dict | None = None):
+def message(
+    text: str = "",
+    user_id: int = 100,
+    payload: dict | None = None,
+    ref: str = "",
+):
     return VkMessage(
         user_id=user_id,
         peer_id=user_id,
         text=text,
         payload=payload or {},
+        ref=ref,
         message_id=1,
     )
 
@@ -306,6 +312,28 @@ async def test_join_by_command_uses_uppercase_code(fake_bot, backend):
 
     assert calls["join_group"] == [(100, "ABC1234", "vk")]
     assert fake_bot.fsm.get_state(100) is None
+
+
+@pytest.mark.anyio
+async def test_invite_ref_joins_group_without_command(fake_bot, backend):
+    calls, state = backend
+    state["status"] = None
+
+    await dispatch_message(fake_bot, message("Начать", ref="join_abc1234"))
+
+    assert calls["join_group"] == [(100, "ABC1234", "vk")]
+    assert fake_bot.sent[-1]["text"].startswith("Ваша группа")
+    assert fake_bot.menus
+
+
+@pytest.mark.anyio
+async def test_invite_ref_ignored_for_group_member(fake_bot, backend):
+    calls, _ = backend
+
+    await dispatch_message(fake_bot, message("/start", ref="join_ABC1234"))
+
+    assert calls["join_group"] == []
+    assert fake_bot.menus
 
 
 @pytest.mark.anyio
@@ -505,7 +533,7 @@ async def test_group_qr_uploads_png_and_sends_attachment(fake_bot, backend):
     assert len(fake_bot.api.uploads) == 1
     assert fake_bot.api.uploads[0].startswith(b"\x89PNG")
     assert fake_bot.sent[-1]["attachment"] == "photo1_2"
-    assert "https://vk.com/app777#join_ABC1234" in fake_bot.sent[-1]["text"]
+    assert "https://vk.com/write-555?ref=join_ABC1234" in fake_bot.sent[-1]["text"]
 
 
 @pytest.mark.anyio

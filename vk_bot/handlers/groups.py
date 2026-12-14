@@ -76,7 +76,7 @@ async def _send_group_screen(bot, peer_id: int, user_id: int) -> bool:
         )
         return False
     status, members = loaded
-    text = formatting.format_group_card(status, members, bot.vk_app_id)
+    text = formatting.format_group_card(status, members, bot.group_id)
     await bot.send(
         peer_id,
         text,
@@ -100,7 +100,7 @@ async def handle_group_back(bot, callback) -> dict | None:
     status, members = loaded
     await bot.edit(
         callback,
-        formatting.format_group_card(status, members, bot.vk_app_id),
+        formatting.format_group_card(status, members, bot.group_id),
         group_screen_keyboard(bool(status.get("is_owner"))),
     )
     return None
@@ -326,7 +326,7 @@ async def handle_settings_owner_confirm(bot, callback) -> dict | None:
     status, members = loaded
     await bot.edit(
         callback,
-        formatting.format_group_card(status, members, bot.vk_app_id),
+        formatting.format_group_card(status, members, bot.group_id),
         group_screen_keyboard(False),
     )
     return {"type": "show_snackbar", "text": "Владение передано"}
@@ -413,7 +413,7 @@ async def handle_leave_cancel(bot, callback) -> dict | None:
     else:
         await bot.edit(
             callback,
-            formatting.format_group_card(status, members, bot.vk_app_id),
+            formatting.format_group_card(status, members, bot.group_id),
             group_screen_keyboard(bool(status.get("is_owner"))),
         )
     return None
@@ -427,7 +427,7 @@ async def handle_group_qr(bot, callback) -> dict | None:
     if status is None:
         return {"type": "show_snackbar", "text": formatting.NOT_IN_GROUP_TEXT}
 
-    link = formatting.invite_link(status, bot.vk_app_id)
+    link = formatting.invite_link(status, bot.group_id)
     data = link or str(status.get("invite_code") or "")
     if not data:
         return {"type": "show_snackbar", "text": formatting.GENERIC_ERROR_TEXT}
@@ -449,7 +449,7 @@ async def handle_group_qr(bot, callback) -> dict | None:
 
     await bot.send(
         callback.peer_id,
-        formatting.format_qr_caption(status, bot.vk_app_id),
+        formatting.format_qr_caption(status, bot.group_id),
         attachment=attachment,
     )
     return None

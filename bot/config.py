@@ -18,8 +18,8 @@ class Settings(BaseSettings):
     # Версия VK API: фиксируем явно, чтобы обновление на стороне VK не
     # меняло формат событий неожиданно.
     vk_bot_api_version: str = "5.199"
-    # ID VK Mini App: из него собирается кнопка open_app и ссылка
-    # https://vk.com/app<id>#join_<CODE>. Пусто — кнопки/ссылки нет.
+    # ID VK Mini App: из него собирается только кнопка open_app. Пусто —
+    # кнопки нет. Ссылка приглашения собирается из VK_GROUP_ID.
     vk_app_id: int | None = None
     # Базовый URL FastAPI-бэкенда, к которому ходит бот.
     backend_url: str = "http://localhost:8000"

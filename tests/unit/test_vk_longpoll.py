@@ -77,6 +77,7 @@ async def test_step_handles_updates_and_moves_ts():
                             "peer_id": 7,
                             "text": "/start",
                             "payload": json.dumps({"command": "start"}),
+                            "ref": "join_ABC123",
                         }
                     },
                 }
@@ -93,6 +94,7 @@ async def test_step_handles_updates_and_moves_ts():
     assert messages[0].user_id == 7
     assert messages[0].text == "/start"
     assert messages[0].payload == {"command": "start"}
+    assert messages[0].ref == "join_ABC123"
     assert messages[0].message_id == 5
 
 

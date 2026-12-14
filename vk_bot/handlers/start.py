@@ -36,6 +36,9 @@ logger = logging.getLogger("miracle.vk_bot.start")
 
 STATE_INVITE_CODE = "waiting_for_code"
 
+# Префикс ref приглашения: https://vk.com/write-<id>?ref=join_<code>.
+JOIN_PREFIX = "join_"
+
 
 def _error_text(error: Exception) -> str:
     if isinstance(error, ApiError):
@@ -44,7 +47,7 @@ def _error_text(error: Exception) -> str:
 
 
 def _group_status_text(status: dict, bot, prefix: str = "") -> str:
-    return prefix + formatting.format_group_status(status, bot.vk_app_id)
+    return prefix + formatting.format_group_status(status, bot.group_id)
 
 
 async def _show_group(bot, peer_id: int, status: dict) -> None:
@@ -305,12 +308,42 @@ async def handle_join_command(bot, message, raw_args: str) -> None:
     await _join_by_code(bot, message.peer_id, message.user_id, code)
 
 
+def parse_ref_code(ref: str) -> str:
+    """Код из `ref` ссылки приглашения: только формат `join_<code>`."""
+    value = (ref or "").strip()
+    if not value.casefold().startswith(JOIN_PREFIX):
+        return ""
+    return value[len(JOIN_PREFIX) :].strip().upper()
+
+
+async def handle_invite_ref(bot, message) -> bool:
+    """Вступить в группу по `ref` из ссылки `vk.com/write-...?ref=join_<code>`.
+
+    Возвращает True, если сообщение обработано. Юзер уже в группе — False:
+    сообщение (обычно `/start`) идёт по обычному пути. Ошибка бэкенда тоже
+    False, чтобы `/start` показал свой понятный текст, а не молчал.
+    """
+    code = parse_ref_code(getattr(message, "ref", ""))
+    if not code:
+        return False
+    try:
+        current = await _current_group(bot, message.user_id)
+    except (ApiError, httpx.HTTPError) as error:
+        logger.warning("VK invite ref lookup failed: %s", error)
+        return False
+    if current is not None:
+        return False
+    await _join_by_code(bot, message.peer_id, message.user_id, code)
+    return True
+
+
 __all__ = [
     "STATE_INVITE_CODE",
     "handle_cancel",
     "handle_cancel_callback",
     "handle_help",
     "handle_invite_code",
+    "handle_invite_ref",
     "handle_join_command",
     "handle_onboarding_create_cancel",
     "handle_onboarding_create_confirm",
@@ -318,5 +351,6 @@ __all__ = [
     "handle_onboarding_join",
     "handle_onboarding_join_cancel",
     "handle_start",
+    "parse_ref_code",
     "show_current_group_or_onboarding",
 ]

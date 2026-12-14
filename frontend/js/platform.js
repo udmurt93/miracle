@@ -88,15 +88,6 @@ export function getVkUserId() {
   return Number.isFinite(value) && value > 0 ? Math.trunc(value) : null;
 }
 
-export function getVkAppId() {
-  const raw = originalSearchParams().get('vk_app_id');
-  if (!raw) {
-    return null;
-  }
-  const value = Number(raw);
-  return Number.isFinite(value) && value > 0 ? Math.trunc(value) : null;
-}
-
 /**
  * Стартовый код приглашения из VK-диплинка.
  *
@@ -123,17 +114,17 @@ export function getVkInviteCode() {
 /**
  * Ссылка приглашения под текущую платформу.
  *
- * VK с известным app id даёт диплинк `https://vk.com/app<id>#join_<CODE>`;
- * без app id остаётся только код. В Telegram используется ссылка бэкенда.
+ * В VK используется готовая ссылка бэкенда в бота
+ * (`vk.com/write-<id>?ref=join_<CODE>`), а не диплинк Mini App; без неё
+ * остаётся только код. В Telegram — `invite_link` бэкенда.
  */
-export function inviteLinkFor(code, telegramLink = '') {
+export function inviteLinkFor(code, telegramLink = '', vkLink = '') {
   const value = String(code || '').trim();
   if (!value) {
-    return telegramLink || '';
+    return telegramLink || vkLink || '';
   }
   if (isVk()) {
-    const appId = getVkAppId();
-    return appId ? `https://vk.com/app${appId}#join_${value}` : value;
+    return String(vkLink || '').trim() || value;
   }
   return telegramLink || value;
 }

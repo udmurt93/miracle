@@ -137,18 +137,20 @@ def group_name(status: dict) -> str:
     return (status.get("name") or "").strip() or GROUP_NAME_FALLBACK
 
 
-def invite_link(status: dict, vk_app_id: int | None) -> str:
-    """VK-ссылка приглашения, иначе — ссылка из ответа бэкенда."""
-    return vk_invite_link(vk_app_id, status.get("invite_code", "")) or (
-        status.get("invite_link") or ""
-    ).strip()
+def invite_link(status: dict, vk_group_id: int | None = None) -> str:
+    """VK-ссылка приглашения в бота, иначе — ссылка из ответа бэкенда."""
+    return (
+        (status.get("vk_invite_link") or "").strip()
+        or vk_invite_link(vk_group_id, status.get("invite_code", ""))
+        or (status.get("invite_link") or "").strip()
+    )
 
 
-def format_group_status(status: dict, vk_app_id: int | None = None) -> str:
+def format_group_status(status: dict, vk_group_id: int | None = None) -> str:
     """`/start`: статус группы без отдельного имени и состава (как в TG)."""
     role = "владелец" if status.get("is_owner") else "участник"
     can_post = "да" if status.get("can_post") else "нет"
-    link = invite_link(status, vk_app_id)
+    link = invite_link(status, vk_group_id)
 
     lines = [
         "Ваша группа",
@@ -165,11 +167,11 @@ def format_group_status(status: dict, vk_app_id: int | None = None) -> str:
 def format_group_card(
     status: dict,
     members: list[dict],
-    vk_app_id: int | None = None,
+    vk_group_id: int | None = None,
     limit: int | None = None,
 ) -> str:
     """Карточка группы: название, роль, число участников, политика и инвайт."""
-    link = invite_link(status, vk_app_id)
+    link = invite_link(status, vk_group_id)
     role = "владелец" if status.get("is_owner") else "участник"
 
     lines = [
@@ -303,8 +305,8 @@ def format_owner_confirmation(member: dict) -> str:
     )
 
 
-def format_qr_caption(status: dict, vk_app_id: int | None = None) -> str:
-    link = invite_link(status, vk_app_id)
+def format_qr_caption(status: dict, vk_group_id: int | None = None) -> str:
+    link = invite_link(status, vk_group_id)
     lines = [
         "📱 QR-код приглашения",
         f"Код: {status.get('invite_code', '')}",

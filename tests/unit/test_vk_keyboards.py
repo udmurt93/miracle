@@ -148,13 +148,13 @@ def test_settings_keyboard_mass_button_fits_vk_inline_limits():
     assert policy["policy"] == keyboards.POLICY_EVERYONE
 
 
-def test_vk_invite_link_requires_app_id_and_code():
+def test_vk_invite_link_requires_group_id_and_code():
     assert (
-        keyboards.vk_invite_link(777, "ABC123")
-        == "https://vk.com/app777#join_ABC123"
+        keyboards.vk_invite_link(555, "ABC123")
+        == "https://vk.com/write-555?ref=join_ABC123"
     )
     assert keyboards.vk_invite_link(None, "ABC123") == ""
-    assert keyboards.vk_invite_link(777, "") == ""
+    assert keyboards.vk_invite_link(555, "") == ""
 
 
 # --- Шаг 27.4: клавиатуры заданий, расписания и уведомлений ---

@@ -74,9 +74,12 @@ class GroupStatusOut(BaseModel):
     # Название группы; None — безымянная (Telegram-бот её не запрашивает).
     name: str | None = None
     invite_code: str
-    # Готовая ссылка-приглашение (?start=join_<code>), чтобы клиенты не
-    # собирали её сами из username бота.
+    # Готовая ссылка-приглашение в Telegram-бота (?start=join_<code>), чтобы
+    # клиенты не собирали её сами из username бота.
     invite_link: str = ""
+    # Ссылка приглашения в VK-бота (vk.com/write-<group_id>?ref=join_<code>);
+    # пустая, если VK_GROUP_ID не задан. Mini App показывает её вместо Telegram.
+    vk_invite_link: str = ""
     posting_policy: str
     is_owner: bool
     can_post: bool

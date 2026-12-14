@@ -66,14 +66,14 @@ def test_member_role():
 
 
 def test_group_card_contains_code_policy_and_member_count():
-    text = formatting.format_group_card(STATUS, MEMBERS, vk_app_id=777)
+    text = formatting.format_group_card(STATUS, MEMBERS, vk_group_id=555)
 
     assert text.startswith("👥 Группа")
     assert "Название: 11А" in text
     assert "Ваша роль: владелец" in text
     assert "Участников: 2" in text
     assert "ABC1234" in text
-    assert "https://vk.com/app777#join_ABC1234" in text
+    assert "https://vk.com/write-555?ref=join_ABC1234" in text
     assert "Права на ДЗ: ДЗ ведёт только владелец" in text
     # Состав — на отдельном экране group.members.
     assert "Иван" not in text
@@ -81,13 +81,26 @@ def test_group_card_contains_code_policy_and_member_count():
 
 
 def test_group_status_has_no_members_or_name():
-    text = formatting.format_group_status(STATUS, vk_app_id=777)
+    text = formatting.format_group_status(STATUS, vk_group_id=555)
 
     assert text.startswith("Ваша группа")
     assert "11А" not in text
     assert "ABC1234" in text
-    assert "https://vk.com/app777#join_ABC1234" in text
+    assert "https://vk.com/write-555?ref=join_ABC1234" in text
     assert "Участники" not in text
+
+
+def test_group_status_prefers_backend_vk_link():
+    text = formatting.format_group_status(
+        {
+            **STATUS,
+            "vk_invite_link": "https://vk.com/write-9?ref=join_ABC1234",
+        },
+        vk_group_id=555,
+    )
+
+    assert "https://vk.com/write-9?ref=join_ABC1234" in text
+    assert "https://vk.com/write-555" not in text
 
 
 def test_members_screen_shows_roles_and_pagination():
@@ -150,10 +163,10 @@ def test_group_settings_owner_only_counts_and_pages():
 
 
 def test_qr_caption_contains_code_and_vk_link():
-    text = formatting.format_qr_caption(STATUS, vk_app_id=777)
+    text = formatting.format_qr_caption(STATUS, vk_group_id=555)
 
     assert "ABC1234" in text
-    assert "https://vk.com/app777#join_ABC1234" in text
+    assert "https://vk.com/write-555?ref=join_ABC1234" in text
 
 
 def test_help_text_lists_ready_sections_without_stale_promises():

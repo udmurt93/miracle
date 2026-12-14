@@ -48,9 +48,9 @@
 | `TELEGRAM_BOT_TOKEN` | токен из `@BotFather` |
 | `TELEGRAM_BOT_USERNAME` | username бота без `@` |
 | `VK_BOT_TOKEN` | токен сообщества ВКонтакте (сообщения + Long Poll) |
-| `VK_GROUP_ID` | ID сообщества ВКонтакте |
+| `VK_GROUP_ID` | ID сообщества ВКонтакте: бот, ссылка-приглашение и QR |
 | `VK_BOT_API_VERSION` | версия VK API (по умолчанию `5.199`) |
-| `VK_APP_ID` | ID VK Mini App для кнопки `open_app` и ссылки приглашения |
+| `VK_APP_ID` | ID VK Mini App для кнопки `open_app` |
 | `GOOGLE_API_KEY` | ключ Google AI Studio (Gemini) |
 | `GEMINI_MODEL` | основная модель (по умолчанию `gemini-3.5-flash-lite`) |
 | `GEMINI_FALLBACK_MODEL` | резервная модель Gemini (опционально) |
@@ -104,8 +104,9 @@ Telegram принимает только `https`, поэтому домен Rail
    (версия 5.199) и отметьте события `message_new` (входящее сообщение) и
    `message_event` (нажатие callback-кнопки). Без этого бот запустится, но
    не получит ни одного события.
-4. `VK_GROUP_ID` — числовой ID сообщества (без минуса), `VK_APP_ID` — ID
-   Mini App, если нужна кнопка «Приложение» и ссылка `#join_`.
+4. `VK_GROUP_ID` — числовой ID сообщества (без минуса): из него собираются
+   ссылка-приглашение в бота (`vk.com/write-<id>?ref=join_<код>`) и QR.
+   `VK_APP_ID` — ID Mini App, если нужна кнопка «Приложение».
 5. Проверьте, что сообщество может писать пользователям, которые первыми
    написали боту (политика VK).
 

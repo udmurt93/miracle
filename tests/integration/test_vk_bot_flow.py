@@ -232,7 +232,7 @@ async def test_vk_create_group_flow_and_qr(session_factory, monkeypatch):
     assert vk.uploads[0].startswith(b"\x89PNG")
     qr_message = vk.sent[-1]
     assert qr_message["attachment"] == "photo1_2"
-    assert f"https://vk.com/app{VK_APP_ID}#join_{code}" in qr_message["text"]
+    assert f"https://vk.com/write-555?ref=join_{code}" in qr_message["text"]
     assert vk.answers[-1]["event_data"] is None
 
 

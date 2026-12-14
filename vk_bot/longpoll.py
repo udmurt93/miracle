@@ -55,6 +55,8 @@ class VkMessage:
     peer_id: int
     text: str
     payload: dict = field(default_factory=dict)
+    # `ref` из ссылки vk.me/...?ref=... — возвращается VK в первом сообщении.
+    ref: str = ""
     message_id: int | None = None
     raw: dict = field(default_factory=dict)
 
@@ -143,6 +145,7 @@ class LongPoll:
             peer_id=peer_id,
             text=str(message.get("text") or ""),
             payload=parse_payload(message.get("payload")),
+            ref=str(message.get("ref") or ""),
             message_id=message.get("id"),
             raw=message,
         )

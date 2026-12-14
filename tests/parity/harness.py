@@ -1224,6 +1224,10 @@ class FakeVkBot:
         self.profiles = FakeProfiles()
         self.api = FakeVkApi()
         self.vk_app_id = None
+        # VK_GROUP_ID в паритетном стенде не задан: ссылка приглашения
+        # остаётся общей (из ответа бэкенда), иначе линии экранов разойдутся
+        # из-за платформенных URL — это разрешённое различие транспортов.
+        self.group_id = None
         self.screens: list[Screen] = []
 
     async def send(self, peer_id, text, keyboard=None, attachment=None):

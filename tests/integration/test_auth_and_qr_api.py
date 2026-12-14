@@ -43,6 +43,7 @@ def auth_env(monkeypatch):
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", BOT_TOKEN)
     monkeypatch.setenv("AUTH_SECRET", AUTH_SECRET)
     monkeypatch.setenv("TELEGRAM_BOT_USERNAME", BOT_USERNAME)
+    monkeypatch.setenv("VK_GROUP_ID", "555")
     get_settings.cache_clear()
     yield
     get_settings.cache_clear()
@@ -106,6 +107,9 @@ def test_miniapp_flow_with_bearer_only(client) -> None:
     group = created.json()
     assert group["invite_link"] == (
         f"https://t.me/{BOT_USERNAME}?start=join_{group['invite_code']}"
+    )
+    assert group["vk_invite_link"] == (
+        f"https://vk.com/write-555?ref=join_{group['invite_code']}"
     )
 
     me = client.get("/groups/me", headers=headers)

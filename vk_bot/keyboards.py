@@ -426,12 +426,16 @@ def _member_label(member: dict) -> str:
     return name[:28]
 
 
-def vk_invite_link(vk_app_id: int | None, invite_code: str) -> str:
-    """Ссылка приглашения VK Mini App: `#join_<CODE>`."""
+def vk_invite_link(vk_group_id: int | None, invite_code: str) -> str:
+    """Ссылка приглашения в VK-бота: `write-<id>?ref=join_<CODE>`.
+
+    `ref` вернётся в первом сообщении (`message_new`), поэтому бот вступит
+    в группу автоматически. Mini App для приглашения не используется.
+    """
     code = (invite_code or "").strip()
-    if not vk_app_id or not code:
+    if not vk_group_id or not code:
         return ""
-    return f"https://vk.com/app{vk_app_id}#join_{code}"
+    return f"https://vk.com/write-{vk_group_id}?ref=join_{code}"
 
 
 # --- Шаг 27.4: задания, расписание и уведомления ---
