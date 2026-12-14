@@ -69,6 +69,17 @@ def webapp_index() -> FileResponse:
     return FileResponse(FRONTEND_DIR / "index.html", media_type="text/html")
 
 
+# Токены дизайн-системы лежат в docs/design и остаются единственным
+# источником значений. Отдаём файл по URL Mini App, чтобы не копировать его
+# в frontend/css и не плодить расхождения.
+@app.get("/app/css/tokens.css", include_in_schema=False)
+def design_tokens() -> FileResponse:
+    return FileResponse(
+        PROJECT_ROOT / "docs" / "design" / "tokens.css",
+        media_type="text/css",
+    )
+
+
 if (FRONTEND_DIR / "css").is_dir():
     app.mount(
         "/app/css",

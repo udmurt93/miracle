@@ -789,6 +789,14 @@ def test_get_hides_archived_and_include_archived_shows_them(owner_client) -> Non
         on_grace["id"],
         archived["id"],
     }
+    # Клиент не должен угадывать архивность по дате: сервер сам помечает
+    # задания, срок которых прошёл больше 7 дней назад.
+    flags = {item["id"]: item["is_archived"] for item in everything.json()}
+    assert flags == {
+        actual["id"]: False,
+        on_grace["id"]: False,
+        archived["id"]: True,
+    }
 
 
 def test_search_finds_exact_word_word_form_typo_and_archived(owner_client) -> None:

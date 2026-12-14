@@ -6,7 +6,7 @@
  */
 
 import * as icons from '../icons.js';
-import { el, fileToBase64, formatBytes } from '../ui.js';
+import { el, fileToBase64, formatBytes, icon } from '../ui.js';
 
 const MAX_FILES = 5;
 const MAX_FILE_BYTES = 10 * 1024 * 1024;
@@ -438,7 +438,12 @@ export function openAddSheet(ctx) {
         return el(
           'div',
           { class: 'clarify-banner' },
-          el('div', { class: 'clarify-title', text: '❓ Нужно уточнение' }),
+          el(
+            'div',
+            { class: 'clarify-title' },
+            icon(icons.spark(18)),
+            el('span', { text: 'Нужно уточнение' }),
+          ),
           question ? el('div', { class: 'clarify-text', text: question }) : null,
           el(
             'div',
@@ -476,7 +481,12 @@ export function openAddSheet(ctx) {
       return el(
         'div',
         { class: 'clarify-banner' },
-        el('div', { class: 'clarify-title', text: '❓ Нужно уточнение' }),
+        el(
+          'div',
+          { class: 'clarify-title' },
+          icon(icons.spark(18)),
+          el('span', { text: 'Нужно уточнение' }),
+        ),
         question ? el('div', { class: 'clarify-text', text: question }) : null,
         input,
         el('div', { class: 'clarify-actions' }, submit),
@@ -571,20 +581,24 @@ export function openAddSheet(ctx) {
       onClick: () => save(),
     });
 
-    const back = el('button', {
-      class: 'link-btn link-btn--center',
-      type: 'button',
-      text: '← Назад к тексту',
-      onClick: () => {
-        state.draft = null;
-        state.manual = false;
-        state.edits = null;
-        state.clarifications = [];
-        state.clarifyOpen = false;
-        state.clarifyText = '';
-        renderComposer();
+    const back = el(
+      'button',
+      {
+        class: 'link-btn link-btn--center',
+        type: 'button',
+        onClick: () => {
+          state.draft = null;
+          state.manual = false;
+          state.edits = null;
+          state.clarifications = [];
+          state.clarifyOpen = false;
+          state.clarifyText = '';
+          renderComposer();
+        },
       },
-    });
+      icon(icons.back(18)),
+      el('span', { text: 'Назад к тексту' }),
+    );
 
     body.replaceChildren(
       scopeBlock(),

@@ -1,0 +1,201 @@
+/*
+ * Miracle — design tokens
+ * Источник правды по визуалу мини-приложения.
+ * Подключать первым, до styles.css. Значения менять только здесь.
+ *
+ * Никаких других размеров шрифта, радиусов, цветов и теней в коде быть не должно.
+ */
+
+:root {
+  /* ---------- Color: light ---------- */
+  --color-bg: #f7f7f8;
+  --color-surface: #eeeef0;
+  --color-surface-hover: #e5e5e8;
+  --color-surface-active: #dadade;
+  --color-ink: #26262c;
+  --color-ink-soft: #3f3f47;
+  --color-on-ink: #fafafa;
+  --color-switch-knob: #ffffff;
+  --color-text: #26262c;
+  --color-text-secondary: #4a4a52;
+  --color-text-muted: #5f5f68;
+  --color-text-disabled: #9a9aa2;
+  --color-border: #e1e1e5;
+  --color-border-strong: #c8c8ce;
+  --color-danger: #b64141;
+  --color-danger-surface: #f8ecec;
+  --color-overlay: rgba(38, 38, 44, 0.34);
+  --color-focus: rgba(38, 38, 44, 0.2);
+  --color-skeleton: #e8e8eb;
+
+  /* ---------- Typography ---------- */
+  --font-sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto,
+    "Helvetica Neue", Arial, sans-serif;
+
+  --text-display: 34px;
+  --leading-display: 38px;
+  --weight-display: 700;
+  --tracking-display: -0.03em;
+
+  --text-h1: 26px;
+  --leading-h1: 32px;
+  --weight-h1: 700;
+  --tracking-h1: -0.02em;
+
+  --text-h2: 22px;
+  --leading-h2: 28px;
+  --weight-h2: 600;
+  --tracking-h2: -0.02em;
+
+  --text-title: 17px;
+  --leading-title: 24px;
+  --weight-title: 600;
+  --tracking-title: -0.01em;
+
+  --text-body: 15px;
+  --leading-body: 22px;
+  --weight-body: 400;
+  --tracking-body: 0;
+
+  --text-caption: 13px;
+  --leading-caption: 18px;
+  --weight-caption: 400;
+  --tracking-caption: 0;
+
+  --text-micro: 11px;
+  --leading-micro: 14px;
+  --weight-micro: 500;
+  --tracking-micro: 0.01em;
+
+  /* ---------- Spacing (4px grid) ---------- */
+  --space-2: 2px;
+  --space-4: 4px;
+  --space-8: 8px;
+  --space-12: 12px;
+  --space-16: 16px;
+  --space-20: 20px;
+  --space-24: 24px;
+  --space-32: 32px;
+  --space-40: 40px;
+
+  /* ---------- Radii ---------- */
+  --radius-sm: 10px;
+  --radius-md: 14px;
+  --radius-lg: 20px;
+  --radius-full: 999px;
+
+  /* ---------- Borders / shadows ---------- */
+  --border-width: 1px;
+  --shadow-sheet: 0 -12px 40px rgba(24, 24, 27, 0.12);
+
+  /* ---------- Layout ---------- */
+  --page-pad: 20px;
+  --content-max: 560px;
+  --appbar-h: 52px;
+  --tabbar-h: 56px;
+  --row-h: 56px;
+  --tap-min: 44px;
+  --icon-tile: 40px;
+  --switch-w: 48px;
+  --switch-h: 28px;
+
+  /* ---------- Motion ---------- */
+  --ease-out: cubic-bezier(0.2, 0.8, 0.2, 1);
+  --dur-fast: 120ms;
+  --dur-base: 180ms;
+  --dur-sheet: 240ms;
+}
+
+/* ---------- Color: dark ---------- */
+:root[data-theme="dark"] {
+  --color-bg: #121214;
+  --color-surface: #1e1e22;
+  --color-surface-hover: #28282d;
+  --color-surface-active: #333339;
+  --color-ink: #f1f1f4;
+  --color-ink-soft: #cacad1;
+  --color-on-ink: #121214;
+  --color-switch-knob: #ffffff;
+  --color-text: #f1f1f4;
+  --color-text-secondary: #cfcfd6;
+  --color-text-muted: #a9a9b2;
+  --color-text-disabled: #77777f;
+  --color-border: #313138;
+  --color-border-strong: #46464e;
+  --color-danger: #ec8b8b;
+  --color-danger-surface: #301c1e;
+  --color-overlay: rgba(0, 0, 0, 0.62);
+  --color-focus: rgba(241, 241, 244, 0.22);
+  --color-skeleton: #2a2a2f;
+  --shadow-sheet: 0 -12px 40px rgba(0, 0, 0, 0.55);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    --color-bg: #121214;
+    --color-surface: #1e1e22;
+    --color-surface-hover: #28282d;
+    --color-surface-active: #333339;
+    --color-ink: #f1f1f4;
+    --color-ink-soft: #cacad1;
+    --color-on-ink: #121214;
+    --color-switch-knob: #ffffff;
+    --color-text: #f1f1f4;
+    --color-text-secondary: #cfcfd6;
+    --color-text-muted: #a9a9b2;
+    --color-text-disabled: #77777f;
+    --color-border: #313138;
+    --color-border-strong: #46464e;
+    --color-danger: #ec8b8b;
+    --color-danger-surface: #301c1e;
+    --color-overlay: rgba(0, 0, 0, 0.62);
+    --color-focus: rgba(241, 241, 244, 0.22);
+    --color-skeleton: #2a2a2f;
+    --shadow-sheet: 0 -12px 40px rgba(0, 0, 0, 0.55);
+  }
+}
+
+/* ---------- Base ---------- */
+html {
+  -webkit-text-size-adjust: 100%;
+}
+
+body {
+  margin: 0;
+  background: var(--color-bg);
+  color: var(--color-text);
+  font-family: var(--font-sans);
+  font-size: var(--text-body);
+  line-height: var(--leading-body);
+  -webkit-font-smoothing: antialiased;
+  text-rendering: optimizeLegibility;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+button,
+input,
+textarea,
+select {
+  font: inherit;
+  color: inherit;
+}
+
+:focus-visible {
+  outline: 2px solid var(--color-ink);
+  outline-offset: 2px;
+  border-radius: var(--radius-sm);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    transition-duration: 0.01ms !important;
+  }
+}

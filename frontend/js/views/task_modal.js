@@ -206,12 +206,12 @@ function editFieldValue(field, value) {
 
 function editFieldLine(entry) {
   if (entry.field === 'deadline_from_schedule') {
-    return `📅 Срок: ${entry.after ? 'по расписанию' : 'по дате'}`;
+    return `Срок: ${entry.after ? 'по расписанию' : 'по дате'}`;
   }
   const labels = {
-    subject: '📚 Предмет',
-    description: '📝 Описание',
-    deadline: '📅 Срок',
+    subject: 'Предмет',
+    description: 'Описание',
+    deadline: 'Срок',
   };
   const label = labels[entry.field] || entry.field;
   return `${label}: ${editFieldValue(entry.field, entry.before)} → ${editFieldValue(
@@ -588,15 +588,15 @@ export function openTask(item, ctx) {
 
     const confirmOverlay = el(
       'div',
-      { class: 'overlay', role: 'dialog', 'aria-modal': 'true' },
+      { class: 'overlay overlay--sheet', role: 'dialog', 'aria-modal': 'true' },
       el(
         'div',
-        { class: 'modal-card' },
+        { class: 'sheet' },
         el(
           'header',
-          { class: 'modal-head' },
-          el('div', { class: 'modal-head-spacer' }),
-          el('h1', { class: 'modal-title', text: 'Удалить задание?' }),
+          { class: 'sheet-head' },
+          el('div'),
+          el('h2', { class: 'sheet-title', text: 'Удалить задание?' }),
           el('button', {
             class: 'icon-btn',
             type: 'button',
@@ -607,22 +607,22 @@ export function openTask(item, ctx) {
         ),
         el(
           'div',
-          { class: 'modal-body' },
+          { class: 'sheet-body' },
           el('p', {
             class: 'modal-text',
             text: 'Все прикреплённые файлы также будут удалены. Отменить это действие нельзя.',
           }),
         ),
         el(
-          'footer',
-          { class: 'modal-footer modal-footer--split' },
+          'div',
+          { class: 'sheet-footer' },
+          confirmButton,
           el('button', {
-            class: 'btn btn-secondary',
+            class: 'btn btn-secondary btn-block',
             type: 'button',
             text: 'Отмена',
             onClick: () => closeWithAnimation(confirmOverlay),
           }),
-          confirmButton,
         ),
       ),
     );
@@ -647,7 +647,6 @@ export function openTask(item, ctx) {
     const toggleButton = el('button', {
       class: 'btn btn-primary btn-block task-toggle-btn',
       type: 'button',
-      text: completed ? 'Вернуть в невыполненные' : '✓ Отметить как выполненное',
       onClick: async () => {
         toggleButton.disabled = true;
         try {
@@ -673,7 +672,12 @@ export function openTask(item, ctx) {
           toggleButton.disabled = false;
         }
       },
-    });
+    },
+    completed ? null : icon(icons.check(20)),
+    el('span', {
+      text: completed ? 'Вернуть в невыполненные' : 'Отметить как выполненное',
+    }),
+  );
 
     const actions = current.can_edit
       ? el(
@@ -744,7 +748,7 @@ export function openTask(item, ctx) {
                 attachmentCard(attachment, index, ctx, urls),
               ),
             )
-          : el('p', { class: 'muted', text: 'Файлов нет' }),
+          : el('p', { class: 'muted', text: 'Вложений нет.' }),
       ),
       el('footer', { class: 'modal-footer' }, toggleButton),
     ];
@@ -876,7 +880,7 @@ export function openTask(item, ctx) {
       el(
         'div',
         { class: 'modal-body' },
-        el('p', { class: 'modal-text', text: `❓ ${question}` }),
+        el('p', { class: 'modal-text', text: question }),
         el('p', {
           class: 'muted',
           text: 'Напишите уточнение одним сообщением.',
@@ -952,7 +956,12 @@ export function openTask(item, ctx) {
     const assistBlock = el(
       'div',
       { class: 'edit-assist' },
-      el('div', { class: 'edit-assist-title', text: '✏️ Описать изменение' }),
+      el(
+        'div',
+        { class: 'edit-assist-title' },
+        icon(icons.spark(18)),
+        el('span', { text: 'Описать изменение' }),
+      ),
       el('p', {
         class: 'edit-assist-hint',
         text: 'Напишите, что поменять. ИИ покажет «было → станет», а вы подтвердите.',
@@ -1137,7 +1146,7 @@ export function openTask(item, ctx) {
             addFileButton,
             attachmentRows.length
               ? el('div', { class: 'file-list' }, ...attachmentRows)
-              : el('p', { class: 'muted', text: 'Файлов нет' }),
+              : el('p', { class: 'muted', text: 'Вложений нет.' }),
           ),
         ),
       ),

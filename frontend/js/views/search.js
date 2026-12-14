@@ -73,7 +73,10 @@ export function renderSearch(container, ctx) {
   let requestSeq = 0;
 
   const results = el('div', { class: 'search-results' });
-  const pushResults = (children) => results.replaceChildren(...children);
+  const pushResults = (children, plain = false) => {
+    results.classList.toggle('search-results--plain', plain);
+    results.replaceChildren(...children);
+  };
 
   const showHint = () => {
     if (!query.trim()) {
@@ -82,7 +85,7 @@ export function renderSearch(container, ctx) {
           el('div', { class: 'search-hint-icon', html: icons.search(26) }),
           el('p', { text: 'Найдите задание по предмету или описанию' }),
         ),
-      ]);
+      ], true);
       return true;
     }
     return false;
@@ -93,7 +96,7 @@ export function renderSearch(container, ctx) {
       return;
     }
     const seq = ++requestSeq;
-    pushResults([skeletonList(2)]);
+    pushResults([skeletonList(2)], true);
 
     let homework = [];
     if (filter !== 'schedule') {
@@ -103,7 +106,7 @@ export function renderSearch(container, ctx) {
         if (seq === requestSeq && query.trim()) {
           pushResults([
             el('div', { class: 'error-inline', text: error.detail || 'Поиск не удался' }),
-          ]);
+          ], true);
           return;
         }
       }
@@ -128,7 +131,9 @@ export function renderSearch(container, ctx) {
       blocks.push(el('h2', { class: 'search-group-title', text: 'Расписание' }));
       blocks.push(...slots.map((entry) => scheduleRow(entry)));
     }
+    let empty = false;
     if (!blocks.length) {
+      empty = true;
       blocks.push(
         el('div', { class: 'search-empty' },
           el('div', { class: 'empty-illustration empty-illustration--small', html: icons.emptyCat(120) }),
@@ -137,7 +142,7 @@ export function renderSearch(container, ctx) {
         ),
       );
     }
-    pushResults(blocks);
+    pushResults(blocks, empty);
   };
 
   const clearButton = el('button', {

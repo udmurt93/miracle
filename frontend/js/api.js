@@ -125,8 +125,11 @@ export function getGroupMembers() {
   return request('/groups/members');
 }
 
-export function createGroup(fullName = null) {
-  return request('/groups', { method: 'POST', body: { full_name: fullName } });
+export function createGroup(fullName = null, name = null) {
+  return request('/groups', {
+    method: 'POST',
+    body: { full_name: fullName, name },
+  });
 }
 
 export function joinGroup(inviteCode, fullName = null) {

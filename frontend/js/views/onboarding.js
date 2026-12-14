@@ -131,29 +131,115 @@ export function renderWelcome(container, ctx) {
     error.hidden = false;
   };
 
+  /**
+   * Создание группы подтверждается шторкой, как в ботах. Заодно можно
+   * задать название — иначе в шапке останется только код приглашения.
+   */
+  const openCreateDialog = () => {
+    let creating = false;
+    const nameInput = el('input', {
+      class: 'input',
+      type: 'text',
+      placeholder: 'Например, БИ-21',
+      autocomplete: 'organization',
+      maxlength: '200',
+    });
+    const sheetError = el('p', { class: 'form-error', hidden: true });
+    const createButton = el('button', {
+      class: 'btn btn-primary btn-block',
+      type: 'button',
+      text: 'Создать группу',
+    });
+    const closeButton = el('button', {
+      class: 'icon-btn',
+      type: 'button',
+      'aria-label': 'Закрыть',
+      html: icons.close(21),
+    });
+    const overlay = el(
+      'div',
+      { class: 'overlay overlay--sheet', role: 'dialog', 'aria-modal': 'true' },
+      el(
+        'div',
+        { class: 'sheet' },
+        el(
+          'header',
+          { class: 'sheet-head' },
+          el('h2', { class: 'sheet-title', text: 'Новая группа' }),
+          closeButton,
+        ),
+        el(
+          'div',
+          { class: 'sheet-body' },
+          el('p', {
+            class: 'modal-text',
+            text: 'Создайте группу — вы станете её владельцем.',
+          }),
+          el(
+            'label',
+            { class: 'field' },
+            el('span', { class: 'field-label', text: 'Название группы' }),
+            nameInput,
+          ),
+          el('p', {
+            class: 'scope-hint',
+            text: 'Необязательно. Если оставить пустым, в шапке будет код приглашения.',
+          }),
+          sheetError,
+        ),
+        el('div', { class: 'sheet-footer' }, createButton),
+      ),
+    );
+    const close = () => {
+      overlay.classList.remove('is-open');
+      setTimeout(() => overlay.remove(), 240);
+    };
+    closeButton.addEventListener('click', close);
+    overlay.addEventListener('click', (event) => {
+      if (event.target === overlay) {
+        close();
+      }
+    });
+    createButton.addEventListener('click', async () => {
+      if (creating) {
+        return;
+      }
+      creating = true;
+      createButton.disabled = true;
+      createButton.textContent = 'Создаём…';
+      sheetError.hidden = true;
+      try {
+        haptic('impact');
+        await ctx.api.createGroup(
+          ctx.state.auth?.username || 'Студент',
+          nameInput.value.trim() || null,
+        );
+        close();
+        await ctx.finishOnboarding();
+      } catch (e) {
+        sheetError.textContent = e.detail || 'Не удалось создать группу';
+        sheetError.hidden = false;
+        creating = false;
+        createButton.disabled = false;
+        createButton.textContent = 'Создать группу';
+      }
+    });
+    document.getElementById('overlay-root').append(overlay);
+    requestAnimationFrame(() => overlay.classList.add('is-open'));
+    nameInput.focus();
+  };
+
   const createButton = el('button', {
     class: 'btn btn-primary btn-block',
     type: 'button',
-    disabled: false,
-    onClick: async () => {
-      if (busy) {
-        return;
-      }
-      busy = true;
-      createButton.disabled = true;
-      error.hidden = true;
-      try {
-        haptic('impact');
-        await ctx.api.createGroup(ctx.state.auth?.username || 'Студент');
-        await ctx.finishOnboarding();
-      } catch (e) {
-        showError(e.detail || 'Не удалось создать группу');
-      } finally {
-        busy = false;
-        createButton.disabled = false;
+    text: 'Создать группу',
+    onClick: () => {
+      if (!busy) {
+        haptic('selection');
+        openCreateDialog();
       }
     },
-  }, 'Создать группу');
+  });
 
   const codeInput = el('input', {
     class: 'input',

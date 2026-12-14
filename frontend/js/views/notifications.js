@@ -30,10 +30,13 @@ function offsetLabel(minutes) {
   return minutes === MSK_OFFSET_MINUTES ? `${base} (МСК)` : base;
 }
 
-/** Опции пояса UTC+0…UTC+12 плюс текущий нестандартный пояс, если он вне списка. */
+/**
+ * Полный список целых поясов UTC−12…UTC+14 плюс текущий пояс, если он
+ * не попадает в сетку (например, UTC+5:30).
+ */
 function timezoneOptions(current) {
   const options = [];
-  for (let hours = 0; hours <= 12; hours += 1) {
+  for (let hours = -12; hours <= 14; hours += 1) {
     const value = hours * 60;
     options.push({ value, label: offsetLabel(value) });
   }
@@ -230,7 +233,7 @@ export async function renderNotifications(container, ctx) {
           class: 'notif-nav-value',
           text: normalizeTime(settings.notify_time) || '19:00',
         }),
-        el('span', { class: 'notif-nav-chevron', text: '›' }),
+        el('span', { class: 'notif-nav-chevron', html: icons.chevron(16) }),
       ),
     ];
 
@@ -247,7 +250,7 @@ export async function renderNotifications(container, ctx) {
           class: 'notif-nav-value',
           text: leadDaysText(settings.lead_days ?? 1),
         }),
-        el('span', { class: 'notif-nav-chevron', text: '›' }),
+        el('span', { class: 'notif-nav-chevron', html: icons.chevron(16) }),
       ),
     ];
 
@@ -264,8 +267,15 @@ export async function renderNotifications(container, ctx) {
       timezoneSelect.append(node);
     }
 
-    const timezoneChildren = [
+    const timezoneField = el(
+      'div',
+      { class: 'notif-select-wrap' },
       timezoneSelect,
+      el('span', { class: 'notif-select-chevron', html: icons.chevron(16) }),
+    );
+
+    const timezoneChildren = [
+      timezoneField,
       el(
         'div',
         { class: 'notif-timezone-status' },
@@ -375,8 +385,12 @@ export async function renderNotifications(container, ctx) {
           'div',
           { class: 'group-view notifications-view' },
           head,
-          el('div', { class: 'skeleton-card' }),
-          el('div', { class: 'skeleton-card' }),
+          el(
+            'div',
+            { class: 'skeletons' },
+            el('div', { class: 'skeleton-card' }),
+            el('div', { class: 'skeleton-card' }),
+          ),
         ),
       );
       return;

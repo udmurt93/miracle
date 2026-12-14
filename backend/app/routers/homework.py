@@ -3,7 +3,7 @@ from __future__ import annotations
 import base64
 import binascii
 import logging
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 from typing import Literal
 
@@ -138,6 +138,11 @@ def _to_homework_out(
         completed=bool(
             requester_id is not None
             and any(c.user_id == requester_id for c in item.completions)
+        ),
+        is_archived=bool(
+            deadline is not None
+            and deadline
+            < date.today() - timedelta(days=crud.ARCHIVED_GRACE_DAYS)
         ),
         attachments=_to_attachment_out(item.attachments),
     )

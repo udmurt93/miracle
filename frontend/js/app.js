@@ -31,6 +31,8 @@ const state = {
   tab: 'home',
   homeMode: 'home',
   homeFilter: 'active',
+  // Как в ботах: список можно смотреть по срочности или по предмету.
+  homeSort: 'deadline',
   searchQuery: '',
   searchFilter: 'all',
   // Под-экран «Настройки группы» живёт внутри вкладки «Группа».
@@ -111,6 +113,9 @@ function updateTabbar() {
 
 function showTabbar(visible) {
   tabbar.hidden = !visible;
+  // На под-экранах (архив, настройки группы, уведомления) нижняя навигация
+  // не показывается, поэтому нижний отступ страницы тоже уменьшается.
+  screen.classList.toggle('screen--no-tabbar', !visible);
 }
 
 function applyTheme() {
@@ -118,7 +123,7 @@ function applyTheme() {
   document.documentElement.dataset.theme = scheme;
   const meta = document.querySelector('meta[name="theme-color"]');
   if (meta) {
-    meta.setAttribute('content', scheme === 'dark' ? '#111113' : '#FFFFFF');
+    meta.setAttribute('content', scheme === 'dark' ? '#121214' : '#F7F7F8');
   }
 }
 
@@ -212,7 +217,10 @@ async function renderCurrent() {
     return;
   }
   const seq = ++renderSeq;
-  showTabbar(true);
+  const isSubScreen =
+    state.homeMode === 'archive' ||
+    (state.tab === 'group' && state.groupScreen !== 'main');
+  showTabbar(!isSubScreen);
   buildTabbar();
 
   // Каждая отрисовка получает свой host: если пользователь переключил вкладку,
@@ -298,6 +306,7 @@ const ctx = {
   leaveGroup,
   renderCurrent,
   refreshCurrent: renderCurrent,
+  showTabbar,
   retryAuth: bootstrap,
   finishOnboarding,
   openTask: (item) => taskModal.openTask(item, ctx),

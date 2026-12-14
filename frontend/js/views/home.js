@@ -1,8 +1,8 @@
 /**
  * Вкладка «Главная»: ближайшие задания, фильтр, архив.
  *
- * Список всегда запрашивается с sort_by=deadline — порядок срочности задаёт
- * бэкенд, клиент не пересортировывает. Просрочка считается по локальной дате.
+ * Порядок задаёт бэкенд: по срочности или по предмету (как в ботах).
+ * Просрочка считается по локальной дате.
  */
 
 import * as icons from '../icons.js';
@@ -20,6 +20,19 @@ import {
 const FILTER_ACTIVE = 'active';
 const FILTER_ALL = 'all';
 const FILTER_PERSONAL = 'personal';
+
+function isArchived(item) {
+  if (typeof item.is_archived === 'boolean') {
+    return item.is_archived;
+  }
+  // Fallback для закешированного старого ответа API.
+  if (!item.deadline) {
+    return false;
+  }
+  const cutoff = new Date();
+  cutoff.setDate(cutoff.getDate() - 7);
+  return item.deadline < cutoff.toISOString().slice(0, 10);
+}
 
 function isCompleted(item, myId) {
   // `completed` — авторитетный флаг запрашивающего: он одинаково работает
@@ -40,11 +53,17 @@ function groupHeader(ctx) {
   return el(
     'header',
     { class: 'topbar' },
-    el('div', { class: 'avatar-badge', text: initials(group.invite_code, 'MI') }),
+    el('div', {
+      class: 'avatar-badge avatar-badge--group',
+      text: initials(group.name || group.invite_code, 'MI'),
+    }),
     el(
       'div',
       { class: 'topbar-titles' },
-      el('div', { class: 'topbar-title', text: `Группа ${group.invite_code || ''}` }),
+      el('div', {
+        class: 'topbar-title',
+        text: group.name || `Группа ${group.invite_code || ''}`,
+      }),
       el('div', { class: 'topbar-subtitle', text: memberLabel }),
     ),
     el('button', {
@@ -92,13 +111,13 @@ function statusBanner(items, myId) {
 function filterSwitch(ctx, onChange) {
   const current = ctx.state.homeFilter || FILTER_ACTIVE;
   const options = [
-    { id: FILTER_ACTIVE, label: 'Невыполненные' },
+    { id: FILTER_ACTIVE, label: 'Активные' },
     { id: FILTER_ALL, label: 'Все' },
     { id: FILTER_PERSONAL, label: 'Личные' },
   ];
   return el(
     'div',
-    { class: 'pill-switch', role: 'tablist', 'aria-label': 'Фильтр заданий' },
+    { class: 'pill-switch home-filter', role: 'tablist', 'aria-label': 'Фильтр заданий' },
     ...options.map((option) =>
       el('button', {
         class: `pill${current === option.id ? ' is-active' : ''}`,
@@ -187,7 +206,7 @@ function emptyState(kind, filter = null) {
         ? 'В архиве пусто'
         : isPersonal
           ? 'Личных заданий нет'
-          : 'Заданий пока нет',
+          : 'Актуальных заданий нет',
     }),
     el('p', {
       class: 'empty-text',
@@ -195,7 +214,7 @@ function emptyState(kind, filter = null) {
         ? 'Задания старше 7 дней появятся здесь автоматически.'
         : isPersonal
           ? 'Задания «Для себя» видны только вам и появятся здесь.'
-          : 'Добавьте первое задание, и оно появится здесь!',
+          : 'Добавьте первое задание, и оно появится здесь.',
     }),
   );
 }
@@ -274,12 +293,29 @@ function renderContent(container, ctx, items) {
         'div',
         { class: 'section-head' },
         el('h2', { class: 'section-title', text: 'Ближайшие задания' }),
-        el('button', {
-          class: 'link-btn',
-          type: 'button',
-          text: 'Архив →',
-          onClick: () => ctx.openArchive(),
-        }),
+        el(
+          'div',
+          { class: 'section-actions' },
+          el('button', {
+            class: 'link-btn',
+            type: 'button',
+            text: ctx.state.homeSort === 'subject' ? 'По сроку' : 'По предмету',
+            'aria-label': 'Переключить сортировку заданий',
+            onClick: () => {
+              ctx.state.homeSort = ctx.state.homeSort === 'subject'
+                ? 'deadline'
+                : 'subject';
+              ctx.haptic('selection');
+              renderHome(container, ctx);
+            },
+          }),
+          el('button', {
+            class: 'link-btn',
+            type: 'button',
+            text: 'Архив',
+            onClick: () => ctx.openArchive(),
+          }),
+        ),
       ),
       switchSlot,
       list,
@@ -295,7 +331,10 @@ export async function renderHome(container, ctx) {
   container.replaceChildren(skeletonList(3));
   try {
     const [items, members] = await Promise.all([
-      ctx.api.listHomework({ sortBy: 'deadline', includeArchived: false }),
+      ctx.api.listHomework({
+        sortBy: ctx.state.homeSort || 'deadline',
+        includeArchived: false,
+      }),
       ctx.api.getGroupMembers().catch(() => []),
     ]);
     ctx.state.members = members;
@@ -323,12 +362,16 @@ export async function renderHome(container, ctx) {
 export async function renderArchive(container, ctx) {
   container.replaceChildren(skeletonList(2));
   try {
-    const items = await ctx.api.listHomework({ sortBy: 'deadline', includeArchived: true });
+    const items = await ctx.api.listHomework({
+      sortBy: ctx.state.homeSort || 'deadline',
+      includeArchived: true,
+    });
+    const archived = items.filter(isArchived);
     const list = el(
       'div',
       { class: 'task-list' },
-      ...(items.length
-        ? items.map((item) => taskCard(item, ctx, () => renderArchive(container, ctx)))
+      ...(archived.length
+        ? archived.map((item) => taskCard(item, ctx, () => renderArchive(container, ctx)))
         : [emptyState('archive')]),
     );
     container.replaceChildren(

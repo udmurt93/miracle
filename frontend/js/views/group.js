@@ -106,15 +106,15 @@ function modalShell(title, body, footer, onClose = null) {
 
   overlay = el(
     'div',
-    { class: 'overlay', role: 'dialog', 'aria-modal': 'true' },
+    { class: 'overlay overlay--sheet', role: 'dialog', 'aria-modal': 'true' },
     el(
       'div',
-      { class: 'modal-card' },
+      { class: 'sheet' },
       el(
         'header',
-        { class: 'modal-head' },
-        el('div', { class: 'modal-head-spacer' }),
-        el('h1', { class: 'modal-title', text: title }),
+        { class: 'sheet-head' },
+        el('div'),
+        el('h2', { class: 'sheet-title', text: title }),
         el('button', {
           class: 'icon-btn',
           type: 'button',
@@ -123,8 +123,8 @@ function modalShell(title, body, footer, onClose = null) {
           onClick: requestClose,
         }),
       ),
-      el('div', { class: 'modal-body' }, body),
-      footer ? el('footer', { class: 'modal-footer' }, footer) : null,
+      el('div', { class: 'sheet-body' }, body),
+      footer ? el('div', { class: 'sheet-footer' }, footer) : null,
     ),
   );
   overlay.addEventListener('click', (event) => {
@@ -419,9 +419,12 @@ function renderGroupMain(container, ctx, group, members) {
         { class: 'group-hero' },
         el('div', {
           class: 'avatar-badge avatar-badge--large',
-          text: initials(group.invite_code, 'MI'),
+          text: initials(group.name || group.invite_code, 'MI'),
         }),
-        el('h2', { class: 'group-hero-title', text: `Группа ${group.invite_code || ''}` }),
+        el('h2', {
+          class: 'group-hero-title',
+          text: group.name || `Группа ${group.invite_code || ''}`,
+        }),
         el('div', { class: 'group-hero-subtitle', text: pluralMembers(members.length) }),
       ),
       el(
@@ -726,6 +729,10 @@ function renderGroupSettings(container, ctx, group, members) {
 }
 
 export async function renderGroup(container, ctx) {
+  // Таб-бар виден только на корневых экранах вкладки. Под-экраны
+  // (настройки, уведомления) рендерятся этим же вызовом, поэтому
+  // синхронизируем видимость здесь, а не в каждом обработчике.
+  ctx.showTabbar?.(ctx.state.groupScreen === 'main');
   let group = ctx.state.group;
   if (!group || !group.invite_code) {
     container.replaceChildren(

@@ -51,10 +51,18 @@ def test_app_index_is_served_with_async_telegram_sdk(client, webapp_env) -> None
 
 
 def test_app_static_assets_are_served(client, webapp_env) -> None:
+    # Токены — отдельный файл в docs/design; styles.css только ссылается на них.
+    tokens = client.get("/app/css/tokens.css")
+    assert tokens.status_code == 200
+    assert "--color-bg" in tokens.text
+    assert "prefers-color-scheme" in tokens.text
+
     css = client.get("/app/css/styles.css")
     assert css.status_code == 200
-    assert "--bg" in css.text
-    assert "prefers-color-scheme" in css.text
+    assert "--bg: var(--color-bg)" in css.text
+
+    html = client.get("/app").text
+    assert html.index("/app/css/tokens.css") < html.index("/app/css/styles.css")
 
     js = client.get("/app/js/app.js")
     assert js.status_code == 200

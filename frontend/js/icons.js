@@ -191,19 +191,80 @@ export function onboardingCalendar(size = 176) {
   );
 }
 
+/* Подготовленная иллюстрация «спящий кот на книгах» из
+ * docs/design/illustrations. Две версии — для светлой и тёмной темы;
+ * показывается нужная через CSS, без инверсии фильтром. */
+const SLEEPING_CAT_PATHS = `
+  <g transform="translate(8 0)">
+    <g stroke-width="2.2">
+      <rect x="17" y="100" width="88" height="18" rx="5.5" />
+      <line x1="27" y1="100" x2="27" y2="118" />
+    </g>
+    <g stroke-width="1.8">
+      <line x1="79" y1="106.5" x2="96" y2="106.5" />
+      <line x1="79" y1="111.5" x2="96" y2="111.5" />
+    </g>
+
+    <g stroke-width="2.2">
+      <rect x="22" y="82" width="80" height="18" rx="5.5" />
+      <line x1="32" y1="82" x2="32" y2="100" />
+    </g>
+    <g stroke-width="1.8">
+      <line x1="76" y1="88.5" x2="93" y2="88.5" />
+      <line x1="76" y1="93.5" x2="93" y2="93.5" />
+    </g>
+
+    <g stroke-width="2.2">
+      <path d="M 67.1 56.5 C 78.5 55 89.5 59.5 94.8 68.5 C 97.2 72.8 97.6 77.5 96.5 82" />
+      <path d="M 97.1 78.5 C 105 78.5 111 74.5 111 68.5 C 111 63.8 108 61.8 104.8 62.5 C 101.8 63.2 101.2 66.8 103.5 68.8 C 105.2 70.3 107.5 69.5 107.5 67.5" />
+      <path d="M 43.3 77.8 C 38 76.6 35 71.8 35 65.5 C 35 57.5 42 52.5 52 52.5 C 62 52.5 69 57.5 69 65.5 C 69 71.8 66 76.6 60.7 77.8" />
+      <path d="M 50.2 78.2 Q 52 78.6 53.8 78.2" />
+      <path d="M 37.4 58.3 C 36.2 52.5 36.2 46.5 37.2 43.4 C 37.6 42.4 38.6 42.4 39.4 43.1 C 42.4 45.7 45.2 49.2 47.2 52.9" />
+      <path d="M 56.8 52.9 C 58.8 49.2 61.6 45.7 64.6 43.1 C 65.4 42.4 66.4 42.4 66.8 43.4 C 67.8 46.5 67.8 52.5 66.6 58.3" />
+      <path d="M 42 82 C 42 78.2 43.9 76.5 46.5 76.5 C 49.1 76.5 51 78.2 51 82" />
+      <path d="M 53 82 C 53 78.2 54.9 76.5 57.5 76.5 C 60.1 76.5 62 78.2 62 82" />
+    </g>
+
+    <g stroke-width="1.8">
+      <path d="M 42.5 63.8 Q 45.5 66.6 48.5 63.8" />
+      <path d="M 55.5 63.8 Q 58.5 66.6 61.5 63.8" />
+      <path d="M 51 67.6 L 52 68.5 L 53 67.6" />
+      <line x1="52" y1="68.5" x2="52" y2="70.3" />
+      <path d="M 49.2 70.6 C 49.8 71.8 51.4 71.8 52 70.3 C 52.6 71.8 54.2 71.8 54.8 70.6" />
+      <line x1="46.5" y1="79.5" x2="46.5" y2="82" />
+      <line x1="57.5" y1="79.5" x2="57.5" y2="82" />
+    </g>
+
+    <g stroke-width="1.7">
+      <line x1="37.5" y1="66.8" x2="30.5" y2="65.8" />
+      <line x1="37.5" y1="70.0" x2="31.0" y2="71.2" />
+      <line x1="66.5" y1="66.8" x2="73.5" y2="65.8" />
+      <line x1="66.5" y1="70.0" x2="73.0" y2="71.2" />
+    </g>
+  </g>
+
+  <path d="M 101 38 H 111 L 101 49 H 111" stroke-width="2" />
+  <path d="M 112 26 H 120 L 112 35 H 120" stroke-width="1.85" />
+  <path d="M 121 16 H 127.5 L 121 23 H 127.5" stroke-width="1.7" />
+`;
+
+function sleepingCatSvg(size, variant) {
+  const height = Math.round((size * 132) / 144);
+  return (
+    `<svg class="illustration empty-cat-svg empty-cat-svg--${variant}" ` +
+    `width="${size}" height="${height}" viewBox="0 0 144 132" fill="none" ` +
+    'stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" ' +
+    'aria-hidden="true">' +
+    SLEEPING_CAT_PATHS +
+    '</svg>'
+  );
+}
+
 export function emptyCat(size = 156) {
   return (
-    `<svg class="illustration empty-cat" width="${size}" height="${size}" ` +
-    'viewBox="0 0 176 176" fill="none" stroke="currentColor" ' +
-    'stroke-width="2" stroke-linecap="round" stroke-linejoin="round" ' +
-    'aria-hidden="true">' +
-    '<path d="M38 137h104M45 137v11h89v-11"/>' +
-    '<path d="M52 125c0-17 10-28 28-28h34c15 0 24 8 24 21 0 14-11 22-29 22H72c-12 0-20-6-20-15Z"/>' +
-    '<path d="m62 100 4-18 14 10M114 100l-4-18-14 10"/>' +
-    '<path d="M78 113c2 2 5 2 7 0M103 113c2 2 5 2 7 0M93 120h3"/>' +
-    '<path d="M128 116c9-4 14-11 14-19 7 0 10 5 10 10s-5 9-11 9"/>' +
-    '<path d="M134 82c5-2 6-6 4-10M145 78c6-2 8-7 5-12"/>' +
-    '<path d="M136 96c4 0 7-2 9-5"/>' +
-    '</svg>'
+    '<span class="empty-cat" aria-hidden="true">' +
+    sleepingCatSvg(size, 'light') +
+    sleepingCatSvg(size, 'dark') +
+    '</span>'
   );
 }
