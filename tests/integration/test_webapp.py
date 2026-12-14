@@ -21,6 +21,15 @@ FRONTEND_DIR = Path(__file__).resolve().parents[2] / "frontend"
 # (например, Шага 20.2), а не список, поддерживаемый руками.
 LOCAL_ES_IMPORT_RE = re.compile(r"from\s+['\"](\.[^'\"]+)['\"]")
 
+# Версия ассетов в index.html: /app/v/<hash>/js/app.js.
+APP_VERSION_RE = re.compile(r"/app/v/([0-9a-f]+)/js/app\.js")
+
+
+def _asset_version(html: str) -> str:
+    match = APP_VERSION_RE.search(html)
+    assert match, "index.html не содержит версионированных ассетов"
+    return match.group(1)
+
 
 @pytest.fixture
 def webapp_env(monkeypatch: pytest.MonkeyPatch):
@@ -43,8 +52,9 @@ def test_app_index_is_served_with_async_telegram_sdk(client, webapp_env) -> None
 
     html = response.text
     assert 'src="https://telegram.org/js/telegram-web-app.js" async' in html
-    assert 'type="module" src="/app/js/app.js"' in html
-    assert '/app/css/styles.css' in html
+    version = _asset_version(html)
+    assert f'type="module" src="/app/v/{version}/js/app.js"' in html
+    assert f'/app/v/{version}/css/styles.css' in html
     assert 'viewport-fit=cover' in html
 
     assert client.get("/app/").status_code == 200
@@ -62,7 +72,10 @@ def test_app_static_assets_are_served(client, webapp_env) -> None:
     assert "--bg: var(--color-bg)" in css.text
 
     html = client.get("/app").text
-    assert html.index("/app/css/tokens.css") < html.index("/app/css/styles.css")
+    version = _asset_version(html)
+    assert html.index(f"/app/v/{version}/css/tokens.css") < html.index(
+        f"/app/v/{version}/css/styles.css"
+    )
 
     js = client.get("/app/js/app.js")
     assert js.status_code == 200
@@ -549,7 +562,8 @@ def test_app_index_includes_vk_bridge_next_to_telegram(client, webapp_env) -> No
     # Telegram-скрипт остаётся первым: VK Bridge не должен его вытеснять.
     assert html.index("telegram-web-app.js") < html.index(VK_BRIDGE_URL)
     # Локальный ES-модуль грузится после обоих SDK.
-    assert html.index(VK_BRIDGE_URL) < html.index('/app/js/app.js')
+    versioned_app = f"/app/v/{_asset_version(html)}/js/app.js"
+    assert html.index(VK_BRIDGE_URL) < html.index(versioned_app)
 
 
 def test_app_and_static_do_not_block_vk_iframe(client, webapp_env) -> None:
@@ -809,6 +823,31 @@ def test_miniapp_static_revalidates_in_webview(client, webapp_env) -> None:
         response = client.get(path)
         assert response.status_code == 200, path
         assert response.headers.get("cache-control") == "no-cache", path
+
+
+def test_versioned_assets_are_served(client, webapp_env) -> None:
+    """Версия в пути меняет URL модулей и обходит старый кэш WebView."""
+    html = client.get("/app").text
+    version = _asset_version(html)
+
+    for path in (
+        f"/app/v/{version}/css/tokens.css",
+        f"/app/v/{version}/css/styles.css",
+        f"/app/v/{version}/js/app.js",
+        f"/app/v/{version}/js/views/search.js",
+    ):
+        response = client.get(path)
+        assert response.status_code == 200, path
+
+    # Относительные import внутри версии ведут в тот же версионный префикс,
+    # поэтому обновляется вся граф-модулей, а не только app.js.
+    app_js = client.get(f"/app/v/{version}/js/app.js").text
+    specifiers = LOCAL_ES_IMPORT_RE.findall(app_js)
+    assert specifiers, "app.js не содержит локальных ES-импортов"
+    for specifier in specifiers:
+        relative = specifier.removeprefix("./")
+        versioned = client.get(f"/app/v/{version}/js/{relative}")
+        assert versioned.status_code == 200, f"{specifier} -> {versioned.status_code}"
 
 
 def test_dockerfile_copies_design_tokens() -> None:
