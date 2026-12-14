@@ -19,6 +19,7 @@ from bot.formatting import (
     SCHEDULE_DAY_EMPTY_TEXT,
     SCHEDULE_IMPORT_EVEN_HEADER,
     SCHEDULE_IMPORT_ODD_HEADER,
+    SCHEDULE_NO_PARITY_LESSONS_TEXT,
     SCHEDULE_NOT_CONFIGURED_TEXT,
     SCHEDULE_OUTSIDE_HEADER,
     SCHEDULE_PARITY_UNUSED_HINT,
@@ -576,7 +577,47 @@ def test_schedule_week_empty_text_and_nav() -> None:
 
     # Вся область пуста — это «не настроено», а не «занятия не проводятся».
     assert SCHEDULE_NOT_CONFIGURED_TEXT in text
+    assert SCHEDULE_NO_PARITY_LESSONS_TEXT not in text
     assert _buttons(keyboard)[-1] == "sched_cfg"
+
+
+def test_schedule_week_marks_days_without_lessons() -> None:
+    """Пустой день недели подписан, когда расписание вообще настроено."""
+    today = date(2026, 11, 25)  # среда
+    entries = [_slot(1, 0, "Математика")]
+
+    text, _ = format_schedule_week(entries, today=today)
+
+    assert "<b>Понедельник</b> · 23.11" in text
+    assert "• Математика" in text
+    # Дни без пар — короткой строкой с датой, без «•».
+    assert "<b>Вторник</b> · 24.11 — Пар нет." in text
+    assert "<b>Воскресенье</b> · 29.11 — Пар нет." in text
+
+
+def test_schedule_week_does_not_mark_empty_days_when_truncated() -> None:
+    """Если часть пар не влезла, «Пар нет.» по дням не показываем."""
+    entries = [_slot(index, index - 1, f"Предмет {index}") for index in range(1, 5)]
+
+    text, _ = format_schedule_week(entries, limit=2)
+
+    assert "Пар нет." not in text
+    assert "Показаны первые 2 из 4" in text
+
+
+def test_schedule_week_configured_but_empty_week_has_no_day_labels() -> None:
+    """Пустая неделя при настроенном расписании — одна подпись, без 7 строк."""
+    entries = [_slot(1, 0, "Математика", week_type="odd")]
+
+    text, _ = format_schedule_week(
+        entries,
+        schedule_mode="biweekly",
+        current_week_parity="even",
+        today=date(2026, 11, 25),
+    )
+
+    assert SCHEDULE_WEEK_EMPTY_TEXT in text
+    assert "Пар нет." not in text
 
 
 def test_schedule_week_outside_homework_shown_once_on_last_page() -> None:

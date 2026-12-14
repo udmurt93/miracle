@@ -2576,14 +2576,38 @@ def _group_by_weekday_indexed(
     for index, entry in enumerate(entries):
         groups.setdefault(entry.get("weekday"), []).append((index, entry))
 
-    def sort_key(weekday: object) -> tuple[int, str]:
-        if isinstance(weekday, int) and 0 <= weekday <= 6:
-            return (0, f"{weekday:02d}")
-        return (1, str(weekday))
-
     return [
-        (weekday, groups[weekday]) for weekday in sorted(groups, key=sort_key)
+        (weekday, groups[weekday])
+        for weekday in sorted(groups, key=_weekday_sort_key)
     ]
+
+
+def _weekday_sort_key(weekday: object) -> tuple[int, str]:
+    if isinstance(weekday, int) and 0 <= weekday <= 6:
+        return (0, f"{weekday:02d}")
+    return (1, str(weekday))
+
+
+def _fill_empty_weekdays(
+    groups: list[tuple[object, list[tuple[int, dict]]]],
+) -> list[tuple[object, list[tuple[int, dict]]]]:
+    """Дополнить неделю пустыми днями Пн–Вс.
+
+    Дни без пар нужны, чтобы «Пар нет.» отличалось от «расписание не
+    настроено». Нестандартные значения `weekday` остаются в конце, как их и
+    сортировал `_group_by_weekday_indexed`.
+    """
+    known = {
+        weekday: day_entries
+        for weekday, day_entries in groups
+        if isinstance(weekday, int) and 0 <= weekday <= 6
+    }
+    extra = [
+        (weekday, day_entries)
+        for weekday, day_entries in groups
+        if not (isinstance(weekday, int) and 0 <= weekday <= 6)
+    ]
+    return [(weekday, known.get(weekday, [])) for weekday in range(7)] + extra
 
 
 def _week_bounds(active: str, today: date) -> tuple[date, date]:
@@ -2722,6 +2746,9 @@ def _render_schedule_text(
 
     Дни подписаны реальными датами (Пн–Вс выбранной недели), пары — только
     номером и предметом: время/аудитория/преподаватель живут в Mini App.
+    Когда показаны все пары недели, перечислены все дни Пн–Вс: пустые
+    подписаны «Пар нет.». Если расписание не настроено, `empty_text` заменяет
+    весь список, чтобы не писать «Пар нет.» на каждый день.
     """
     lines: list[str] = [_week_header(active, schedule_mode, week_parity)]
     lines.append(_scope_line("personal" if is_personal else "group"))
@@ -2744,11 +2771,20 @@ def _render_schedule_text(
         lines.append("")
         lines.append(empty_text)
     else:
-        for weekday, day_entries in _group_by_weekday_indexed(entries[:shown]):
-            lines.append("")
+        groups = _group_by_weekday_indexed(entries[:shown])
+        # Все дни перечисляем, только когда показаны все пары недели: иначе
+        # «Пар нет.» на невидимой странице соврёт про не показанные слоты.
+        show_empty_days = shown >= total and pages == 1
+        if show_empty_days:
+            groups = _fill_empty_weekdays(groups)
+        for weekday, day_entries in groups:
             title = f"<b>{_weekday_name(weekday)}</b>"
             if isinstance(weekday, int) and 0 <= weekday <= 6:
                 title += f" · {_short_date(week_start + timedelta(days=weekday))}"
+            lines.append("")
+            if not day_entries and show_empty_days:
+                lines.append(f"{title} — {SCHEDULE_NO_PARITY_LESSONS_TEXT}")
+                continue
             lines.append(title)
             for index, entry in day_entries:
                 # Предмет приходит из ответа бэкенда, но фактически его вводил
