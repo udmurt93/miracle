@@ -200,7 +200,6 @@ SCREENS: dict[str, ScreenSpec] = {
             kind=ScreenKind.SUB,
             title="Импорт расписания",
             back="schedule.manage",
-            primary=(ActionID.SCHEDULE_IMPORT_RECOGNIZE,),
             secondary=(
                 ActionID.SCHEDULE_IMPORT_SCOPE,
                 ActionID.SCHEDULE_IMPORT_APPEND,

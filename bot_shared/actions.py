@@ -71,7 +71,6 @@ class ActionID(StrEnum):
     SCHEDULE_CLEAR_CANCEL = "schedule.clear.cancel"
     SCHEDULE_IMPORT_START = "schedule.import.start"
     SCHEDULE_IMPORT_SCOPE = "schedule.import.scope"
-    SCHEDULE_IMPORT_RECOGNIZE = "schedule.import.recognize"
     SCHEDULE_IMPORT_APPEND = "schedule.import.append"
     SCHEDULE_IMPORT_REPLACE = "schedule.import.replace"
     SCHEDULE_IMPORT_REPLACE_CONFIRM = "schedule.import.replace.confirm"
@@ -224,7 +223,6 @@ LEGACY_ALIASES: dict[str, ActionID] = {
     "schedule.clear": ActionID.SCHEDULE_CLEAR_START,
     "schedule.import": ActionID.SCHEDULE_IMPORT_START,
     "schedule.import.scope": ActionID.SCHEDULE_IMPORT_SCOPE,
-    "schedule.import.recognize": ActionID.SCHEDULE_IMPORT_RECOGNIZE,
     "schedule.import.save": ActionID.SCHEDULE_IMPORT_APPEND,
     "schedule.import.append": ActionID.SCHEDULE_IMPORT_APPEND,
     "schedule.import.replace": ActionID.SCHEDULE_IMPORT_REPLACE,

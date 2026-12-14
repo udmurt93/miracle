@@ -235,10 +235,7 @@ SCHEDULE_IMPORT_PROMPT_TEMPLATE = (
     "• таблицу (CSV или XLSX, до 10 МБ)\n"
     "• или список текстом (например: «Пн: математика, физика»)"
 )
-# VK-файлы собираются в одном сообщении: показываем прогресс сбора.
-SCHEDULE_IMPORT_FILES_PROMPT_TEMPLATE = (
-    "{prompt}\n\nПриложено файлов: {count} из {limit}."
-)
+# VK-файлы собираются автоматически: отдельного счётчика и кнопки нет.
 SCHEDULE_IMPORT_PARSE_ERROR_TEXT = (
     "Не удалось разобрать файл или текст. Проверьте формат и попробуйте ещё раз."
 )
@@ -259,8 +256,6 @@ SCHEDULE_IMPORT_SCOPE_LOCKED_TEXT = (
 )
 SCHEDULE_IMPORT_CANCELLED_TEXT = "Импорт отменён."
 SCHEDULE_IMPORT_SAVED_TOAST = "Сохранено"
-SCHEDULE_IMPORT_FILES_ADDED_TEXT = "✅ Файл добавлен."
-SCHEDULE_IMPORT_FILES_ADDED_MANY_TEXT = "✅ Файлы добавлены."
 SCHEDULE_IMPORT_FILES_LIMIT_TEXT = (
     "К импорту можно приложить не больше {limit} файлов."
 )

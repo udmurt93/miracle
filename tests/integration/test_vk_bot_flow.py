@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 from contextlib import asynccontextmanager
 from datetime import date, datetime, time, timedelta, timezone
@@ -23,6 +24,7 @@ from backend.app.routers import schedule as schedule_router
 from bot import api_client
 from vk_bot.bot import VkBot
 from vk_bot.fsm import Fsm
+from vk_bot.handlers import schedule as schedule_handler
 from vk_bot.longpoll import VkCallback, VkMessage
 from vk_bot.profiles import ProfileSync
 from vk_bot.scheduler import process_due_notifications_once
@@ -669,13 +671,6 @@ async def test_vk_schedule_view_and_multi_file_import(session_factory, monkeypat
         await bot.handle_callback(
             user_callback("sched:import_scope", payload={"scope": "group"})
         )
-        await bot.handle_message(
-            user_message("", raw=_photo_raw("https://vk/p1", 1))
-        )
-        await bot.handle_message(
-            user_message("", raw=_photo_raw("https://vk/p2", 2))
-        )
-        assert len(vk.downloaded) == 2
 
         seen: dict = {}
 
@@ -692,10 +687,23 @@ async def test_vk_schedule_view_and_multi_file_import(session_factory, monkeypat
         monkeypatch.setattr(
             schedule_router, "parse_schedule_sources", fake_parser
         )
+        monkeypatch.setattr(schedule_handler, "IMPORT_COLLECT_DELAY", 0)
 
-        await bot.handle_callback(user_callback("sched:recognize"))
+        await bot.handle_message(
+            user_message("", raw=_photo_raw("https://vk/p1", 1))
+        )
+        await bot.handle_message(
+            user_message("", raw=_photo_raw("https://vk/p2", 2))
+        )
+        assert len(vk.downloaded) == 2
+
+        # Файлы распознаются сами, без кнопки «Распознать».
+        for _ in range(100):
+            if any("Химия" in message["text"] for message in vk.sent):
+                break
+            await asyncio.sleep(0.02)
         assert len(seen["images"]) == 2
-        assert "Химия" in vk.edits[-1]["text"]
+        assert "Химия" in vk.sent[-1]["text"]
 
         await bot.handle_callback(
             user_callback("sched:confirm", payload={"mode": "append"})

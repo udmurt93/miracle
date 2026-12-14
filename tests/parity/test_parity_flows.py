@@ -1384,20 +1384,15 @@ async def test_schedule_import_scope_switch_identical(tg, vk, backend):
     tg_screen = _last(await tg.callback("sched_imp:start:group"))
     vk_screen = _last(await vk.callback("sched:imp_start", scope="group"))
     assert ActionID.SCHEDULE_IMPORT_SCOPE in tg_screen.actions
-    # «🤖 Распознать» — platform-only отличие VK (раздел 12.1).
-    assert vk_screen.actions - tg_screen.actions == {
-        ActionID.SCHEDULE_IMPORT_RECOGNIZE
-    }
-    assert tg_screen.actions <= vk_screen.actions
+    # «🤖 Распознать» больше нет: VK распознаёт входящее сообщение сразу.
+    assert vk_screen.actions == tg_screen.actions
 
     tg_switch = _last(await tg.callback("sched_imp:scope:personal"))
     vk_switch = _last(await vk.callback("sched:import_scope", scope="personal"))
 
     assert tg_switch.lines == vk_switch.lines
     assert "область импорта: 👤 личное" in vk_switch.lines
-    assert vk_switch.actions - tg_switch.actions == {
-        ActionID.SCHEDULE_IMPORT_RECOGNIZE
-    }
+    assert vk_switch.actions == tg_switch.actions
 
 
 @pytest.mark.anyio

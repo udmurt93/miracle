@@ -7,6 +7,7 @@ FSM-состояний.
 
 from __future__ import annotations
 
+import asyncio
 import json
 from datetime import date
 
@@ -224,6 +225,10 @@ async def test_schedule_import_collects_file_text_and_saves(
         and payload.get("scope") in ("group", "personal")
         for payload in payloads
     )
+    # Отдельной кнопки «Распознать» нет: источник распознаётся сам.
+    assert not any(
+        payload.get("command") == "sched:recognize" for payload in payloads
+    )
 
     await dispatch_callback(
         fake_bot, callback("sched:import_scope", {"scope": "group"})
@@ -252,14 +257,9 @@ async def test_schedule_import_collects_file_text_and_saves(
     await dispatch_message(fake_bot, message("Понедельник: физика"))
     assert "Химия" in fake_bot.sent[-1]["text"]
     assert calls["draft_schedule"]
-    assert calls["draft_schedule"][-1][2]["files"]
-
-    result = await dispatch_callback(fake_bot, callback("sched:recognize"))
-    assert result is None
     user_id, scope, kwargs = calls["draft_schedule"][-1]
     assert (user_id, scope) == (USER, "group")
     assert kwargs["files"] and kwargs["raw_text"] == "Понедельник: физика"
-    assert "Химия" in fake_bot.edits[-1]["text"]
 
     result = await dispatch_callback(fake_bot, callback("sched:replace"))
 
@@ -282,13 +282,51 @@ async def test_schedule_import_collects_file_text_and_saves(
 
 
 @pytest.mark.anyio
+async def test_schedule_import_file_recognized_without_button(
+    fake_bot, schedule_backend, monkeypatch
+):
+    """Файл без текста сам уходит в LLM после паузы на дособирание."""
+    calls, _ = schedule_backend
+    monkeypatch.setattr(schedule_module, "IMPORT_COLLECT_DELAY", 0)
+
+    await dispatch_callback(fake_bot, callback("sched:import"))
+    await dispatch_message(
+        fake_bot,
+        message(
+            raw={
+                "attachments": [
+                    {
+                        "type": "photo",
+                        "photo": {
+                            "sizes": [
+                                {
+                                    "url": "https://vk/p1",
+                                    "width": 800,
+                                    "height": 600,
+                                }
+                            ]
+                        },
+                    }
+                ]
+            }
+        ),
+    )
+    await asyncio.sleep(0.05)
+
+    assert calls["draft_schedule"]
+    assert calls["draft_schedule"][-1][2]["files"]
+    assert "Химия" in fake_bot.sent[-1]["text"]
+
+
+@pytest.mark.anyio
 async def test_schedule_import_requires_source(fake_bot, schedule_backend):
     calls, _ = schedule_backend
 
     await dispatch_callback(fake_bot, callback("sched:import_scope", {"scope": "personal"}))
-    result = await dispatch_callback(fake_bot, callback("sched:recognize"))
+    commands = _commands(fake_bot.edits[-1]["keyboard"])
+    assert "sched:recognize" not in commands
 
-    assert result["type"] == "show_snackbar"
+    await dispatch_message(fake_bot, message("   "))
     assert calls["draft_schedule"] == []
 
 
@@ -509,31 +547,9 @@ async def test_schedule_import_stale_preview_does_not_save(
 async def test_schedule_import_parse_error_writes_nothing(
     fake_bot, schedule_backend, monkeypatch
 ):
-    """Ошибка распознавания не пишет частично и не теряет ввод."""
-    calls, state = schedule_backend
+    """Ошибка распознавания не пишет частично и не теряет экран ввода."""
+    calls, _ = schedule_backend
     await dispatch_callback(fake_bot, callback("sched:import"))
-    await dispatch_message(
-        fake_bot,
-        message(
-            raw={
-                "attachments": [
-                    {
-                        "type": "photo",
-                        "photo": {
-                            "sizes": [
-                                {
-                                    "url": "https://vk/p1",
-                                    "width": 800,
-                                    "height": 600,
-                                }
-                            ]
-                        },
-                    }
-                ]
-            }
-        ),
-    )
-    assert fake_bot.fsm.get_data(USER)["import_files"]
 
     async def failing_draft(*args, **kwargs):
         calls["draft_schedule"].append((args, kwargs))
@@ -541,19 +557,35 @@ async def test_schedule_import_parse_error_writes_nothing(
 
     monkeypatch.setattr(api_client, "draft_schedule", failing_draft)
 
-    result = await dispatch_callback(fake_bot, callback("sched:recognize"))
+    photo_message = message(
+        raw={
+            "attachments": [
+                {
+                    "type": "photo",
+                    "photo": {
+                        "sizes": [
+                            {
+                                "url": "https://vk/p1",
+                                "width": 800,
+                                "height": 600,
+                            }
+                        ]
+                    },
+                }
+            ]
+        }
+    )
+    await dispatch_message(fake_bot, photo_message)
+    assert fake_bot.fsm.get_data(USER)["import_files"]
 
-    assert result == {
-        "type": "show_snackbar",
-        "text": (
-            "Не удалось разобрать файл или текст. "
-            "Проверьте формат и попробуйте ещё раз."
-        ),
-    }
+    await schedule_module._flush_import_collect(fake_bot, photo_message)
+
+    assert "Не удалось разобрать файл или текст." in fake_bot.sent[-1]["text"]
     assert calls["bulk_save_schedule"] == []
     data = fake_bot.fsm.get_data(USER)
     assert data["import_draft"] is None
-    assert data["import_files"]
+    # Источник забран в запрос: следующий ввод начнёт с чистого листа.
+    assert data["import_files"] == []
     assert fake_bot.fsm.get_state(USER) == schedule_module.STATE_IMPORT_FILES
 
 

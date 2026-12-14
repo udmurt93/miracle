@@ -1490,15 +1490,14 @@ def _import_scope_row(scope: str, can_edit_group: bool) -> list[dict]:
 
 
 def schedule_import_input_keyboard(scope: str, can_edit_group: bool) -> dict:
-    """Экран ввода импорта: область, распознать (VK-only) и отмена.
+    """Экран ввода импорта: область и отмена.
 
-    В TG текст распознаётся сразу, поэтому кнопки «Распознать» там нет —
-    platform-only отличие из раздела 12.1.
+    Источник распознаётся сразу после сообщения, как в TG: отдельной кнопки
+    «Распознать» нет.
     """
     return keyboard(
         [
             _import_scope_row(scope, can_edit_group),
-            [callback_button("🤖 Распознать", "sched:recognize")],
             [callback_button(BTN_CANCEL, "sched:cancel")],
         ],
         inline=True,

@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import html
 import logging
 import re
@@ -57,10 +58,7 @@ from bot_shared.texts import (
     SCHEDULE_IMPORT_CANCELLED_TEXT,
     SCHEDULE_IMPORT_DISCARD_CONFIRM_TEXT,
     SCHEDULE_IMPORT_EMPTY_TEXT,
-    SCHEDULE_IMPORT_FILES_ADDED_MANY_TEXT,
-    SCHEDULE_IMPORT_FILES_ADDED_TEXT,
     SCHEDULE_IMPORT_FILES_LIMIT_TEXT,
-    SCHEDULE_IMPORT_FILES_PROMPT_TEMPLATE,
     SCHEDULE_IMPORT_PARSE_ERROR_TEXT,
     SCHEDULE_IMPORT_PROMPT_TEMPLATE,
     SCHEDULE_IMPORT_REPLACE_CONFIRM_TEXT,
@@ -82,6 +80,9 @@ SCHEDULE_STATES = frozenset(
 )
 
 MAX_IMPORT_FILES = 10
+# Пауза на дособирание частей альбома: VK может прислать выбранные фото
+# несколькими сообщениями подряд, как TG-альбом.
+IMPORT_COLLECT_DELAY = 0.7
 SCOPES = ("group", "personal")
 WEEK_VIEWS = (bots_fmt.SCHEDULE_NAV_THIS_WEEK, bots_fmt.SCHEDULE_NAV_NEXT_WEEK)
 VIEW_OFFSETS = {
@@ -231,6 +232,7 @@ def _remember_view_context(
 
 def _clear_keep_view_context(bot, user_id: int) -> None:
     """Сбросить ввод/черновик, не теряя вкладку, область и страницу."""
+    _cancel_import_collect(user_id)
     context = bot.fsm.get_data(user_id).get(VIEW_CONTEXT_KEY)
     bot.fsm.set_state(user_id, None)
     bot.fsm.set_data(user_id, {})
@@ -1293,16 +1295,11 @@ def _import_scope_label(scope: str) -> str:
     )
 
 
-def _import_prompt_text(scope: str, files_count: int = 0) -> str:
-    """Приглашение экрана ввода импорта; VK показывает счётчик файлов."""
-    text = SCHEDULE_IMPORT_PROMPT_TEMPLATE.format(
+def _import_prompt_text(scope: str) -> str:
+    """Приглашение экрана ввода импорта."""
+    return SCHEDULE_IMPORT_PROMPT_TEMPLATE.format(
         scope=_import_scope_label(scope)
     )
-    if files_count:
-        text = SCHEDULE_IMPORT_FILES_PROMPT_TEMPLATE.format(
-            prompt=text, count=files_count, limit=MAX_IMPORT_FILES
-        )
-    return text
 
 
 def _import_can_edit_group(data: dict) -> bool:
@@ -1316,9 +1313,59 @@ def _import_input_keyboard(data: dict) -> dict:
     )
 
 
+# Отложенное распознавание после вложений: VK может слать части альбома
+# отдельными сообщениями. Один таймер на пользователя, новый ввод его сдвигает.
+_IMPORT_COLLECT_TASKS: dict[int, asyncio.Task] = {}
+
+
+def _cancel_import_collect(user_id: int) -> None:
+    """Отменить ожидающее авто-распознавание пользователя."""
+    task = _IMPORT_COLLECT_TASKS.pop(user_id, None)
+    if task is not None and not task.done():
+        task.cancel()
+
+
+def _schedule_import_collect(bot, message) -> None:
+    """Запустить авто-распознавание после паузы на дособирание файлов."""
+    user_id = _user_id(message)
+    _cancel_import_collect(user_id)
+    _IMPORT_COLLECT_TASKS[user_id] = asyncio.create_task(
+        _collect_import_after_delay(bot, message)
+    )
+
+
+async def _collect_import_after_delay(bot, message) -> None:
+    try:
+        await asyncio.sleep(IMPORT_COLLECT_DELAY)
+    except asyncio.CancelledError:
+        return
+    _IMPORT_COLLECT_TASKS.pop(_user_id(message), None)
+    try:
+        await _flush_import_collect(bot, message)
+    except asyncio.CancelledError:
+        raise
+    except Exception:  # noqa: BLE001 — фоновая задача не должна падать молча
+        logger.exception(
+            "Failed to recognize VK schedule import for %s", _user_id(message)
+        )
+
+
+async def _flush_import_collect(bot, message) -> None:
+    """Распознать накопленный источник, если импорт всё ещё активен."""
+    user_id = _user_id(message)
+    _cancel_import_collect(user_id)
+    if bot.fsm.get_state(user_id) != STATE_IMPORT_FILES:
+        return
+    data = bot.fsm.get_data(user_id)
+    if not (data.get("import_files") or data.get("import_text")):
+        return
+    await _recognize(bot, message)
+
+
 async def _start_import(bot, event, scope: str | None = None) -> None:
     """Открыть `schedule.import` в выбранной области."""
     user_id = _user_id(event)
+    _cancel_import_collect(user_id)
     try:
         status = await _load_status(user_id)
     except (ApiError, httpx.HTTPError) as error:
@@ -1346,6 +1393,7 @@ async def _start_import(bot, event, scope: str | None = None) -> None:
         import_text=None,
         import_draft=None,
         import_has_existing=None,
+        import_source_seq=0,
     )
     await _show(
         bot,
@@ -1358,6 +1406,7 @@ async def _start_import(bot, event, scope: str | None = None) -> None:
 async def _import_scope(bot, event, scope: str) -> None:
     """Сменить область на экране ввода: незавершённый ввод сбрасывается."""
     user_id = _user_id(event)
+    _cancel_import_collect(user_id)
     if scope not in SCOPES:
         return
     try:
@@ -1390,6 +1439,7 @@ async def _import_scope(bot, event, scope: str) -> None:
         import_text=None,
         import_draft=None,
         import_has_existing=None,
+        import_source_seq=0,
     )
     await _show(
         bot,
@@ -1398,16 +1448,6 @@ async def _import_scope(bot, event, scope: str) -> None:
         schedule_import_input_keyboard(scope, is_owner),
     )
     return None
-
-
-async def _show_import_prompt(bot, event, toast: str | None = None) -> None:
-    data = bot.fsm.get_data(_user_id(event))
-    scope = str(data.get("import_scope") or "personal")
-    files = list(data.get("import_files") or [])
-    text = _import_prompt_text(scope, files_count=len(files))
-    if toast:
-        text = f"{toast}\n\n{text}"
-    await _show(bot, event, text, _import_input_keyboard(data))
 
 
 async def _import_has_existing(user_id: int, scope: str) -> bool | None:
@@ -1436,16 +1476,50 @@ def _import_api_error(error: ApiError) -> str:
     return GENERIC_ERROR_TEXT
 
 
-async def _recognize(bot, event) -> dict | None:
+def _bump_import_source(bot, user_id: int) -> int:
+    """Новый источник: старый ответ LLM не должен перебить актуальный."""
+    data = bot.fsm.get_data(user_id)
+    sequence = int(data.get("import_source_seq") or 0) + 1
+    bot.fsm.update_data(user_id, import_source_seq=sequence)
+    return sequence
+
+
+def _import_source_current(bot, user_id: int, scope: str, sequence: int) -> bool:
+    if bot.fsm.get_state(user_id) != STATE_IMPORT_FILES:
+        return False
+    data = bot.fsm.get_data(user_id)
+    return (
+        str(data.get("import_scope") or "personal") == scope
+        and int(data.get("import_source_seq") or 0) == sequence
+    )
+
+
+async def _recognize(bot, event) -> None:
+    """Распознать текущий источник и показать предпросмотр.
+
+    Ошибки показываются сообщением (а не snackbar): в VK распознавание
+    запускается входящим сообщением, а не нажатием кнопки.
+    """
     user_id = _user_id(event)
     if bot.fsm.get_state(user_id) != STATE_IMPORT_FILES:
-        return _snackbar(SCHEDULE_IMPORT_STALE_TEXT)
+        await _show(bot, event, SCHEDULE_IMPORT_STALE_TEXT)
+        return
     data = bot.fsm.get_data(user_id)
     scope = str(data.get("import_scope") or "personal")
+    sequence = int(data.get("import_source_seq") or 0)
     files = list(data.get("import_files") or [])
     raw_text = data.get("import_text")
     if not files and not raw_text:
-        return _snackbar(SCHEDULE_IMPORT_EMPTY_TEXT)
+        await _show(
+            bot, event, SCHEDULE_IMPORT_EMPTY_TEXT, _import_input_keyboard(data)
+        )
+        return
+
+    # Источник уже забран в локальные переменные: следующий файл/текст
+    # начнёт новый источник, а не дополнит уже отправленный в LLM.
+    bot.fsm.update_data(
+        user_id, import_files=[], import_text=None, import_draft=None
+    )
     try:
         draft = await api_client.draft_schedule(
             user_id,
@@ -1458,24 +1532,46 @@ async def _recognize(bot, event) -> dict | None:
         _log_error(error, "draft_schedule")
         if error.status_code in (403, 404):
             _clear_keep_view_context(bot, user_id)
+            await _show(
+                bot,
+                event,
+                _import_api_error(error),
+                onboarding_keyboard() if error.status_code == 404 else None,
+            )
+            return
         # 400/413/5xx оставляют экран ввода: пользователь повторит ввод.
-        return _snackbar(_import_api_error(error))
+        if _import_source_current(bot, user_id, scope, sequence):
+            await _show(
+                bot, event, _import_api_error(error), _import_input_keyboard(data)
+            )
+        return
     except httpx.HTTPError as error:
         _log_error(error, "draft_schedule")
-        return _snackbar(SERVICE_UNAVAILABLE_TEXT)
+        if _import_source_current(bot, user_id, scope, sequence):
+            await _show(
+                bot,
+                event,
+                SERVICE_UNAVAILABLE_TEXT,
+                _import_input_keyboard(data),
+            )
+        return
 
+    if not _import_source_current(bot, user_id, scope, sequence):
+        return
     if not (draft.get("slots") or []):
-        # Ошибка распознавания не пишет частичные данные и не теряет ввод.
-        bot.fsm.update_data(user_id, import_draft=None)
+        # Ошибка распознавания не пишет частичные данные.
         await _show(
             bot, event, SCHEDULE_IMPORT_EMPTY_TEXT, _import_input_keyboard(data)
         )
-        return None
+        return
 
     has_existing = await _import_has_existing(user_id, scope)
     if has_existing is None:
         _clear_keep_view_context(bot, user_id)
-        return _snackbar(NOT_IN_GROUP_TEXT)
+        await _show(bot, event, NOT_IN_GROUP_TEXT)
+        return
+    if not _import_source_current(bot, user_id, scope, sequence):
+        return
 
     bot.fsm.update_data(
         user_id,
@@ -1488,7 +1584,6 @@ async def _recognize(bot, event) -> dict | None:
     await _show(
         bot, event, text, schedule_draft_keyboard(has_existing)
     )
-    return None
 
 
 def _fresh_preview(data: dict) -> bool:
@@ -1613,9 +1708,16 @@ async def _start_discard(bot, event) -> dict | None:
 
 
 async def _collect_file(bot, message) -> bool:
-    """Добавить вложения сообщения в набор импорта."""
+    """Добавить вложения сообщения и запустить авто-распознавание."""
     user_id = _user_id(message)
     data = bot.fsm.get_data(user_id)
+    if data.get("import_draft"):
+        # Новый файл после предпросмотра — новый источник. Старые кнопки
+        # предпросмотра станут stale: черновика больше нет.
+        bot.fsm.update_data(
+            user_id, import_files=[], import_text=None, import_draft=None
+        )
+        data = bot.fsm.get_data(user_id)
     files = list(data.get("import_files") or [])
     incoming_list = media.extract_attachments(message.raw)
     if not incoming_list:
@@ -1648,14 +1750,14 @@ async def _collect_file(bot, message) -> bool:
         added += 1
     if added == 0:
         return True
-    bot.fsm.update_data(user_id, import_files=files)
-    await _show_import_prompt(
-        bot,
-        message,
-        SCHEDULE_IMPORT_FILES_ADDED_TEXT
-        if added == 1
-        else SCHEDULE_IMPORT_FILES_ADDED_MANY_TEXT,
-    )
+    _bump_import_source(bot, user_id)
+    updates: dict = {"import_files": files}
+    caption = (message.text or "").strip()
+    if caption and not data.get("import_text"):
+        # Подпись к фото — часть того же источника, как caption в TG.
+        updates["import_text"] = caption
+    bot.fsm.update_data(user_id, **updates)
+    _schedule_import_collect(bot, message)
     return True
 
 
@@ -1855,9 +1957,6 @@ async def handle_callback(bot, callback) -> dict | None:
             bot, callback, str(payload.get("scope") or "")
         )
 
-    if command == "sched:recognize":
-        return await _recognize(bot, callback)
-
     if command == "sched:confirm":
         return await _confirm(
             bot, callback, str(payload.get("mode") or "append")
@@ -1927,11 +2026,11 @@ async def handle_state_text(bot, message) -> bool:
         return False
     text = (message.text or "").strip()
     if text:
-        data = bot.fsm.get_data(user_id)
-        existing = (data.get("import_text") or "").strip()
-        combined = f"{existing}\n{text}".strip() if existing else text
-        bot.fsm.update_data(user_id, import_text=combined)
-        # Как в TG: текст распознаётся сразу, без отдельной кнопки.
+        _cancel_import_collect(user_id)
+        _bump_import_source(bot, user_id)
+        # Как в TG: текст распознаётся сразу, без отдельной кнопки. Файлы,
+        # накопленные до текста, считаем частью того же сообщения-источника.
+        bot.fsm.update_data(user_id, import_text=text, import_draft=None)
         await _recognize(bot, message)
     return True
 

@@ -384,7 +384,6 @@ _VK_COMMAND_ACTIONS = {
     "sched:imp_start": "schedule.import",
     "sched:import": "schedule.import",
     "sched:import_scope": "schedule.import.scope",
-    "sched:recognize": "schedule.import.recognize",
     "sched:confirm": "schedule.import.save",
     "sched:replace": "schedule.import.replace",
     "sched:replace_ok": "schedule.import.replace.confirm",
