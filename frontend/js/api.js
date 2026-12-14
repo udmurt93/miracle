@@ -204,11 +204,22 @@ export function searchHomework(q) {
   return request(`/homework/search${query({ q })}`);
 }
 
-/** Черновой разбор текста. scope: "group" (нужно право публикации) | "personal". */
-export function draftHomework(rawText, scope = 'group') {
+/**
+ * Черновой разбор текста. scope: "group" (нужно право публикации) | "personal".
+ * clarifications — ответы пользователя на уточняющие вопросы ИИ.
+ */
+export function draftHomework(rawText, scope = 'group', clarifications = []) {
   return request('/homework/draft', {
     method: 'POST',
-    body: { raw_text: rawText, scope },
+    body: { raw_text: rawText, scope, clarifications },
+  });
+}
+
+/** Черновой разбор свободной правки задания; в БД ничего не пишется. */
+export function draftHomeworkEdit(homeworkId, rawText, clarifications = []) {
+  return request(`/homework/${homeworkId}/edit-draft`, {
+    method: 'POST',
+    body: { raw_text: rawText, clarifications },
   });
 }
 

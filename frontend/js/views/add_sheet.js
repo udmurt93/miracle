@@ -12,6 +12,8 @@ const MAX_FILES = 5;
 const MAX_FILE_BYTES = 10 * 1024 * 1024;
 const SCOPE_GROUP = 'group';
 const SCOPE_PERSONAL = 'personal';
+// Как в ботах: не крутим уточнения бесконечно, после лимита — ручной ввод.
+const MAX_CLARIFICATION_ROUNDS = 5;
 
 /**
  * Есть ли у текущего пользователя право публиковать в группу (Шаг 23.2).
@@ -66,6 +68,11 @@ export function openAddSheet(ctx) {
     draft: null,
     manual: false,
     edits: null,
+    // Ответы на уточняющие вопросы ИИ: исходный текст остаётся rawText,
+    // а clarifications накапливаются между повторными запросами.
+    clarifications: [],
+    clarifyOpen: false,
+    clarifyText: '',
     busy: false,
     // Без права публикации единственная возможная область — личная.
     scope: canPost ? SCOPE_GROUP : SCOPE_PERSONAL,
@@ -249,6 +256,10 @@ export function openAddSheet(ctx) {
     textarea.value = state.rawText;
     textarea.addEventListener('input', () => {
       state.rawText = textarea.value;
+      // Старые уточнения относились к другому тексту — не подмешиваем их.
+      state.clarifications = [];
+      state.clarifyOpen = false;
+      state.clarifyText = '';
     });
 
     const recognize = el('button', {
@@ -269,7 +280,11 @@ export function openAddSheet(ctx) {
         recognize.textContent = 'Распознаём…';
         hideError();
         try {
-          state.draft = await ctx.api.draftHomework(text, state.scope);
+          state.draft = await ctx.api.draftHomework(
+            text,
+            state.scope,
+            state.clarifications,
+          );
           ctx.haptic('success');
           openPreview(state.draft, false);
         } catch (e) {
@@ -331,6 +346,10 @@ export function openAddSheet(ctx) {
       deadline: draft?.deadline || '',
       fromSchedule: Boolean(draft?.deadline_from_schedule) && !manual,
     };
+    // Если модель просит уточнение — сразу показываем поле ответа, но не
+    // блокируем ручную правку и сохранение.
+    state.clarifyOpen = !manual && Boolean(draft?.needs_clarification);
+    state.clarifyText = '';
     renderPreview();
   };
 
@@ -406,6 +425,117 @@ export function openAddSheet(ctx) {
       ),
     );
 
+    const clarifyBlock = () => {
+      if (state.manual || !state.draft) {
+        return null;
+      }
+      const question = state.draft.clarification_question || '';
+      if (!state.clarifyOpen && !state.draft.needs_clarification) {
+        return null;
+      }
+
+      if (!state.clarifyOpen) {
+        return el(
+          'div',
+          { class: 'clarify-banner' },
+          el('div', { class: 'clarify-title', text: '❓ Нужно уточнение' }),
+          question ? el('div', { class: 'clarify-text', text: question }) : null,
+          el(
+            'div',
+            { class: 'clarify-actions' },
+            el('button', {
+              class: 'btn btn-secondary btn-small',
+              type: 'button',
+              text: 'Уточнить',
+              onClick: () => {
+                state.clarifyOpen = true;
+                renderPreview();
+              },
+            }),
+          ),
+        );
+      }
+
+      const input = el('textarea', {
+        class: 'textarea',
+        rows: '3',
+        placeholder: 'Напишите уточнение одним сообщением',
+      });
+      input.value = state.clarifyText;
+      input.addEventListener('input', () => {
+        state.clarifyText = input.value;
+      });
+
+      const submit = el('button', {
+        class: 'btn btn-primary btn-small',
+        type: 'button',
+        text: 'Уточнить',
+        onClick: () => submitClarification(submit),
+      });
+
+      return el(
+        'div',
+        { class: 'clarify-banner' },
+        el('div', { class: 'clarify-title', text: '❓ Нужно уточнение' }),
+        question ? el('div', { class: 'clarify-text', text: question }) : null,
+        input,
+        el('div', { class: 'clarify-actions' }, submit),
+      );
+    };
+
+    async function submitClarification(button) {
+      if (state.busy) {
+        return;
+      }
+      const text = state.clarifyText.trim();
+      if (!text) {
+        showError('Введите уточнение');
+        return;
+      }
+      if (state.clarifications.length >= MAX_CLARIFICATION_ROUNDS) {
+        state.manual = true;
+        state.clarifyOpen = false;
+        renderPreview();
+        showError('Слишком много уточнений. Заполните задание вручную.');
+        return;
+      }
+
+      state.busy = true;
+      button.disabled = true;
+      button.textContent = 'Уточняем…';
+      hideError();
+      const clarifications = [...state.clarifications, text];
+      try {
+        const nextDraft = await ctx.api.draftHomework(
+          state.rawText,
+          state.scope,
+          clarifications,
+        );
+        state.clarifications = clarifications;
+        ctx.haptic('success');
+        if (
+          nextDraft.needs_clarification &&
+          clarifications.length >= MAX_CLARIFICATION_ROUNDS
+        ) {
+          openPreview(nextDraft, true);
+          showError('Не удалось уточнить задание. Заполните его вручную.');
+          return;
+        }
+        openPreview(nextDraft, false);
+      } catch (e) {
+        ctx.haptic('error');
+        state.clarifyOpen = true;
+        renderPreview();
+        showError(
+          e.status === 503
+            ? 'ИИ временно недоступен. Заполните задание вручную.'
+            : e.detail || 'Не удалось уточнить задание',
+        );
+      } finally {
+        state.busy = false;
+      }
+    }
+
     const duplicateBanner =
       draft.is_duplicate && !state.manual
         ? el(
@@ -446,12 +576,24 @@ export function openAddSheet(ctx) {
       type: 'button',
       text: '← Назад к тексту',
       onClick: () => {
+        state.draft = null;
+        state.manual = false;
         state.edits = null;
+        state.clarifications = [];
+        state.clarifyOpen = false;
+        state.clarifyText = '';
         renderComposer();
       },
     });
 
-    body.replaceChildren(scopeBlock(), fields, duplicateBanner, filesBlock(), error);
+    body.replaceChildren(
+      scopeBlock(),
+      fields,
+      clarifyBlock(),
+      duplicateBanner,
+      filesBlock(),
+      error,
+    );
     footer.replaceChildren(saveButton, back);
 
     async function save({ forceDuplicate = false } = {}) {

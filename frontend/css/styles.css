@@ -1314,6 +1314,62 @@ a:focus-visible {
   flex: 1;
 }
 
+/* --- Уточнение черновика и свободная правка через ИИ --- */
+
+.clarify-banner,
+.edit-assist {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 13px;
+  border: 1px solid var(--border-strong);
+  border-radius: 14px;
+  background: var(--bg);
+}
+
+.edit-assist {
+  margin-bottom: 14px;
+}
+
+.clarify-title,
+.edit-assist-title {
+  font-size: 14px;
+  font-weight: 650;
+}
+
+.clarify-text,
+.edit-assist-hint {
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.clarify-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 2px;
+}
+
+.clarify-actions .btn {
+  flex: 1;
+}
+
+.preview-changes {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.preview-change {
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: var(--card);
+  font-size: 13px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
 .visually-hidden {
   position: absolute;
   width: 1px;
@@ -1523,6 +1579,12 @@ a:focus-visible {
   padding: 10px 18px calc(16px + var(--app-safe-bottom));
   border-top: 1px solid var(--divider);
   background: var(--bg);
+}
+
+.modal-footer-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
 }
 
 /* --- Lightbox --- */

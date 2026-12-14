@@ -65,6 +65,34 @@ def test_app_static_assets_are_served(client, webapp_env) -> None:
     assert "waitForPlatform" in platform.text
 
 
+def test_miniapp_homework_clarification_and_text_edit_are_wired(
+    client, webapp_env
+) -> None:
+    """Mini App отправляет уточнения и умеет свободную LLM-правку задания.
+
+    JS-раннера в проекте нет, поэтому проверяем статическую проводку: клиент
+    отправляет `clarifications` в draft и edit-draft, а вьюхи содержат нужные
+    обработчики и лимиты раундов.
+    """
+    api = client.get("/app/js/api.js")
+    assert api.status_code == 200
+    assert "export function draftHomeworkEdit(" in api.text
+    assert "clarifications" in api.text
+    assert "/edit-draft" in api.text
+
+    add_sheet = client.get("/app/js/views/add_sheet.js")
+    assert add_sheet.status_code == 200
+    assert "clarification_question" in add_sheet.text
+    assert "MAX_CLARIFICATION_ROUNDS" in add_sheet.text
+    assert "draftHomework(" in add_sheet.text
+
+    task_modal = client.get("/app/js/views/task_modal.js")
+    assert task_modal.status_code == 200
+    assert "draftHomeworkEdit" in task_modal.text
+    assert "patchFromEditFields" in task_modal.text
+    assert "MAX_EDIT_CLARIFICATION_ROUNDS" in task_modal.text
+
+
 def test_all_local_es_imports_exist_and_are_served(client, webapp_env) -> None:
     """Все относительные import в frontend/js должны резолвиться и отдаваться.
 
@@ -238,7 +266,10 @@ def test_api_client_has_personal_homework_methods(client, webapp_env) -> None:
     assert "export function updateHomework(" in text
     assert "export function deleteHomework(" in text
     assert "export function deleteAttachment(" in text
-    assert "export function draftHomework(rawText, scope = 'group')" in text
+    assert (
+        "export function draftHomework(rawText, scope = 'group', clarifications = [])"
+        in text
+    )
     assert "scope," in text
 
 
@@ -255,7 +286,8 @@ def test_add_sheet_has_scope_switch(client, webapp_env) -> None:
     assert "Для себя" in text
     assert "задание сохранится как личное" in text
     # Область уходит и в черновик, и в сохранение.
-    assert "draftHomework(text, state.scope)" in text
+    assert "ctx.api.draftHomework(" in text
+    assert "state.scope," in text
     assert "scope: state.scope" in text
 
 

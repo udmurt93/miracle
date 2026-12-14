@@ -14,12 +14,15 @@ import {
   el,
   fileToBase64,
   formatBytes,
+  formatDate,
   icon,
   personalBadge,
 } from '../ui.js';
 
 const MAX_FILES = 5;
 const MAX_FILE_BYTES = 10 * 1024 * 1024;
+// Как в ботах: после пяти уточнений переходим к ручной правке.
+const MAX_EDIT_CLARIFICATION_ROUNDS = 5;
 
 const DEADLINE_SCHEDULE = 'schedule';
 const DEADLINE_DATE = 'date';
@@ -157,11 +160,74 @@ function editPayload(edit) {
   return payload;
 }
 
+/**
+ * Preview LLM-правки → PATCH. Повторяет ботовый маппинг: при сроке «по
+ * расписанию» дату не отправляем вовсе, иначе явный deadline (в том числе
+ * null) и признак deadline_from_schedule.
+ */
+function patchFromEditFields(fields) {
+  const after = {};
+  for (const entry of fields || []) {
+    after[entry.field] = entry.after;
+  }
+
+  const patch = {};
+  if ('subject' in after) {
+    patch.subject = after.subject;
+  }
+  if ('description' in after) {
+    patch.description = after.description;
+  }
+  if (after.deadline_from_schedule === true) {
+    patch.deadline_from_schedule = true;
+    return patch;
+  }
+  if ('deadline' in after) {
+    patch.deadline = after.deadline;
+  }
+  if ('deadline_from_schedule' in after) {
+    patch.deadline_from_schedule = Boolean(after.deadline_from_schedule);
+  }
+  return patch;
+}
+
+function editFieldValue(field, value) {
+  if (field === 'subject') {
+    return value || 'без предмета';
+  }
+  if (field === 'description') {
+    return value || 'пусто';
+  }
+  if (field === 'deadline') {
+    return value ? formatDate(value) : 'без срока';
+  }
+  return String(value ?? '');
+}
+
+function editFieldLine(entry) {
+  if (entry.field === 'deadline_from_schedule') {
+    return `📅 Срок: ${entry.after ? 'по расписанию' : 'по дате'}`;
+  }
+  const labels = {
+    subject: '📚 Предмет',
+    description: '📝 Описание',
+    deadline: '📅 Срок',
+  };
+  const label = labels[entry.field] || entry.field;
+  return `${label}: ${editFieldValue(entry.field, entry.before)} → ${editFieldValue(
+    entry.field,
+    entry.after,
+  )}`;
+}
+
 export function openTask(item, ctx) {
   const urls = [];
   let current = item;
   let mode = 'view';
   let edit = null;
+  // Состояние свободной правки через ИИ: исходный текст, накопленные
+  // уточнения и текущий preview от backend.
+  let editAssist = null;
   let busy = false;
 
   const cleanup = () => {
@@ -193,6 +259,14 @@ export function openTask(item, ctx) {
       deadlineMode: deadlineModeFrom(current),
       deadline: current.deadline || '',
     };
+    editAssist = {
+      rawText: '',
+      clarifications: [],
+      draft: null,
+      clarifyText: '',
+      view: 'fields',
+      error: '',
+    };
     mode = 'edit';
     ctx.haptic('selection');
     rerender();
@@ -200,9 +274,21 @@ export function openTask(item, ctx) {
 
   const cancelEdit = () => {
     edit = null;
+    editAssist = null;
     mode = 'view';
     rerender();
   };
+
+  function finishEdit(updated, message) {
+    current = updated || current;
+    edit = null;
+    editAssist = null;
+    mode = 'view';
+    ctx.haptic('success');
+    ctx.toast(message);
+    rerender();
+    return ctx.refreshCurrent();
+  }
 
   async function saveEdit(saveButton) {
     if (busy) {
@@ -218,13 +304,7 @@ export function openTask(item, ctx) {
     saveButton.textContent = 'Сохраняем…';
     try {
       const updated = await ctx.api.updateHomework(current.id, editPayload(edit));
-      current = updated || current;
-      edit = null;
-      mode = 'view';
-      ctx.haptic('success');
-      ctx.toast('Задание обновлено');
-      rerender();
-      await ctx.refreshCurrent();
+      await finishEdit(updated, 'Задание обновлено');
     } catch (error) {
       ctx.haptic('error');
       ctx.toast(error.detail || 'Не удалось сохранить изменения');
@@ -233,6 +313,174 @@ export function openTask(item, ctx) {
       saveButton.disabled = false;
       saveButton.textContent = 'Сохранить';
     }
+  }
+
+  function handleEditDraft(draft) {
+    if (!editAssist) {
+      return;
+    }
+    editAssist.draft = draft;
+    editAssist.error = '';
+    if (draft.needs_clarification) {
+      if (editAssist.clarifications.length >= MAX_EDIT_CLARIFICATION_ROUNDS) {
+        editAssist.view = 'fields';
+        editAssist.draft = null;
+        editAssist.error = 'Не удалось уточнить правку. Измените поля вручную.';
+        rerender();
+        return;
+      }
+      editAssist.clarifyText = '';
+      editAssist.view = 'clarify';
+      rerender();
+      return;
+    }
+    editAssist.clarifyText = '';
+    editAssist.view = 'preview';
+    rerender();
+  }
+
+  async function requestEditDraft(button) {
+    if (busy || !editAssist) {
+      return;
+    }
+    const text = editAssist.rawText.trim();
+    if (!text) {
+      ctx.haptic('error');
+      editAssist.error = 'Опишите, что изменить';
+      rerender();
+      return;
+    }
+
+    busy = true;
+    button.disabled = true;
+    button.textContent = 'Распознаём…';
+    editAssist.error = '';
+    try {
+      const draft = await ctx.api.draftHomeworkEdit(
+        current.id,
+        text,
+        editAssist.clarifications,
+      );
+      handleEditDraft(draft);
+    } catch (error) {
+      ctx.haptic('error');
+      if (!editAssist) {
+        return;
+      }
+      editAssist.error =
+        error.status === 503 || error.status === 0
+          ? 'ИИ временно недоступен. Измените поля вручную.'
+          : error.detail || 'Не удалось распознать правку';
+      rerender();
+    } finally {
+      busy = false;
+      if (button.isConnected) {
+        button.disabled = false;
+        button.textContent = 'Распознать';
+      }
+    }
+  }
+
+  async function submitEditClarification(button) {
+    if (busy || !editAssist) {
+      return;
+    }
+    const text = editAssist.clarifyText.trim();
+    if (!text) {
+      editAssist.error = 'Введите уточнение';
+      rerender();
+      return;
+    }
+    if (editAssist.clarifications.length >= MAX_EDIT_CLARIFICATION_ROUNDS) {
+      editAssist.view = 'fields';
+      editAssist.error = 'Слишком много уточнений. Измените поля вручную.';
+      rerender();
+      return;
+    }
+
+    busy = true;
+    button.disabled = true;
+    button.textContent = 'Уточняем…';
+    editAssist.error = '';
+    const clarifications = [...editAssist.clarifications, text];
+    try {
+      const draft = await ctx.api.draftHomeworkEdit(
+        current.id,
+        editAssist.rawText,
+        clarifications,
+      );
+      editAssist.clarifications = clarifications;
+      handleEditDraft(draft);
+    } catch (error) {
+      ctx.haptic('error');
+      if (!editAssist) {
+        return;
+      }
+      editAssist.error =
+        error.status === 503 || error.status === 0
+          ? 'ИИ временно недоступен. Измените поля вручную.'
+          : error.detail || 'Не удалось уточнить правку';
+      rerender();
+    } finally {
+      busy = false;
+      if (button.isConnected) {
+        button.disabled = false;
+        button.textContent = 'Уточнить';
+      }
+    }
+  }
+
+  async function applyEditDraft(button) {
+    if (busy || !editAssist?.draft?.has_changes) {
+      return;
+    }
+    const patch = patchFromEditFields(editAssist.draft.fields);
+    if (!Object.keys(patch).length) {
+      editAssist.error = 'Изменений нет';
+      rerender();
+      return;
+    }
+
+    busy = true;
+    button.disabled = true;
+    button.textContent = 'Применяем…';
+    editAssist.error = '';
+    try {
+      const updated = await ctx.api.updateHomework(current.id, patch);
+      await finishEdit(updated, 'Задание обновлено');
+    } catch (error) {
+      ctx.haptic('error');
+      if (!editAssist) {
+        return;
+      }
+      editAssist.error = error.detail || 'Не удалось применить изменения';
+      rerender();
+    } finally {
+      busy = false;
+      if (button.isConnected) {
+        button.disabled = false;
+        button.textContent = 'Применить изменения';
+      }
+    }
+  }
+
+  function showEditFields() {
+    if (!editAssist) {
+      return;
+    }
+    editAssist.view = 'fields';
+    editAssist.error = '';
+    rerender();
+  }
+
+  function openEditClarify() {
+    if (!editAssist) {
+      return;
+    }
+    editAssist.view = 'clarify';
+    editAssist.clarifyText = '';
+    editAssist.error = '';
+    rerender();
   }
 
   async function removeAttachment(attachment) {
@@ -502,8 +750,217 @@ export function openTask(item, ctx) {
     ];
   }
 
+  function editPreviewNodes() {
+    const draft = editAssist?.draft || {};
+    const hasChanges = Boolean(draft.has_changes);
+    const lines = (draft.fields || []).map(editFieldLine);
+
+    const applyButton = el('button', {
+      class: 'btn btn-primary btn-block',
+      type: 'button',
+      text: 'Применить изменения',
+      onClick: () => applyEditDraft(applyButton),
+    });
+
+    const backButton = el('button', {
+      class: 'btn btn-secondary',
+      type: 'button',
+      text: 'Назад',
+      onClick: showEditFields,
+    });
+
+    const clarifyButton = el('button', {
+      class: 'btn btn-secondary',
+      type: 'button',
+      text: 'Уточнить',
+      onClick: openEditClarify,
+    });
+
+    const cancelButton = el('button', {
+      class: 'btn btn-secondary',
+      type: 'button',
+      text: 'Отмена',
+      onClick: cancelEdit,
+    });
+
+    return [
+      el(
+        'header',
+        { class: 'modal-head' },
+        el('button', {
+          class: 'icon-btn',
+          type: 'button',
+          'aria-label': 'Назад',
+          html: icons.back(21),
+          onClick: showEditFields,
+        }),
+        el('h1', { class: 'modal-title', text: 'Предпросмотр изменений' }),
+        el('div', { class: 'modal-head-spacer' }),
+      ),
+      el(
+        'div',
+        { class: 'modal-body' },
+        el('p', {
+          class: 'muted',
+          text: 'Проверьте изменения. Пока ничего не сохранено.',
+        }),
+        hasChanges && lines.length
+          ? el(
+              'div',
+              { class: 'preview-changes' },
+              ...lines.map((line) =>
+                el('div', { class: 'preview-change', text: line }),
+              ),
+            )
+          : el('p', { class: 'muted', text: 'Изменений нет.' }),
+        editAssist?.error
+          ? el('p', { class: 'form-error', text: editAssist.error })
+          : null,
+      ),
+      el(
+        'footer',
+        { class: 'modal-footer' },
+        el(
+          'div',
+          { class: 'modal-footer-actions' },
+          hasChanges ? applyButton : null,
+          el(
+            'div',
+            { class: 'modal-footer--split' },
+            hasChanges ? clarifyButton : backButton,
+            cancelButton,
+          ),
+        ),
+      ),
+    ];
+  }
+
+  function editClarifyNodes() {
+    const question =
+      editAssist?.draft?.clarification_question || 'Что именно изменить?';
+
+    const input = el('textarea', {
+      class: 'textarea',
+      rows: '3',
+      placeholder: 'Напишите уточнение одним сообщением',
+    });
+    input.value = editAssist?.clarifyText || '';
+    input.addEventListener('input', () => {
+      if (editAssist) {
+        editAssist.clarifyText = input.value;
+        editAssist.error = '';
+      }
+    });
+
+    const submit = el('button', {
+      class: 'btn btn-primary btn-block',
+      type: 'button',
+      text: 'Уточнить',
+      onClick: () => submitEditClarification(submit),
+    });
+
+    return [
+      el(
+        'header',
+        { class: 'modal-head' },
+        el('button', {
+          class: 'icon-btn',
+          type: 'button',
+          'aria-label': 'Назад',
+          html: icons.back(21),
+          onClick: showEditFields,
+        }),
+        el('h1', { class: 'modal-title', text: 'Уточнение правки' }),
+        el('div', { class: 'modal-head-spacer' }),
+      ),
+      el(
+        'div',
+        { class: 'modal-body' },
+        el('p', { class: 'modal-text', text: `❓ ${question}` }),
+        el('p', {
+          class: 'muted',
+          text: 'Напишите уточнение одним сообщением.',
+        }),
+        input,
+        editAssist?.error
+          ? el('p', { class: 'form-error', text: editAssist.error })
+          : null,
+      ),
+      el(
+        'footer',
+        { class: 'modal-footer' },
+        el(
+          'div',
+          { class: 'modal-footer-actions' },
+          submit,
+          el(
+            'div',
+            { class: 'modal-footer--split' },
+            el('button', {
+              class: 'btn btn-secondary',
+              type: 'button',
+              text: 'Изменить вручную',
+              onClick: showEditFields,
+            }),
+            el('button', {
+              class: 'btn btn-secondary',
+              type: 'button',
+              text: 'Отмена',
+              onClick: cancelEdit,
+            }),
+          ),
+        ),
+      ),
+    ];
+  }
+
   function editNodes() {
+    if (editAssist?.view === 'preview') {
+      return editPreviewNodes();
+    }
+    if (editAssist?.view === 'clarify') {
+      return editClarifyNodes();
+    }
+
     const attachments = Array.isArray(current.attachments) ? current.attachments : [];
+
+    const assistInput = el('textarea', {
+      class: 'textarea',
+      rows: '3',
+      placeholder: 'Например: «перенеси срок на пятницу»',
+    });
+    assistInput.value = editAssist?.rawText || '';
+    assistInput.addEventListener('input', () => {
+      if (!editAssist) {
+        return;
+      }
+      editAssist.rawText = assistInput.value;
+      editAssist.error = '';
+    });
+
+    const assistButton = el('button', {
+      class: 'btn btn-secondary btn-block',
+      type: 'button',
+      text: 'Распознать изменения',
+      onClick: () => requestEditDraft(assistButton),
+    });
+
+    const assistError = editAssist?.error
+      ? el('p', { class: 'form-error', text: editAssist.error })
+      : null;
+
+    const assistBlock = el(
+      'div',
+      { class: 'edit-assist' },
+      el('div', { class: 'edit-assist-title', text: '✏️ Описать изменение' }),
+      el('p', {
+        class: 'edit-assist-hint',
+        text: 'Напишите, что поменять. ИИ покажет «было → станет», а вы подтвердите.',
+      }),
+      assistInput,
+      assistButton,
+      assistError,
+    );
 
     const subjectInput = el('input', {
       class: 'input',
@@ -650,6 +1107,7 @@ export function openTask(item, ctx) {
       el(
         'div',
         { class: 'modal-body' },
+        assistBlock,
         el(
           'label',
           { class: 'field' },
