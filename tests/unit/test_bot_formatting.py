@@ -1947,6 +1947,34 @@ def test_homework_files_screen_empty_and_back() -> None:
     assert callbacks == ["hw_ed_att_add:1", "hw_files_back:1:0:deadline:0:list"]
 
 
+def test_homework_files_screen_keeps_list_context_in_actions() -> None:
+    """Добавление/удаление из карточки несут контекст списка (Шаг 29.15)."""
+    item = {
+        **_item(1, "Математика", "№5"),
+        "can_edit": True,
+        "attachments": [{**_attachment(), "id": 3}],
+    }
+    context = "1:subject:2:search"
+
+    _, keyboard = format_homework_attachments_screen(
+        item,
+        back_callback=f"hw_files_back:1:{context}",
+        delete_callback_prefix="hw_files_del:",
+        context=context,
+    )
+
+    callbacks = [
+        button.callback_data
+        for row in keyboard.inline_keyboard
+        for button in row
+    ]
+    assert callbacks == [
+        "hw_files_del:1:3:1:subject:2:search",
+        "hw_ed_att_add:1:1:subject:2:search",
+        "hw_files_back:1:1:subject:2:search",
+    ]
+
+
 def test_edit_menu_shows_fields_and_actions() -> None:
     item = {
         **_item(1, "Математика", "№5", deadline="2026-12-15"),

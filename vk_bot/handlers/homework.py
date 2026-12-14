@@ -1224,6 +1224,40 @@ async def _cancel_edit(bot, event, payload: dict) -> dict | None:
     return None
 
 
+async def _cancel_edit_step(bot, event, payload: dict) -> None:
+    """«❌ Отмена» шага правки: на родительский экран, а не в главное меню.
+
+    Из карточки возвращаемся в неё с сохранённым контекстом списка, из
+    меню/fallback правки — в меню правки. Так же ведёт себя TG (Шаг 29.15).
+    """
+    user_id = _user_id(event)
+    data = bot.fsm.get_data(user_id)
+    homework_id = int(
+        data.get("edit_homework_id") or payload.get("id") or 0
+    )
+    context = data.get("attachments_context") or data.get("edit_context")
+    bot.fsm.clear(user_id)
+    if homework_id:
+        item = await _load_item(user_id, homework_id)
+    else:
+        item = None
+    if item is None:
+        await _show_list(bot, event)
+        return
+    if context:
+        await _show_card(
+            bot,
+            event,
+            item,
+            archive=int(context.get("archive") or 0),
+            sort_by=str(context.get("sort_by") or "deadline"),
+            page=int(context.get("page") or 0),
+            source=str(context.get("source") or "list"),
+        )
+        return
+    await _show_edit(bot, event, item)
+
+
 async def _show_deadline_menu(bot, event, item: dict) -> None:
     from vk_bot.keyboards import homework_deadline_keyboard
 
@@ -1277,9 +1311,18 @@ async def _show_attachments(
 
 
 async def _add_attachment_to_item(
-    bot, message, homework_id: int, *, from_card: bool = False
+    bot,
+    message,
+    homework_id: int,
+    *,
+    from_card: bool = False,
+    context: dict | None = None,
 ) -> None:
-    """Добавить вложения сообщения к существующему заданию."""
+    """Добавить вложения сообщения к существующему заданию.
+
+    `context` — сохранённый контекст списка для экрана, открытого из
+    карточки: без него «Назад» после загрузки терял страницу и сортировку.
+    """
     incoming_list = media.extract_attachments(message.raw)
     if not incoming_list:
         await bot.send(_peer_id(message), "Принимаю только фото и файлы.")
@@ -1328,12 +1371,18 @@ async def _add_attachment_to_item(
     refreshed = await _load_item(user_id, homework_id) or item
     from vk_bot.keyboards import homework_attachments_keyboard
 
+    context = context or {}
     await bot.send(_peer_id(message), "✅ Файл добавлен" if added == 1 else "✅ Файлы добавлены")
     await bot.send(
         _peer_id(message),
         formatting.format_homework_attachments_screen(refreshed),
         keyboard=homework_attachments_keyboard(
-            refreshed, from_card=from_card
+            refreshed,
+            from_card=from_card,
+            archive=int(context.get("archive") or 0),
+            sort_by=str(context.get("sort_by") or "deadline"),
+            page=int(context.get("page") or 0),
+            source=str(context.get("source") or "list"),
         ),
     )
 
@@ -1515,16 +1564,30 @@ async def handle_callback(bot, callback) -> dict | None:
             user_id,
             edit_homework_id=int(item["id"]),
             attachments_from_card=True,
+            attachments_context={
+                "archive": int(payload.get("archive") or 0),
+                "sort_by": str(payload.get("sort") or "deadline"),
+                "page": int(payload.get("page") or 0),
+                "source": str(payload.get("source") or "list"),
+            },
         )
-        from vk_bot.keyboards import cancel_keyboard
+        from vk_bot.keyboards import homework_edit_cancel_keyboard
 
-        await _show(bot, callback, EDIT_ATTACHMENT_PROMPT, cancel_keyboard())
+        await _show(
+            bot,
+            callback,
+            EDIT_ATTACHMENT_PROMPT,
+            homework_edit_cancel_keyboard(int(item["id"])),
+        )
         return None
 
     if command == "hw:search_cancel":
         bot.fsm.clear(user_id)
         await _send_menu(bot, callback, MENU_HINT_TEXT)
         return None
+
+    if command == "hw:edit_cancel":
+        return await _cancel_edit_step(bot, callback, payload)
 
     homework_id = int(payload.get("id") or 0)
 
@@ -1557,9 +1620,11 @@ async def handle_callback(bot, callback) -> dict | None:
             return None
         bot.fsm.set_state(user_id, STATE_EDIT_SUBJECT)
         bot.fsm.update_data(user_id, edit_homework_id=homework_id)
-        from vk_bot.keyboards import cancel_keyboard
+        from vk_bot.keyboards import homework_edit_cancel_keyboard
 
-        await _show(bot, callback, EDIT_SUBJECT_PROMPT, cancel_keyboard())
+        await _show(
+            bot, callback, EDIT_SUBJECT_PROMPT, homework_edit_cancel_keyboard(homework_id)
+        )
         return None
 
     if command in ("homework.edit.manual.description", "hw:edit_description"):
@@ -1567,9 +1632,11 @@ async def handle_callback(bot, callback) -> dict | None:
             return None
         bot.fsm.set_state(user_id, STATE_EDIT_DESCRIPTION)
         bot.fsm.update_data(user_id, edit_homework_id=homework_id)
-        from vk_bot.keyboards import cancel_keyboard
+        from vk_bot.keyboards import homework_edit_cancel_keyboard
 
-        await _show(bot, callback, EDIT_DESCRIPTION_PROMPT, cancel_keyboard())
+        await _show(
+            bot, callback, EDIT_DESCRIPTION_PROMPT, homework_edit_cancel_keyboard(homework_id)
+        )
         return None
 
     if command in ("homework.edit.manual.deadline", "hw:edit_deadline"):
@@ -1600,9 +1667,11 @@ async def handle_callback(bot, callback) -> dict | None:
             return None
         bot.fsm.set_state(user_id, STATE_EDIT_SUBJECT)
         bot.fsm.update_data(user_id, edit_homework_id=homework_id)
-        from vk_bot.keyboards import cancel_keyboard
+        from vk_bot.keyboards import homework_edit_cancel_keyboard
 
-        await _show(bot, callback, EDIT_SUBJECT_PROMPT, cancel_keyboard())
+        await _show(
+            bot, callback, EDIT_SUBJECT_PROMPT, homework_edit_cancel_keyboard(homework_id)
+        )
         return None
 
     if command == "hw:edit_subject_clear":
@@ -1617,9 +1686,11 @@ async def handle_callback(bot, callback) -> dict | None:
             return None
         bot.fsm.set_state(user_id, STATE_EDIT_DESCRIPTION)
         bot.fsm.update_data(user_id, edit_homework_id=homework_id)
-        from vk_bot.keyboards import cancel_keyboard
+        from vk_bot.keyboards import homework_edit_cancel_keyboard
 
-        await _show(bot, callback, EDIT_DESCRIPTION_PROMPT, cancel_keyboard())
+        await _show(
+            bot, callback, EDIT_DESCRIPTION_PROMPT, homework_edit_cancel_keyboard(homework_id)
+        )
         return None
 
     if command == "hw:edit_deadline":
@@ -1650,9 +1721,11 @@ async def handle_callback(bot, callback) -> dict | None:
             return None
         bot.fsm.set_state(user_id, STATE_EDIT_DEADLINE)
         bot.fsm.update_data(user_id, edit_homework_id=homework_id)
-        from vk_bot.keyboards import cancel_keyboard
+        from vk_bot.keyboards import homework_edit_cancel_keyboard
 
-        await _show(bot, callback, EDIT_DEADLINE_PROMPT, cancel_keyboard())
+        await _show(
+            bot, callback, EDIT_DEADLINE_PROMPT, homework_edit_cancel_keyboard(homework_id)
+        )
         return None
 
     if command == "hw:edit_attachments":
@@ -1691,10 +1764,17 @@ async def handle_callback(bot, callback) -> dict | None:
                 "text": "К заданию можно прикрепить не больше 5 файлов.",
             }
         bot.fsm.set_state(user_id, STATE_EDIT_ATTACHMENT)
-        bot.fsm.update_data(user_id, edit_homework_id=homework_id)
-        from vk_bot.keyboards import cancel_keyboard
+        bot.fsm.update_data(
+            user_id,
+            edit_homework_id=homework_id,
+            attachments_from_card=False,
+            attachments_context=None,
+        )
+        from vk_bot.keyboards import homework_edit_cancel_keyboard
 
-        await _show(bot, callback, EDIT_ATTACHMENT_PROMPT, cancel_keyboard())
+        await _show(
+            bot, callback, EDIT_ATTACHMENT_PROMPT, homework_edit_cancel_keyboard(homework_id)
+        )
         return None
 
     if command == "hw:delete":
@@ -1915,6 +1995,7 @@ async def handle_state_media(bot, message) -> bool:
             message,
             int(data.get("edit_homework_id") or 0),
             from_card=bool(data.get("attachments_from_card")),
+            context=data.get("attachments_context"),
         )
         return True
     if state in HOMEWORK_STATES:

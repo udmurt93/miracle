@@ -2869,6 +2869,63 @@ async def test_edit_attachment_add_rejects_large_file(
 
 
 @pytest.mark.anyio
+async def test_attachment_add_from_card_keeps_list_context(
+    dp, bot, session_fake, editable_api, monkeypatch
+) -> None:
+    """Файл, добавленный из карточки, возвращает в карточку, а не в правку."""
+
+    async def fake_download(bot_instance, file_id):
+        return b"jpeg-bytes"
+
+    monkeypatch.setattr(
+        "bot.handlers.homework._download_attachment_bytes", fake_download
+    )
+    context = "1:subject:2:search"
+
+    await feed_callback(
+        dp, bot, f"hw_ed_att_add:7:{context}", 2116, update_id=3
+    )
+    assert await _state(dp, bot, 2116) == HomeworkEditStates.waiting_for_attachment
+
+    await feed_message(
+        dp, bot, None, 2116, update_id=4, photo=photo_sizes(file_size=1024)
+    )
+
+    buttons = _buttons(session_fake.sent[-1]["reply_markup"])
+    assert f"hw_files_back:7:{context}" in buttons
+    assert f"hw_ed_att_add:7:{context}" in buttons
+    assert all(not button.startswith("hw_ed_att_del:") for button in buttons)
+
+
+@pytest.mark.anyio
+async def test_attachment_add_from_card_cancel_returns_to_card(
+    dp, bot, session_fake, editable_api
+) -> None:
+    await feed_callback(
+        dp, bot, "hw_ed_att_add:7:1:subject:2:search", 2117, update_id=3
+    )
+    await feed_callback(dp, bot, "hw_ed_cancel:7", 2117, update_id=4)
+
+    card = session_fake.edits[-1]
+    assert "<b>📋 Задание</b>" in card["text"]
+    assert "files:7:1:subject:2:search" in _buttons(card["reply_markup"])
+
+
+@pytest.mark.anyio
+async def test_files_delete_from_card_keeps_list_context(
+    dp, bot, session_fake, editable_api
+) -> None:
+    await feed_callback(
+        dp, bot, "hw_files_del:7:3:1:subject:2:search", 2118, update_id=3
+    )
+
+    assert editable_api["delete_attachment"] == [(2118, 3)]
+    buttons = _buttons(session_fake.edits[-1]["reply_markup"])
+    assert "hw_files_back:7:1:subject:2:search" in buttons
+    assert "hw_ed_att_add:7:1:subject:2:search" in buttons
+
+
+@pytest.mark.anyio
 async def test_delete_requires_confirmation_then_deletes(
     dp, bot, session_fake, editable_api
 ) -> None:

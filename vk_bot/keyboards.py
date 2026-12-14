@@ -1026,6 +1026,24 @@ def homework_manual_cancel_keyboard() -> dict:
     )
 
 
+def homework_edit_cancel_keyboard(homework_id: int) -> dict:
+    """«❌ Отмена» шага правки ДЗ: назад в карточку или меню правки.
+
+    Раньше общий `cancel_keyboard` уводил в главное меню, теряя задание —
+    TG в этой ситуации возвращает на родительский экран (Шаг 29.15).
+    """
+    return keyboard(
+        [
+            [
+                callback_button(
+                    BTN_CANCEL, "hw:edit_cancel", id=int(homework_id)
+                )
+            ]
+        ],
+        inline=True,
+    )
+
+
 SCHEDULE_NAV_TODAY = "today"
 SCHEDULE_NAV_TOMORROW = "tomorrow"
 SCHEDULE_NAV_THIS_WEEK = "this_week"
@@ -1718,6 +1736,7 @@ __all__ = [
     "homework_card_keyboard",
     "homework_deadline_keyboard",
     "homework_delete_keyboard",
+    "homework_edit_cancel_keyboard",
     "homework_edit_keyboard",
     "homework_list_keyboard",
     "keyboard",

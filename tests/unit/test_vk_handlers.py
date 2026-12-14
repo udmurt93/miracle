@@ -765,6 +765,157 @@ async def test_vk_edit_cancel_returns_to_card(fake_bot, hw_edit_backend):
 
 
 @pytest.mark.anyio
+async def test_vk_attachment_add_from_card_keeps_list_context(
+    fake_bot, monkeypatch
+) -> None:
+    """После загрузки файла из карточки «Назад» сохраняет контекст списка."""
+    calls: list[tuple] = []
+
+    async def get_homework(user_id, homework_id, *, platform="telegram"):
+        return dict(HW_EDIT_ITEM)
+
+    async def add_attachment(
+        user_id, homework_id, payload, *, platform="telegram"
+    ):
+        calls.append((user_id, homework_id, platform))
+        return {"id": 1, "file_type": "photo"}
+
+    async def download_attachment(api, incoming):
+        return {
+            "file_type": "photo",
+            "file_base64": "Zm9v",
+            "filename": "photo_1.jpg",
+            "mime_type": "image/jpeg",
+        }
+
+    monkeypatch.setattr(api_client, "get_homework", get_homework)
+    monkeypatch.setattr(api_client, "add_attachment", add_attachment)
+    monkeypatch.setattr("vk_bot.media.download_attachment", download_attachment)
+
+    await dispatch_callback(
+        fake_bot,
+        callback(
+            "hw:files_add",
+            payload={
+                "id": 7,
+                "archive": 1,
+                "sort": "subject",
+                "page": 2,
+                "source": "search",
+            },
+        ),
+    )
+    assert fake_bot.fsm.get_state(100) == "hw_edit_attachment"
+
+    raw = {
+        "attachments": [
+            {
+                "type": "photo",
+                "photo": {
+                    "id": 1,
+                    "sizes": [
+                        {
+                            "url": "https://example.com/p.jpg",
+                            "width": 10,
+                            "height": 10,
+                        }
+                    ],
+                },
+            }
+        ]
+    }
+    await dispatch_message(
+        fake_bot,
+        VkMessage(user_id=100, peer_id=100, text="", message_id=1, raw=raw),
+    )
+
+    assert calls == [(100, 7, "vk")]
+    payloads = [
+        json.loads(button["action"]["payload"])
+        for row in fake_bot.sent[-1]["keyboard"]["buttons"]
+        for button in row
+    ]
+    back = next(
+        payload for payload in payloads if payload["command"] == "hw:files_back"
+    )
+    assert (
+        back["archive"],
+        back["sort"],
+        back["page"],
+        back["source"],
+    ) == (1, "subject", 2, "search")
+
+
+@pytest.mark.anyio
+async def test_vk_edit_step_cancel_returns_to_card_with_context(
+    fake_bot, monkeypatch
+) -> None:
+    """«Отмена» на шаге добавления файла из карточки — назад в карточку."""
+    async def get_homework(user_id, homework_id, *, platform="telegram"):
+        return dict(HW_EDIT_ITEM)
+
+    monkeypatch.setattr(api_client, "get_homework", get_homework)
+
+    await dispatch_callback(
+        fake_bot,
+        callback(
+            "hw:files_add",
+            payload={
+                "id": 7,
+                "archive": 1,
+                "sort": "subject",
+                "page": 2,
+                "source": "search",
+            },
+        ),
+    )
+    await dispatch_callback(fake_bot, callback("hw:edit_cancel", payload={"id": 7}))
+
+    assert fake_bot.fsm.get_state(100) is None
+    assert "📋 Задание" in fake_bot.edits[-1]["text"]
+    payloads = [
+        json.loads(button["action"]["payload"])
+        for row in fake_bot.edits[-1]["keyboard"]["buttons"]
+        for button in row
+    ]
+    files = next(
+        payload for payload in payloads if payload["command"] == "hw:files"
+    )
+    assert (
+        files["archive"],
+        files["sort"],
+        files["page"],
+        files["source"],
+    ) == (1, "subject", 2, "search")
+
+
+@pytest.mark.anyio
+async def test_vk_edit_step_cancel_returns_to_edit_menu(
+    fake_bot, monkeypatch
+) -> None:
+    """«Отмена» ручного шага правки без контекста карточки — в меню правки."""
+    async def get_homework(user_id, homework_id, *, platform="telegram"):
+        return dict(HW_EDIT_ITEM)
+
+    monkeypatch.setattr(api_client, "get_homework", get_homework)
+
+    await dispatch_callback(
+        fake_bot,
+        callback("homework.edit.manual.subject", payload={"id": 7}),
+    )
+    await dispatch_callback(fake_bot, callback("hw:edit_cancel", payload={"id": 7}))
+
+    assert fake_bot.fsm.get_state(100) is None
+    assert "Изменить задание" in fake_bot.edits[-1]["text"]
+    commands = [
+        json.loads(button["action"]["payload"])["command"]
+        for row in fake_bot.edits[-1]["keyboard"]["buttons"]
+        for button in row
+    ]
+    assert "hw:edit_subject" in commands
+
+
+@pytest.mark.anyio
 async def test_vk_edit_clarification_round(
     fake_bot, hw_edit_backend, monkeypatch
 ):

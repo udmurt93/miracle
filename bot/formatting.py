@@ -1247,6 +1247,8 @@ def format_homework_attachments_screen(
     *,
     back_callback: str | None = None,
     delete_callback_prefix: str = EDIT_ATTACHMENT_DELETE_CALLBACK_PREFIX,
+    add_callback_prefix: str = EDIT_ATTACHMENT_ADD_CALLBACK_PREFIX,
+    context: str | None = None,
     can_edit: bool | None = None,
 ) -> tuple[str, InlineKeyboardMarkup]:
     """Экран вложений: список файлов и кнопки удаления/добавления.
@@ -1255,6 +1257,8 @@ def format_homework_attachments_screen(
     (прежний edit-flow), из карточки передаётся callback карточки.
     `delete_callback_prefix` позволяет использовать отдельный набор callback
     для карточки, не ломая старые `hw_ed_att_del:*`.
+    `context` — хвост `<archive>:<sort>:<page>:<source>`: без него добавление
+    и удаление из карточки теряли бы контекст списка (Шаг 29.15).
     """
     homework_id = item["id"]
     attachments = list(item.get("attachments") or [])
@@ -1275,6 +1279,7 @@ def format_homework_attachments_screen(
             lines.append(HOMEWORK_FILES_DELETE_HINT)
 
     rows: list[list[InlineKeyboardButton]] = []
+    context_suffix = f":{context}" if context else ""
     if editable:
         delete_buttons = [
             InlineKeyboardButton(
@@ -1286,6 +1291,7 @@ def format_homework_attachments_screen(
                 ),
                 callback_data=(
                     f"{delete_callback_prefix}{homework_id}:{attachment['id']}"
+                    f"{context_suffix}"
                 ),
             )
             for number, attachment in enumerate(attachments, start=1)
@@ -1300,7 +1306,8 @@ def format_homework_attachments_screen(
                     InlineKeyboardButton(
                         text=BTN_ADD_FILE,
                         callback_data=(
-                            f"{EDIT_ATTACHMENT_ADD_CALLBACK_PREFIX}{homework_id}"
+                            f"{add_callback_prefix}{homework_id}"
+                            f"{context_suffix}"
                         ),
                     )
                 ]

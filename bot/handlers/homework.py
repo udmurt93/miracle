@@ -1467,12 +1467,6 @@ def _card_context(
     return f"{1 if archive else 0}:{sort_by}:{page}:{source}"
 
 
-def _card_callback_for(
-    homework_id: int, archive: bool, sort_by: str, page: int, source: str
-) -> str:
-    return f"{CARD_CALLBACK_PREFIX}{homework_id}:{_card_context(archive, sort_by, page, source)}"
-
-
 async def _load_item_for_callback(
     callback: CallbackQuery, homework_id: int
 ) -> dict | None:
@@ -1647,13 +1641,12 @@ async def handle_files(callback: CallbackQuery) -> None:
         return
 
     await _send_attachment_files(callback, item)
+    context = _card_context(archive, sort_by, page, source)
     text, keyboard = format_homework_attachments_screen(
         item,
-        back_callback=(
-            f"{FILES_BACK_CALLBACK_PREFIX}{homework_id}:"
-            f"{_card_context(archive, sort_by, page, source)}"
-        ),
+        back_callback=f"{FILES_BACK_CALLBACK_PREFIX}{homework_id}:{context}",
         delete_callback_prefix=FILES_DELETE_CALLBACK_PREFIX,
+        context=context,
     )
     await callback.answer()
     await callback.message.answer(text, parse_mode="HTML", reply_markup=keyboard)
@@ -1680,6 +1673,7 @@ async def handle_files_delete(callback: CallbackQuery) -> None:
     parts = callback.data.split(":")
     homework_id = int(parts[1])
     attachment_id = int(parts[2])
+    archive, sort_by, page, source = _parse_list_context(parts, 3)
     item = await _load_item_for_callback(callback, homework_id)
     if item is None:
         return
@@ -1699,12 +1693,12 @@ async def handle_files_delete(callback: CallbackQuery) -> None:
     if refreshed is None:
         return
     await callback.answer("Вложение удалено")
+    context = _card_context(archive, sort_by, page, source)
     text, keyboard = format_homework_attachments_screen(
         refreshed,
-        back_callback=_card_callback_for(
-            homework_id, False, SORT_BY_DEADLINE, 0, "list"
-        ),
+        back_callback=f"{FILES_BACK_CALLBACK_PREFIX}{homework_id}:{context}",
         delete_callback_prefix=FILES_DELETE_CALLBACK_PREFIX,
+        context=context,
     )
     await callback.message.edit_text(
         text, parse_mode="HTML", reply_markup=keyboard
@@ -2492,16 +2486,33 @@ async def handle_edit_attachment_delete(
 async def handle_edit_attachment_add(
     callback: CallbackQuery, state: FSMContext
 ) -> None:
-    """`➕ Добавить файл` — ждём фото или документ до 10 МБ."""
-    homework_id = int(callback.data.split(":", 1)[1])
+    """`➕ Добавить файл` — ждём фото или документ до 10 МБ.
+
+    Из карточки callback несёт хвост `<archive>:<sort>:<page>:<source>`
+    (Шаг 29.15): после загрузки файла «Назад» и «Отмена» возвращают в
+    карточку, а не в меню правки.
+    """
+    parts = callback.data.split(":")
+    homework_id = int(parts[1])
+    from_card = len(parts) >= 6
+    archive, sort_by, page, source = _parse_list_context(parts, 2)
     item = await _fetch_editable_item(callback, homework_id)
     if item is None:
         return
     if len(item.get("attachments") or []) >= MAX_HOMEWORK_ATTACHMENTS:
         await callback.answer(EDIT_ATTACHMENTS_LIMIT_TEXT, show_alert=True)
         return
+    await state.clear()
     await state.set_state(HomeworkEditStates.waiting_for_attachment)
-    await state.update_data(edit_homework_id=homework_id)
+    data: dict = {"edit_homework_id": homework_id}
+    if from_card:
+        data["edit_context"] = {
+            "archive": archive,
+            "sort_by": sort_by,
+            "page": page,
+            "source": source,
+        }
+    await state.update_data(**data)
     await callback.answer()
     await callback.message.answer(
         EDIT_ATTACHMENT_PROMPT, reply_markup=edit_cancel_keyboard(homework_id)
@@ -2928,7 +2939,17 @@ async def handle_edit_attachment_media(
     if item is None:
         await message.answer(EDIT_STALE_TEXT)
         return
-    text, keyboard = format_homework_attachments_screen(item)
+    if data.get("edit_context") is not None:
+        archive, sort_by, page, source = _edit_context_from_data(data)
+        context = _card_context(archive, sort_by, page, source)
+        text, keyboard = format_homework_attachments_screen(
+            item,
+            back_callback=f"{FILES_BACK_CALLBACK_PREFIX}{homework_id}:{context}",
+            delete_callback_prefix=FILES_DELETE_CALLBACK_PREFIX,
+            context=context,
+        )
+    else:
+        text, keyboard = format_homework_attachments_screen(item)
     await message.answer("Файл добавлен")
     await message.answer(text, parse_mode="HTML", reply_markup=keyboard)
 
