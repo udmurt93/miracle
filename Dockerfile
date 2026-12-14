@@ -17,6 +17,8 @@ COPY bot ./bot
 COPY bot_shared ./bot_shared
 COPY vk_bot ./vk_bot
 COPY frontend ./frontend
+# Токены дизайн-системы отдаются по /app/css/tokens.css из docs/design.
+COPY docs/design ./docs/design
 COPY alembic.ini ./alembic.ini
 COPY entrypoint.py ./entrypoint.py
 

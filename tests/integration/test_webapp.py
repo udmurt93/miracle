@@ -786,3 +786,36 @@ def test_search_shows_homework_before_typing(client, webapp_env) -> None:
     assert "Заданий пока нет" in text
     assert "Ничего не найдено" in text
     assert "Расписание пока пустое" in text
+
+
+# --- Шаг 32.1: свежесть статики Mini App после редеплоя ---
+
+
+def test_miniapp_static_revalidates_in_webview(client, webapp_env) -> None:
+    """Mini App не кэшируется «намертво»: после редеплоя клиент видит новую версию.
+
+    Без Cache-Control WebView имеет право не перезапрашивать HTML/JS/CSS, и
+    изменения остаются невидимыми. `no-cache` разрешает хранить копию, но
+    требует сверки по ETag/Last-Modified.
+    """
+    for path in (
+        "/app",
+        "/app/",
+        "/app/css/styles.css",
+        "/app/css/tokens.css",
+        "/app/js/app.js",
+        "/app/js/views/search.js",
+    ):
+        response = client.get(path)
+        assert response.status_code == 200, path
+        assert response.headers.get("cache-control") == "no-cache", path
+
+
+def test_dockerfile_copies_design_tokens() -> None:
+    """Контейнер обязан содержать файл, который отдаёт /app/css/tokens.css.
+
+    Без `docs/design` в образе маршрут токенов падает, и Mini App теряет все
+    переменные оформления на Railway.
+    """
+    dockerfile = (FRONTEND_DIR.parent / "Dockerfile").read_text(encoding="utf-8")
+    assert "COPY docs/design" in dockerfile

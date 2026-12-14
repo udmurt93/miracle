@@ -1,7 +1,7 @@
 import logging
 from pathlib import Path
 
-from fastapi import Depends, FastAPI
+from fastapi import Depends, FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import text
@@ -25,6 +25,24 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 FRONTEND_DIR = PROJECT_ROOT / "frontend"
 
 app = FastAPI(title="Miracle API")
+
+
+@app.middleware("http")
+async def webapp_cache_control(request: Request, call_next):
+    """Mini App не должен залипать в кэше Telegram/VK WebView.
+
+    Без Cache-Control клиент имеет право не перепроверять статику, и после
+    редеплоя пользователь видит старый HTML/JS. `no-cache` заставляет браузер
+    каждый раз сверяться по ETag/Last-Modified (неизменённые файлы получают
+    304 и не скачиваются заново).
+    """
+    response = await call_next(request)
+    path = request.url.path
+    if path in {"/app", "/app/"} or path.startswith("/app/"):
+        response.headers["Cache-Control"] = "no-cache"
+    return response
+
+
 app.include_router(auth.router)
 app.include_router(homework.router)
 app.include_router(attachments.router)
