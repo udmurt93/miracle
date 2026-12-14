@@ -166,6 +166,28 @@ export function leaveGroup() {
   return request('/groups/leave', { method: 'POST', body: {} });
 }
 
+/** Удалить участника из группы (только владелец). */
+export function removeMember(targetTelegramUserId, targetVkUserId = null) {
+  return request('/groups/members/remove', {
+    method: 'POST',
+    body: {
+      target_telegram_user_id: targetTelegramUserId ?? null,
+      target_vk_user_id: targetVkUserId ?? null,
+    },
+  });
+}
+
+/** Передать владение выбранному участнику (только владелец). */
+export function transferOwner(targetTelegramUserId, targetVkUserId = null) {
+  return request('/groups/owner', {
+    method: 'POST',
+    body: {
+      target_telegram_user_id: targetTelegramUserId ?? null,
+      target_vk_user_id: targetVkUserId ?? null,
+    },
+  });
+}
+
 /**
  * PNG QR-кода приглашения. `GET /groups/me/qr` отдаёт картинку, а не JSON,
  * поэтому скачиваем с Bearer-заголовком и возвращаем локальный blob URL.

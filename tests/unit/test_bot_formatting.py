@@ -471,7 +471,7 @@ def test_members_show_roles_and_back_button() -> None:
     text, keyboard = format_members(members)
 
     assert "1. Иван — 👑 владелец" in text
-    assert "2. Пётр — участник" in text
+    assert "2. Пётр — 👀 только чтение" in text
     assert _buttons(keyboard) == ["grp:back"]
 
 
@@ -504,7 +504,7 @@ def test_members_can_post_role_mark() -> None:
 
     text, _ = format_members(members)
 
-    assert "Иван — ✏️ может добавлять ДЗ" in text
+    assert "Иван — ✏️ ведёт ДЗ группы" in text
 
 
 # --- расписание ---
@@ -1641,7 +1641,7 @@ def test_group_screen_shows_invite_and_member_count() -> None:
     assert "Участников: 3" in text
     assert "Код приглашения: <code>ABC1234</code>" in text
     assert "https://t.me/miracle_bot?start=join_ABC1234" in text
-    assert "Политика публикации: публикует только владелец" in text
+    assert "Права на ДЗ: ДЗ ведёт только владелец" in text
     # Состав — на отдельном экране group.members.
     assert "Иван" not in text
     assert _buttons(keyboard) == [
@@ -1667,7 +1667,7 @@ def test_group_screen_member_has_no_settings_button() -> None:
     ]
 
 
-def test_group_settings_lists_permissions_and_policy() -> None:
+def test_group_settings_shows_mass_policy_and_owner_transfer() -> None:
     members = [
         _member(1001, "Иван", is_owner=True, can_post=True),
         _member(1002, "Пётр"),
@@ -1677,14 +1677,14 @@ def test_group_settings_lists_permissions_and_policy() -> None:
     text, keyboard, page, pages = format_group_settings(members, "owner_only")
 
     assert "⚙️ <b>Настройки группы</b>" in text
-    assert "Новые участники сразу могут добавлять задания: нет" in text
-    assert "Пётр — участник" in text
+    assert "Ведут ДЗ группы: 2 из 3" in text
+    assert "Новые участники: 👀 только чтение" in text
+    assert "Передача владения" in text
     assert page == 0
     assert pages == 1
     assert _buttons(keyboard) == [
-        "sperm:1002:1:0",
-        "sperm:1003:0:0",
         "spolicy:everyone:0",
+        "sowner:list:0",
         "grp:leave",
         "grp:back",
     ]
@@ -2162,7 +2162,7 @@ def test_members_screen_shows_first_name_and_username() -> None:
     text, _ = format_members(members)
 
     assert "1. Иван (@ivan) — 👑 владелец" in text
-    assert "2. @petr — участник" in text
+    assert "2. @petr — 👀 только чтение" in text
 
 
 def test_members_screen_has_only_back_button() -> None:

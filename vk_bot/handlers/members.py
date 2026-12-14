@@ -1,10 +1,9 @@
 """Экран состава группы `group.members` в VK (Шаг 29.3).
 
-Состав доступен любому участнику: имена, роли и право добавлять ДЗ. Менять
-права здесь нельзя — это делает владелец в `group.settings`. На участника
-нет отдельной кнопки, поэтому до 30 человек показываются одним сообщением,
-как в Telegram; страницы остаются только для больших групп.
-Старые callback `members:perm`/`members:policy` остаются рабочими.
+Состав доступен любому участнику: имена, роли и право вести ДЗ группы.
+Владелец здесь же выдаёт/забирает это право и удаляет участников; передача
+владения и остальные настройки — в `group.settings`. Старые callback
+`members:perm`/`members:policy` остаются рабочими.
 """
 
 from __future__ import annotations
@@ -17,7 +16,11 @@ from bot import api_client
 from bot.api_client import ApiError
 from bot_shared.texts import NOT_IN_GROUP_TEXT, OWNER_ONLY_TEXT
 from vk_bot import formatting
-from vk_bot.keyboards import members_keyboard, onboarding_keyboard
+from vk_bot.keyboards import (
+    member_kick_keyboard,
+    members_keyboard,
+    onboarding_keyboard,
+)
 
 logger = logging.getLogger("miracle.vk_bot.members")
 
@@ -45,8 +48,16 @@ async def _load_members(
     members = await api_client.list_members(user_id, platform="vk")
     if members is None:
         return None
-    text, page, pages = formatting.format_members_screen(members, page=page)
-    return text, members_keyboard(page, pages), page, pages
+    is_owner = bool(status.get("is_owner"))
+    text, page, pages = formatting.format_members_screen(
+        members, page=page, is_owner=is_owner
+    )
+    return (
+        text,
+        members_keyboard(members, page, pages, is_owner=is_owner),
+        page,
+        pages,
+    )
 
 
 async def handle_members(bot, message) -> None:
@@ -144,7 +155,15 @@ async def handle_members_permission(bot, callback) -> dict | None:
     if can_post and target_platform == "vk":
         await _notify_member(bot, int(target_id))
 
-    return await _refresh(bot, callback, PERMISSION_CHANGED_TEXT)
+    return await _refresh(
+        bot,
+        callback,
+        (
+            "Право вести ДЗ группы выдано"
+            if can_post
+            else "Право вести ДЗ группы забрано"
+        ),
+    )
 
 
 async def handle_members_policy(bot, callback) -> dict | None:
@@ -169,9 +188,91 @@ async def handle_members_policy(bot, callback) -> dict | None:
     return await _refresh(bot, callback, POLICY_CHANGED_TEXT)
 
 
+async def handle_members_kick(bot, callback) -> dict | None:
+    """Спросить подтверждение удаления участника."""
+    payload = callback.payload
+    target_platform = "vk" if payload.get("platform") == "vk" else "telegram"
+    target_id = payload.get("user_id")
+    try:
+        page = int(payload.get("page") or 0)
+    except (TypeError, ValueError):
+        page = 0
+    if target_id is None:
+        return {"type": "show_snackbar", "text": formatting.GENERIC_ERROR_TEXT}
+
+    try:
+        members = await api_client.list_members(callback.user_id, platform="vk")
+    except (ApiError, httpx.HTTPError) as error:
+        return {"type": "show_snackbar", "text": _error_text(error)}
+
+    member = next(
+        (
+            item
+            for item in members or []
+            if (
+                item.get("vk_user_id")
+                if target_platform == "vk"
+                else item.get("telegram_user_id")
+            )
+            == int(target_id)
+        ),
+        None,
+    )
+    if member is None:
+        return {"type": "show_snackbar", "text": "Участник не найден"}
+
+    text = (
+        f"Удалить участника {formatting.member_name(member)} из группы?\n\n"
+        "Его личные задания будут удалены, групповые останутся. "
+        "Вернуться можно по коду приглашения."
+    )
+    await bot.edit(
+        callback,
+        text,
+        member_kick_keyboard(target_platform, int(target_id), page),
+    )
+    return None
+
+
+async def handle_members_kick_confirm(bot, callback) -> dict | None:
+    """Подтверждённое удаление участника: запрос к бэкенду и перерисовка."""
+    payload = callback.payload
+    target_platform = "vk" if payload.get("platform") == "vk" else "telegram"
+    target_id = payload.get("user_id")
+    try:
+        page = int(payload.get("page") or 0)
+    except (TypeError, ValueError):
+        page = 0
+    if target_id is None:
+        return {"type": "show_snackbar", "text": formatting.GENERIC_ERROR_TEXT}
+
+    try:
+        await api_client.remove_member(
+            callback.user_id,
+            int(target_id),
+            platform="vk",
+            target_platform=target_platform,
+        )
+    except ApiError as error:
+        if error.status_code == 403:
+            return {"type": "show_snackbar", "text": formatting.NOT_OWNER_TEXT}
+        logger.warning("VK remove_member failed: %s", error)
+        return {"type": "show_snackbar", "text": _error_text(error)}
+    except httpx.HTTPError as error:
+        logger.warning("Backend unavailable on VK remove_member: %s", error)
+        return {
+            "type": "show_snackbar",
+            "text": formatting.SERVICE_UNAVAILABLE_TEXT,
+        }
+
+    return await _refresh(bot, callback, "Участник удалён", page=page)
+
+
 __all__ = [
     "handle_members",
     "handle_members_callback",
     "handle_members_permission",
     "handle_members_policy",
+    "handle_members_kick",
+    "handle_members_kick_confirm",
 ]

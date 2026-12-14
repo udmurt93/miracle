@@ -43,7 +43,7 @@ def _to_settings_out(row: NotificationSettings) -> NotificationSettingsOut:
     return NotificationSettingsOut(
         enabled=row.enabled,
         notify_time=row.notify_time,
-        days_before=notifications.parse_days_before(row.days_before),
+        lead_days=row.lead_days,
         include_overdue=row.include_overdue,
         timezone_offset_minutes=row.timezone_offset_minutes,
         timezone_is_manual=row.timezone_is_manual,

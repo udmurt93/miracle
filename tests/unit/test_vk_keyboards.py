@@ -108,27 +108,27 @@ def test_group_screen_keyboard_owner_has_settings():
     assert "group:regen" not in owner_commands
 
 
-def test_settings_keyboard_encodes_target_platform():
+def test_settings_keyboard_has_mass_policy_and_transfer():
     members = [
         {"vk_user_id": 10, "first_name": "Ваня", "is_owner": True, "can_post": True},
-        {"vk_user_id": 11, "first_name": "Петя", "is_owner": False, "can_post": False},
-        {"telegram_user_id": 12, "first_name": "Гоша", "is_owner": False, "can_post": True},
+        {"vk_user_id": 11, "first_name": "Петя", "is_owner": False, "can_post": True},
     ]
-    markup = keyboards.settings_keyboard(members, keyboards.POLICY_OWNER_ONLY)
+    markup = keyboards.settings_keyboard(members, keyboards.POLICY_EVERYONE)
     payloads = [
         json.loads(button["action"]["payload"]) for button in _buttons(markup)
     ]
 
-    permissions = [p for p in payloads if p["command"] == "settings:perm"]
-    assert [p["platform"] for p in permissions] == ["vk", "tg"]
-    assert [p["user_id"] for p in permissions] == [11, 12]
-    # Кнопка переключает текущее право: у Пети нет, у Гоши есть.
-    assert [p["can_post"] for p in permissions] == [True, False]
-    policy = next(p for p in payloads if p["command"] == "settings:policy")
-    assert policy["policy"] == keyboards.POLICY_EVERYONE
+    assert [p["command"] for p in payloads] == [
+        "settings:policy",
+        "settings:owner",
+        "group:leave",
+        "group:back",
+    ]
+    # Все уже ведут ДЗ — массовая кнопка забирает права.
+    assert payloads[0]["policy"] == keyboards.POLICY_OWNER_ONLY
 
 
-def test_settings_keyboard_fits_vk_inline_limits():
+def test_settings_keyboard_mass_button_fits_vk_inline_limits():
     members = [
         {
             "vk_user_id": number,
@@ -142,16 +142,10 @@ def test_settings_keyboard_fits_vk_inline_limits():
 
     assert len(_buttons(markup)) <= keyboards.MAX_INLINE_BUTTONS
     assert len(markup["buttons"]) <= keyboards.MAX_INLINE_ROWS
-    # 5 прав на страницу + политика + «▶» + выход/назад = 9 кнопок, 6 рядов.
-    assert len(_buttons(markup)) == 9
-    assert len(markup["buttons"]) == 6
-    page_buttons = [
-        json.loads(button["action"]["payload"])
-        for button in _buttons(markup)
-        if json.loads(button["action"]["payload"])["command"] == "group:settings"
-    ]
-    # На первой странице «◀» не нужна — остаётся только переход вперёд.
-    assert {p["page"] for p in page_buttons} == {1}
+    assert len(_buttons(markup)) == 4
+    assert len(markup["buttons"]) == 4
+    policy = json.loads(_buttons(markup)[0]["action"]["payload"])
+    assert policy["policy"] == keyboards.POLICY_EVERYONE
 
 
 def test_vk_invite_link_requires_app_id_and_code():
@@ -449,7 +443,7 @@ def test_notification_keyboards_fit_limits():
     settings = {
         "enabled": True,
         "include_overdue": True,
-        "days_before": [0, 1, 2, 3, 7],
+        "lead_days": 7,
         "notify_time": "19:00",
         "timezone_offset_minutes": 180,
     }

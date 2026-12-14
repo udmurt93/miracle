@@ -132,10 +132,12 @@ def test_leave_group_clears_membership_and_permission(session: Session) -> None:
     assert member.can_post is False
 
 
-def test_leave_group_owner_keeps_group_intact(session: Session) -> None:
-    """Выход владельца не удаляет группу и не сбрасывает owner_user_id."""
+def test_leave_group_owner_transfers_ownership_to_member(session: Session) -> None:
+    """Выход владельца передаёт группу случайному участнику, а не оставляет её сиротой."""
     group, owner = crud.create_group(session, owner_telegram_user_id=42)
-    group_id, owner_user_id = group.id, group.owner_user_id
+    group_id = group.id
+    crud.join_group_by_code(session, group.invite_code, 99, "Пётр")
+    crud.join_group_by_code(session, group.invite_code, 100, "Аня")
 
     assert crud.leave_group(session, 42) is True
 
@@ -144,8 +146,41 @@ def test_leave_group_owner_keeps_group_intact(session: Session) -> None:
 
     surviving = session.get(Group, group_id)
     assert surviving is not None
-    assert surviving.owner_user_id == owner_user_id
-    assert surviving.invite_code == group.invite_code
+    assert surviving.owner_user_id != owner.id
+    new_owner = session.get(User, surviving.owner_user_id)
+    assert new_owner is not None
+    assert new_owner.group_id == group_id
+    assert new_owner.can_post is True
+
+
+def test_leave_group_last_owner_deletes_group_with_data(session: Session) -> None:
+    """Последний участник — владелец: группа удаляется вместе с данными."""
+    group, owner = crud.create_group(session, owner_telegram_user_id=42)
+    group_id = group.id
+    subject = crud.get_or_create_subject(session, group, "Математика")
+    session.add(
+        ScheduleEntry(
+            group_id=group_id,
+            user_id=None,
+            weekday=0,
+            subject_id=subject.id,
+            week_type="every",
+        )
+    )
+    session.flush()
+
+    assert crud.leave_group(session, 42) is True
+
+    assert owner.group_id is None
+    assert owner.can_post is False
+    assert session.get(Group, group_id) is None
+    assert session.scalars(select(Subject).where(Subject.group_id == group_id)).all() == []
+    assert (
+        session.scalars(
+            select(ScheduleEntry).where(ScheduleEntry.group_id == group_id)
+        ).all()
+        == []
+    )
 
 
 def test_leave_group_returns_false_when_not_in_group(session: Session) -> None:

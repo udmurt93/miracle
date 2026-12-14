@@ -315,7 +315,7 @@ def test_due_notifications_filter_by_platform(
     )
     client.patch(
         "/notifications/settings",
-        json={"notify_time": "19:00", "days_before": [1], "include_overdue": True},
+        json={"notify_time": "19:00", "lead_days": 1, "include_overdue": True},
         headers=vk_headers,
     )
 
@@ -333,7 +333,7 @@ def test_due_notifications_filter_by_platform(
     )
     client.patch(
         "/notifications/settings",
-        json={"notify_time": "19:00", "days_before": [1], "include_overdue": True},
+        json={"notify_time": "19:00", "lead_days": 1, "include_overdue": True},
         headers=tg_headers,
     )
 

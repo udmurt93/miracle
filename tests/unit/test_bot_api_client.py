@@ -1182,7 +1182,7 @@ async def test_get_notification_settings_sends_telegram_user_id(
     settings = {
         "enabled": True,
         "notify_time": "19:00",
-        "days_before": [1],
+        "lead_days": 1,
         "include_overdue": True,
         "timezone_offset_minutes": 180,
         "timezone_is_manual": False,
@@ -1206,7 +1206,7 @@ async def test_update_notification_settings_sends_fields_as_is(
     fake_http.queue(_json_response(200, updated))
 
     result = await api_client.update_notification_settings(
-        telegram_user_id=555, fields={"enabled": False, "days_before": []}
+        telegram_user_id=555, fields={"enabled": False, "lead_days": 7}
     )
 
     assert result == updated
@@ -1214,8 +1214,8 @@ async def test_update_notification_settings_sends_fields_as_is(
     assert call["method"] == "PATCH"
     assert call["url"] == "/notifications/settings"
     assert call["kwargs"]["params"] == {"telegram_user_id": 555}
-    # Поля уходят КАК ЕСТЬ, включая пустой список (это «снять все горизонты»).
-    assert call["kwargs"]["json"] == {"enabled": False, "days_before": []}
+    # Поля уходят КАК ЕСТЬ: клиент не подменяет и не нормализует значения.
+    assert call["kwargs"]["json"] == {"enabled": False, "lead_days": 7}
 
 
 @pytest.mark.anyio

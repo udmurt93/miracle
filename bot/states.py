@@ -16,7 +16,8 @@
 ждём новый предмет, описание, дату или файл. В каждом состоянии в FSM лежит
 `edit_homework_id`, чтобы шаг не зависел от того, что успело сохраниться.
 `NotificationStates` — настройки уведомлений (Шаг 24.2a): `waiting_for_time`
-ждёт время отправки текстом (`HH:MM`); ошибка формата состояние НЕ сбрасывает.
+ждёт время отправки текстом (`HH:MM`), `waiting_for_lead_days` — число дней
+до сдачи (0..30). Ошибка формата состояние НЕ сбрасывает.
 """
 
 from aiogram.fsm.state import State, StatesGroup
@@ -60,3 +61,4 @@ class HomeworkEditStates(StatesGroup):
 
 class NotificationStates(StatesGroup):
     waiting_for_time = State()
+    waiting_for_lead_days = State()

@@ -47,7 +47,7 @@ async def test_notification_settings_screen_identical(tg, vk, backend):
             "настройки уведомлений",
             "статус: ✅ включены",
             "время отправки: ⏰ 19:00",
-            "напоминания: за 1 день",
+            "напоминания: каждый день за 1 день до сдачи",
             "просроченные: ✅ включены",
             "часовой пояс: utc+3 (мск) (авто)",
         )
@@ -93,14 +93,18 @@ async def test_overdue_toggle_identical(tg, vk, backend):
 
 
 @pytest.mark.anyio
-async def test_day_toggle_identical(tg, vk, backend):
-    tg_screen = _last(await tg.callback("notif:day:2"))
-    backend.notifications = dict(NOTIFICATION_SETTINGS)
-    vk_screen = _last(await vk.callback("notif:day", day=2))
+async def test_lead_days_input_identical(tg, vk, backend):
+    tg_prompt = _last(await tg.callback("notif:lead_days"))
+    vk_prompt = _last(await vk.callback("notif:lead_days"))
+
+    assert tg_prompt.lines == vk_prompt.lines
+    contains(tg_prompt, "за сколько дней", "0 до 30")
+
+    tg_screen = _last(await tg.message("2"))
+    vk_screen = _last(await vk.message("2"))
 
     assert tg_screen.lines == vk_screen.lines
-    assert _tg_toast(tg) == _vk_toast(vk) == "Напоминание добавлено"
-    assert backend.notifications["days_before"] == [1, 2]
+    assert backend.notifications["lead_days"] == 2
 
 
 # --- Время ------------------------------------------------------------------
@@ -112,9 +116,8 @@ async def test_time_menu_identical(tg, vk, backend):
     vk_screen = _last(await vk.callback("notif:time"))
 
     assert tg_screen.lines == vk_screen.lines
-    contains(tg_screen, "время отправки", "выберите время:")
-    assert "notifications.time.custom" in tg_screen.actions
-    assert "notifications.time.custom" in vk_screen.actions
+    contains(tg_screen, "во сколько присылать", "hh:mm")
+    assert "notifications.time.custom" not in tg_screen.actions
 
 
 @pytest.mark.anyio

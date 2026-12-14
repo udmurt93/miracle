@@ -108,6 +108,7 @@ NOTIF_OPEN_LIST_CALLBACK = "notif:open_list"
 NOTIF_TOGGLE_ENABLED_CALLBACK = "notif:toggle_enabled"
 NOTIF_TOGGLE_OVERDUE_CALLBACK = "notif:toggle_overdue"
 NOTIF_TIME_CALLBACK = "notif:time"
+NOTIF_LEAD_DAYS_CALLBACK = "notif:lead_days"
 NOTIF_TIME_CUSTOM_CALLBACK = "notif:time_custom"
 NOTIF_TZ_CALLBACK = "notif:tz"
 NOTIF_DAY_CALLBACK_PREFIX = "notif:day:"
@@ -1057,25 +1058,31 @@ def notification_digest_keyboard() -> InlineKeyboardMarkup:
     )
 
 
-def _notif_day_button(day: int, selected: bool) -> InlineKeyboardButton:
-    """Кнопка горизонта: чекбокс в подписи, день — в callback."""
-    mark = "✅" if selected else "⬜"
-    label = NOTIF_DAY_BUTTON_LABELS.get(day, f"За {day} дн.")
-    return InlineKeyboardButton(
-        text=f"{mark} {label}",
-        callback_data=f"{NOTIF_DAY_CALLBACK_PREFIX}{day}",
-    )
+def _lead_days_label(days: int) -> str:
+    """«за 1 день», «за 3 дня», «за 7 дней»."""
+    if days == 0:
+        return "в день сдачи"
+    if days % 10 == 1 and days % 100 != 11:
+        word = "день"
+    elif 2 <= days % 10 <= 4 and not 12 <= days % 100 <= 14:
+        word = "дня"
+    else:
+        word = "дней"
+    return f"за {days} {word}"
 
 
 def notification_settings_keyboard(settings: dict) -> InlineKeyboardMarkup:
     """Инлайн-клавиатура экрана настроек уведомлений.
 
     Переключатели сразу шлют PATCH и перерисовывают экран, поэтому подписи
-    отражают ТЕКУЩЕЕ состояние. Горизонты — в двух компактных рядах.
+    отражают ТЕКУЩЕЕ состояние. Время и число дней открывают отдельные экраны
+    с ручным вводом.
     """
     enabled = bool(settings.get("enabled"))
     overdue = bool(settings.get("include_overdue"))
-    days = set(settings.get("days_before") or [])
+    lead_days = settings.get("lead_days")
+    if not isinstance(lead_days, int):
+        lead_days = 1
     notify_time = settings.get("notify_time") or "19:00"
     offset = settings.get("timezone_offset_minutes")
     if not isinstance(offset, int):
@@ -1104,25 +1111,23 @@ def notification_settings_keyboard(settings: dict) -> InlineKeyboardMarkup:
                 callback_data=NOTIF_TIME_CALLBACK,
             ),
             InlineKeyboardButton(
-                text=f"🌍 Пояс: {format_timezone_label(offset)}",
-                callback_data=NOTIF_TZ_CALLBACK,
+                text=f"📆 Начинать {_lead_days_label(lead_days)}",
+                callback_data=NOTIF_LEAD_DAYS_CALLBACK,
             ),
         ],
-    ]
-
-    day_rows = [
-        [_notif_day_button(day, day in days) for day in NOTIF_DAYS_BEFORE[:3]],
-        [_notif_day_button(day, day in days) for day in NOTIF_DAYS_BEFORE[3:]],
-    ]
-    rows.extend(day_rows)
-    rows.append(
+        [
+            InlineKeyboardButton(
+                text=f"🌍 Пояс: {format_timezone_label(offset)}",
+                callback_data=NOTIF_TZ_CALLBACK,
+            )
+        ],
         [
             InlineKeyboardButton(
                 text=NOTIF_BACK_BUTTON_TEXT,
                 callback_data="grp:back",
             )
-        ]
-    )
+        ],
+    ]
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -1157,13 +1162,13 @@ def notification_time_keyboard() -> InlineKeyboardMarkup:
 
 
 def notification_time_cancel_keyboard() -> InlineKeyboardMarkup:
-    """Кнопка «Отмена» на шаге ручного ввода времени."""
+    """Кнопка «Отмена» на шаге ручного ввода времени или числа дней."""
     return InlineKeyboardMarkup(
         inline_keyboard=[
             [
                 InlineKeyboardButton(
                     text=NOTIF_CANCEL_BUTTON_TEXT,
-                    callback_data=NOTIF_TIME_CALLBACK,
+                    callback_data=NOTIF_OPEN_CALLBACK,
                 )
             ]
         ]

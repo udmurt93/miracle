@@ -2676,6 +2676,17 @@ a:focus-visible {
   min-width: 0;
 }
 
+.member-actions {
+  display: flex;
+  flex: 1 0 100%;
+  gap: 8px;
+  padding-top: 2px;
+}
+
+.member-actions .btn {
+  flex: 1;
+}
+
 .member-username {
   color: var(--muted);
   font-size: 11px;
@@ -2971,6 +2982,54 @@ a:focus-visible {
 .notif-time-input:focus-visible {
   outline: 2px solid var(--border-strong);
   outline-offset: 1px;
+}
+
+.notif-nav-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 12px 13px;
+  border: 0;
+  border-radius: 14px;
+  background: var(--card);
+  color: var(--text);
+  font: inherit;
+  font-size: 14px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.notif-nav-row:active {
+  opacity: 0.7;
+}
+
+.notif-nav-title {
+  font-weight: 600;
+}
+
+.notif-nav-value {
+  margin-left: auto;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.notif-nav-chevron {
+  color: var(--muted);
+  font-size: 20px;
+  line-height: 1;
+}
+
+.notif-menu-hint {
+  margin: 2px 2px 0;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.notif-menu-save {
+  margin-top: 18px;
+  width: 100%;
 }
 
 .notif-select {

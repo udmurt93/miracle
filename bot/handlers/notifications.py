@@ -31,7 +31,7 @@ from bot.formatting import (
 )
 from bot.handlers import homework as homework_handlers
 from bot.keyboards import (
-    NOTIF_DAY_CALLBACK_PREFIX,
+    NOTIF_LEAD_DAYS_CALLBACK,
     NOTIF_OPEN_CALLBACK,
     NOTIF_OPEN_LIST_CALLBACK,
     NOTIF_SET_TZ_CALLBACK_PREFIX,
@@ -42,7 +42,6 @@ from bot.keyboards import (
     NOTIF_TZ_CALLBACK,
     notification_settings_keyboard,
     notification_time_cancel_keyboard,
-    notification_time_keyboard,
     notification_timezone_keyboard,
 )
 from bot.states import NotificationStates
@@ -60,6 +59,15 @@ TIME_PROMPT_TEXT = (
 TIME_INVALID_TEXT = (
     "Не понял время. Напишите в формате <code>HH:MM</code>, "
     "например <code>19:30</code>."
+)
+LEAD_DAYS_PROMPT_TEXT = (
+    "📆 За сколько дней до сдачи начинать напоминать?\n"
+    "Напишите число от 0 до 30. Например, <code>7</code> — и сводка будет "
+    "приходить каждый день в выбранное время, пока до сдачи не останется "
+    "неделя."
+)
+LEAD_DAYS_INVALID_TEXT = (
+    "Не понял число. Напишите целое число от 0 до 30, например <code>7</code>."
 )
 TIMEZONE_PROMPT_TEXT = "🌍 <b>Часовой пояс</b>\nВыберите свой пояс:"
 
@@ -84,6 +92,17 @@ def parse_time_input(text: str) -> str | None:
     if not (0 <= hours <= 23 and 0 <= minutes <= 59):
         return None
     return f"{hours:02d}:{minutes:02d}"
+
+
+def parse_lead_days_input(text: str) -> int | None:
+    """Число дней 0..30 из текста; мусор и выход за границы — None."""
+    match = re.match(r"^\s*(\d{1,2})\s*$", text or "")
+    if match is None:
+        return None
+    value = int(match.group(1))
+    if not 0 <= value <= 30:
+        return None
+    return value
 
 
 async def _edit(
@@ -243,41 +262,22 @@ async def handle_toggle_overdue(callback: CallbackQuery) -> None:
     )
 
 
-@router.callback_query(F.data.startswith(NOTIF_DAY_CALLBACK_PREFIX))
-async def handle_toggle_day(callback: CallbackQuery) -> None:
-    """Добавить/убрать горизонт `days_before` (чекбокс в подписи)."""
-    raw_day = callback.data[len(NOTIF_DAY_CALLBACK_PREFIX) :]
-    try:
-        day = int(raw_day)
-    except ValueError:
-        await callback.answer(GENERIC_ERROR_TEXT, show_alert=True)
-        return
-
-    try:
-        settings = await api_client.get_notification_settings(callback.from_user.id)
-    except (ApiError, httpx.ConnectError, httpx.TimeoutException) as error:
-        logger.warning("Cannot read notification settings: %s", error)
-        await callback.answer(GENERIC_ERROR_TEXT, show_alert=True)
-        return
-
-    days = set(settings.get("days_before") or [])
-    if day in days:
-        days.discard(day)
-    else:
-        days.add(day)
-    await _patch_and_render(
-        callback,
-        {"days_before": sorted(days)},
-        "Напоминание добавлено" if day in days else "Напоминание убрано",
-    )
-
-
 @router.callback_query(F.data == NOTIF_TIME_CALLBACK)
 async def handle_time_menu(callback: CallbackQuery, state: FSMContext) -> None:
-    """Подменю «⏰ Время»: пресеты + ручной ввод."""
-    await state.clear()
+    """Отдельный экран ручного ввода времени."""
+    await state.set_state(NotificationStates.waiting_for_time)
     await callback.answer()
-    await _edit(callback, "⏰ <b>Время отправки</b>\nВыберите время:", notification_time_keyboard())
+    await _edit(callback, TIME_PROMPT_TEXT, notification_time_cancel_keyboard())
+
+
+@router.callback_query(F.data == NOTIF_LEAD_DAYS_CALLBACK)
+async def handle_lead_days_menu(
+    callback: CallbackQuery, state: FSMContext
+) -> None:
+    """Отдельный экран ручного ввода числа дней до сдачи."""
+    await state.set_state(NotificationStates.waiting_for_lead_days)
+    await callback.answer()
+    await _edit(callback, LEAD_DAYS_PROMPT_TEXT, notification_time_cancel_keyboard())
 
 
 @router.callback_query(F.data.startswith("notif:set_time:"))
@@ -336,9 +336,43 @@ async def handle_time_input(message: Message, state: FSMContext) -> None:
     await _show_settings(message, message.from_user.id)
 
 
+@router.message(NotificationStates.waiting_for_lead_days, F.text)
+async def handle_lead_days_input(message: Message, state: FSMContext) -> None:
+    """Принять число дней 0..30; при ошибке попросить повторить."""
+    lead_days = parse_lead_days_input(message.text or "")
+    if lead_days is None:
+        await message.answer(
+            LEAD_DAYS_INVALID_TEXT,
+            parse_mode="HTML",
+            reply_markup=notification_time_cancel_keyboard(),
+        )
+        return
+
+    try:
+        await api_client.update_notification_settings(
+            message.from_user.id, {"lead_days": lead_days}
+        )
+    except ApiError as error:
+        logger.warning(
+            "Backend returned %s on lead days: %s",
+            error.status_code,
+            error.detail,
+        )
+        await message.answer(_error_text(error))
+        return
+    except (httpx.ConnectError, httpx.TimeoutException) as error:
+        logger.warning("Backend unavailable on lead days: %s", error)
+        await message.answer(SERVICE_UNAVAILABLE_TEXT)
+        return
+
+    await state.clear()
+    await _show_settings(message, message.from_user.id)
+
+
 @router.message(NotificationStates.waiting_for_time, ~F.text)
+@router.message(NotificationStates.waiting_for_lead_days, ~F.text)
 async def handle_time_media(message: Message) -> None:
-    """Медиа вместо времени: просим текст, состояние сохраняем."""
+    """Медиа вместо текста: просим текст, состояние сохраняем."""
     await message.answer(
         TEXT_EXPECTED_HINT,
         reply_markup=notification_time_cancel_keyboard(),
@@ -369,4 +403,12 @@ async def handle_set_timezone(callback: CallbackQuery) -> None:
     )
 
 
-__all__ = ["router", "parse_time_input", "TIME_INVALID_TEXT", "TIME_PROMPT_TEXT"]
+__all__ = [
+    "router",
+    "parse_time_input",
+    "parse_lead_days_input",
+    "TIME_INVALID_TEXT",
+    "TIME_PROMPT_TEXT",
+    "LEAD_DAYS_INVALID_TEXT",
+    "LEAD_DAYS_PROMPT_TEXT",
+]

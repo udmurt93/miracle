@@ -97,7 +97,7 @@ async def test_start_shows_same_group_facts(tg, vk, backend):
             screen,
             "ABC123",
             "владелец",
-            "публиковать могут все участники",
+            "ведут ДЗ все участники",
         )
 
     has_actions(
@@ -178,7 +178,7 @@ async def test_group_screen_facts_identical(tg, vk, backend):
             "Ваша роль: владелец",
             "Участников: 2",
             "Код приглашения: ABC123",
-            "публиковать могут все участники",
+            "ведут ДЗ все участники",
         )
         # Состав живёт на отдельном экране group.members.
         assert "Иван — 👑 владелец" not in screen.plain
@@ -204,7 +204,7 @@ async def test_members_screen_text_identical(tg, vk, backend):
             screen,
             "Участники группы",
             "1. Иван — 👑 владелец",
-            "2. Мария — ✏️ может добавлять ДЗ",
+            "2. Мария — ✏️ ведёт ДЗ группы",
         )
 
 
@@ -213,8 +213,16 @@ async def test_members_screen_exposes_same_actions(tg, vk, backend):
     tg_screens = await tg.message("/members")
     vk_screens = await vk.message("/members")
 
-    assert actions_of(tg_screens) == {ActionID.NAV_BACK}
-    assert actions_of(vk_screens) == {ActionID.NAV_BACK}
+    assert actions_of(tg_screens) == {
+        ActionID.NAV_BACK,
+        ActionID.GROUP_PERMISSION_TOGGLE,
+        ActionID.GROUP_MEMBER_KICK,
+    }
+    assert actions_of(vk_screens) == {
+        ActionID.NAV_BACK,
+        ActionID.GROUP_PERMISSION_TOGGLE,
+        ActionID.GROUP_MEMBER_KICK,
+    }
 
 
 @pytest.mark.anyio
@@ -237,7 +245,7 @@ async def test_group_settings_owner_only_identical(tg, vk, backend):
     vk_screens = await vk.callback("group:settings")
 
     assert tg_screens[-1].lines == vk_screens[-1].lines
-    contains(tg_screens[-1], "Настройки группы", "Права участников")
+    contains(tg_screens[-1], "Настройки группы", "Ведут ДЗ группы")
 
     backend.group["is_owner"] = False
     tg_denied = await tg.callback("grp:settings")
@@ -278,7 +286,7 @@ async def test_granting_permission_notifies_member(vk, backend):
     )
 
     assert any(
-        screen.plain == "Владелец разрешил вам добавлять задания"
+        screen.plain == "Владелец разрешил вам вести ДЗ группы"
         for screen in screens
     )
     permission_calls = [

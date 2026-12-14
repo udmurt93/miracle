@@ -4,8 +4,8 @@
  * Живёт внутри вкладки «Группа» и доступен любому участнику — владельцу и
  * обычному участнику. Все значения сохраняются сразу через
  * `PATCH /notifications/settings`; ответ бэкенда становится новым состоянием
- * экрана, поэтому нормализованные `days_before`/`notify_time` не расходятся
- * с сервером.
+ * экрана, поэтому нормализованные `lead_days`/`notify_time` не расходятся
+ * с сервером. Время и число дней редактируются на отдельных под-экранах.
  *
  * Дизайн монохромный (Notion/Apple): только `textContent`, без внешних иконок.
  */
@@ -13,18 +13,6 @@
 import * as icons from '../icons.js';
 import { getLocalTimezoneOffsetMinutes, haptic } from '../platform.js';
 import { el, icon } from '../ui.js';
-
-// Горизонты напоминания совпадают с ALLOWED_NOTIFY_DAYS_BEFORE бэкенда.
-const DAYS_BEFORE_OPTIONS = [
-  { value: 0, label: 'В день сдачи' },
-  { value: 1, label: 'За 1 день' },
-  { value: 2, label: 'За 2 дня' },
-  { value: 3, label: 'За 3 дня' },
-  { value: 7, label: 'За неделю' },
-];
-
-// Быстрые пресеты времени отправки; точное значение — через input[type=time].
-const TIME_PRESETS = ['08:00', '09:00', '19:00', '20:00', '21:00'];
 
 const MSK_OFFSET_MINUTES = 180;
 
@@ -69,6 +57,21 @@ function normalizeTime(value) {
   return `${String(hours).padStart(2, '0')}:${String(minutes).padStart(2, '0')}`;
 }
 
+/** «в день сдачи», «за 1 день», «за 7 дней». */
+function leadDaysText(days) {
+  if (days === 0) {
+    return 'в день сдачи';
+  }
+  const mod10 = days % 10;
+  const mod100 = days % 100;
+  const word = mod10 === 1 && mod100 !== 11
+    ? 'день'
+    : mod10 >= 2 && mod10 <= 4 && !(mod100 >= 12 && mod100 <= 14)
+      ? 'дня'
+      : 'дней';
+  return `за ${days} ${word} до сдачи`;
+}
+
 function settingsBlock(title, ...children) {
   return el(
     'section',
@@ -104,8 +107,14 @@ export async function renderNotifications(container, ctx) {
   let settings = null;
   let loading = true;
   let failed = false;
+  let activeMenu = null; // null | 'time' | 'days'
 
   const back = () => {
+    if (activeMenu) {
+      activeMenu = null;
+      paint();
+      return;
+    }
     ctx.state.groupScreen = 'main';
     ctx.renderCurrent();
   };
@@ -120,11 +129,13 @@ export async function renderNotifications(container, ctx) {
         haptic(type);
       }
       paint();
+      return true;
     } catch (e) {
       haptic('error');
       ctx.toast(e.detail || 'Не удалось сохранить настройки');
       // Возвращаем экран к подтверждённому сервером состоянию.
       await load({ silent: true });
+      return false;
     }
   };
 
@@ -159,20 +170,33 @@ export async function renderNotifications(container, ctx) {
     save({ include_overdue: includeOverdue });
   };
 
-  const changeTime = (value) => {
-    const normalized = normalizeTime(value);
-    if (!normalized || normalized === settings.notify_time) {
-      return;
-    }
-    save({ notify_time: normalized });
+  const openMenu = (menu) => {
+    activeMenu = menu;
+    paint();
   };
 
-  const toggleDay = (value) => {
-    const current = Array.isArray(settings.days_before) ? settings.days_before : [];
-    const next = current.includes(value)
-      ? current.filter((item) => item !== value)
-      : [...current, value];
-    save({ days_before: next.sort((a, b) => a - b) });
+  const saveTime = async (input) => {
+    const normalized = normalizeTime(input.value);
+    if (!normalized) {
+      ctx.toast('Введите время в формате ЧЧ:ММ');
+      return;
+    }
+    if (await save({ notify_time: normalized }, { message: 'Время сохранено' })) {
+      activeMenu = null;
+      paint();
+    }
+  };
+
+  const saveLeadDays = async (input) => {
+    const days = Number(String(input.value || '').trim());
+    if (!Number.isInteger(days) || days < 0 || days > 30) {
+      ctx.toast('Введите целое число от 0 до 30');
+      return;
+    }
+    if (await save({ lead_days: days }, { message: 'Напоминания настроены' })) {
+      activeMenu = null;
+      paint();
+    }
   };
 
   const changeTimezone = (value) => {
@@ -195,46 +219,35 @@ export async function renderNotifications(container, ctx) {
 
     const timeChildren = [
       el(
-        'div',
-        { class: 'notif-chip-row' },
-        ...TIME_PRESETS.map((preset) =>
-          el('button', {
-            class: `chip${settings.notify_time === preset ? ' is-active' : ''}`,
-            type: 'button',
-            'aria-pressed': settings.notify_time === preset ? 'true' : 'false',
-            text: preset,
-            onClick: () => changeTime(preset),
-          }),
-        ),
-      ),
-      el(
-        'label',
-        { class: 'notif-time-custom' },
-        el('span', { class: 'notif-time-label', text: 'Точное время' }),
-        el('input', {
-          type: 'time',
-          class: 'notif-time-input',
-          value: normalizeTime(settings.notify_time) || '09:00',
-          'aria-label': 'Точное время отправки',
-          onChange: (event) => changeTime(event.target.value),
+        'button',
+        {
+          class: 'notif-nav-row',
+          type: 'button',
+          onClick: () => openMenu('time'),
+        },
+        el('span', { class: 'notif-nav-title', text: 'Время отправки' }),
+        el('span', {
+          class: 'notif-nav-value',
+          text: normalizeTime(settings.notify_time) || '19:00',
         }),
+        el('span', { class: 'notif-nav-chevron', text: '›' }),
       ),
     ];
 
     const daysChildren = [
       el(
-        'div',
-        { class: 'notif-chip-row notif-chip-row--wrap' },
-        ...DAYS_BEFORE_OPTIONS.map((option) => {
-          const active = (settings.days_before || []).includes(option.value);
-          return el('button', {
-            class: `chip${active ? ' is-active' : ''}`,
-            type: 'button',
-            'aria-pressed': active ? 'true' : 'false',
-            text: option.label,
-            onClick: () => toggleDay(option.value),
-          });
+        'button',
+        {
+          class: 'notif-nav-row',
+          type: 'button',
+          onClick: () => openMenu('days'),
+        },
+        el('span', { class: 'notif-nav-title', text: 'За сколько начинать' }),
+        el('span', {
+          class: 'notif-nav-value',
+          text: leadDaysText(settings.lead_days ?? 1),
         }),
+        el('span', { class: 'notif-nav-chevron', text: '›' }),
       ),
     ];
 
@@ -280,8 +293,7 @@ export async function renderNotifications(container, ctx) {
         checked: enabled,
         onChange: toggleEnabled,
       }),
-      settingsBlock('Время отправки', ...timeChildren),
-      settingsBlock('За сколько напоминать', ...daysChildren),
+      settingsBlock('Напоминания', ...timeChildren, ...daysChildren),
       toggleRow({
         label: 'Напоминать о просроченных',
         hint: 'Добавлять просроченные задания в сводку',
@@ -292,6 +304,50 @@ export async function renderNotifications(container, ctx) {
     );
   }
 
+  function renderMenu() {
+    const isTime = activeMenu === 'time';
+    const input = el('input', {
+      type: isTime ? 'time' : 'number',
+      class: 'notif-time-input',
+      min: isTime ? undefined : '0',
+      max: isTime ? undefined : '30',
+      step: isTime ? undefined : '1',
+      inputmode: isTime ? undefined : 'numeric',
+      value: isTime
+        ? normalizeTime(settings.notify_time) || '19:00'
+        : String(settings.lead_days ?? 1),
+      'aria-label': isTime ? 'Время отправки' : 'Дней до сдачи',
+    });
+
+    const hint = isTime
+      ? 'Сводка будет приходить в это местное время.'
+      : '0 — только в день сдачи. Например, 7: каждый день в выбранное время, пока до сдачи не останется неделя.';
+
+    return el(
+      'div',
+      { class: 'notif-body' },
+      settingsBlock(
+        isTime ? 'Время отправки' : 'За сколько дней начинать',
+        el(
+          'label',
+          { class: 'notif-time-custom' },
+          el('span', {
+            class: 'notif-time-label',
+            text: isTime ? 'Местное время' : 'Дней до сдачи (0–30)',
+          }),
+          input,
+        ),
+        el('p', { class: 'notif-menu-hint', text: hint }),
+      ),
+      el('button', {
+        class: 'btn btn-primary notif-menu-save',
+        type: 'button',
+        text: 'Сохранить',
+        onClick: () => (isTime ? saveTime(input) : saveLeadDays(input)),
+      }),
+    );
+  }
+
   function paint() {
     const head = el(
       'header',
@@ -299,11 +355,18 @@ export async function renderNotifications(container, ctx) {
       el('button', {
         class: 'icon-btn',
         type: 'button',
-        'aria-label': 'Назад к группе',
+        'aria-label': activeMenu ? 'Назад к уведомлениям' : 'Назад к группе',
         html: icons.back(21),
         onClick: back,
       }),
-      el('h1', { class: 'subpage-title', text: 'Уведомления' }),
+      el('h1', {
+        class: 'subpage-title',
+        text: activeMenu === 'time'
+          ? 'Время'
+          : activeMenu === 'days'
+            ? 'Дни'
+            : 'Уведомления',
+      }),
     );
 
     if (loading) {
@@ -341,6 +404,18 @@ export async function renderNotifications(container, ctx) {
       return;
     }
 
+    if (activeMenu) {
+      container.replaceChildren(
+        el(
+          'div',
+          { class: 'group-view notifications-view' },
+          head,
+          renderMenu(),
+        ),
+      );
+      return;
+    }
+
     container.replaceChildren(
       el(
         'div',
@@ -354,7 +429,7 @@ export async function renderNotifications(container, ctx) {
           el('span', {
             class: 'info-text',
             text:
-              'Если невыполненных заданий на выбранные дни нет, бот не будет присылать уведомления.',
+              'Сводка приходит каждый день в выбранное время, пока до сдачи остаётся не больше выбранного числа дней. Если невыполненных заданий нет, бот молчит.',
           }),
         ),
       ),

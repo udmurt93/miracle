@@ -406,11 +406,11 @@ def test_notifications_view_and_api_are_wired(client, webapp_env) -> None:
     view = client.get("/app/js/views/notifications.js")
     assert view.status_code == 200
     assert "renderNotifications" in view.text
-    assert "days_before" in view.text
+    assert "lead_days" in view.text
     assert "timezone_is_manual" in view.text
     assert "Определить по устройству" in view.text
-    assert "В день сдачи" in view.text
-    assert "За неделю" in view.text
+    assert "Введите целое число от 0 до 30" in view.text
+    assert "notif-menu" in view.text
 
     api = client.get("/app/js/api.js")
     assert api.status_code == 200
@@ -470,14 +470,14 @@ def test_dev_bearer_syncs_timezone_and_updates_notifications(
     assert synced.json()["timezone_offset_minutes"] == 240
     assert synced.json()["timezone_is_manual"] is False
 
-    # 2. Ручной выбор: пояс, время и горизонты (0, 1, 3).
+    # 2. Ручной выбор: пояс, время и ежедневное окно (7 дней).
     manual = client.patch(
         "/notifications/settings",
         headers=headers,
         json={
             "timezone_offset_minutes": 330,
             "notify_time": "08:15",
-            "days_before": [3, 0, 1, 1],
+            "lead_days": 7,
         },
     )
     assert manual.status_code == 200, manual.text
@@ -485,7 +485,7 @@ def test_dev_bearer_syncs_timezone_and_updates_notifications(
     assert manual_payload["timezone_offset_minutes"] == 330
     assert manual_payload["timezone_is_manual"] is True
     assert manual_payload["notify_time"] == "08:15"
-    assert manual_payload["days_before"] == [0, 1, 3]
+    assert manual_payload["lead_days"] == 7
 
     # Автосинхронизация не перетирает ручной пояс.
     ignored = client.patch(
@@ -630,6 +630,13 @@ def test_group_and_attachment_ui_are_cross_platform(client, webapp_env) -> None:
     assert "Участник #${member.telegram_user_id}" not in text
     assert "inviteLinkFor" in text
     assert "targetVkUserId" in client.get("/app/js/api.js").text
+    # Владелец управляет правами и удалением прямо в списке участников,
+    # передаёт владение и выходит из группы через настройки.
+    assert "setMemberPermission" in text
+    assert text.count("api.removeMember") == 1
+    assert "transferOwner" in text
+    assert "'Выход из группы'" in text
+    assert "'Опасная зона" not in text
 
     add_sheet = client.get("/app/js/views/add_sheet.js")
     assert add_sheet.status_code == 200

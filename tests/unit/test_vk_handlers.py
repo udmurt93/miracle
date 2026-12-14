@@ -149,6 +149,8 @@ def backend(monkeypatch):
         "regenerate_invite_code": [],
         "set_policy": [],
         "set_member_permission": [],
+        "remove_member": [],
+        "transfer_owner": [],
     }
     state: dict = {"status": dict(STATUS), "members": list(MEMBERS)}
 
@@ -188,6 +190,37 @@ def backend(monkeypatch):
         )
         return state["status"]
 
+    async def remove_member(
+        requester_id, target_id, *, platform="telegram", target_platform=None
+    ):
+        calls["remove_member"].append(
+            (requester_id, target_id, platform, target_platform)
+        )
+        state["members"] = [
+            member
+            for member in state["members"]
+            if (
+                member.get("vk_user_id")
+                if (target_platform or platform) == "vk"
+                else member.get("telegram_user_id")
+            )
+            != target_id
+        ]
+        return {"removed": True}
+
+    async def transfer_owner(
+        requester_id, target_id, *, platform="telegram", target_platform=None
+    ):
+        calls["transfer_owner"].append(
+            (requester_id, target_id, platform, target_platform)
+        )
+        state["status"] = {**state["status"], "is_owner": False, "can_post": False}
+        state["members"] = [
+            {**member, "is_owner": member.get("telegram_user_id") == target_id}
+            for member in state["members"]
+        ]
+        return {"transferred": True}
+
     for name, func in {
         "get_my_group": get_my_group,
         "list_members": list_members,
@@ -197,6 +230,8 @@ def backend(monkeypatch):
         "regenerate_invite_code": regenerate_invite_code,
         "set_policy": set_policy,
         "set_member_permission": set_member_permission,
+        "remove_member": remove_member,
+        "transfer_owner": transfer_owner,
     }.items():
         monkeypatch.setattr(api_client, name, func)
 
@@ -359,7 +394,73 @@ async def test_members_command_opens_separate_screen(fake_bot, backend):
         for row in fake_bot.sent[-1]["keyboard"]["buttons"]
         for button in row
     ]
-    assert commands == ["group:back"]
+    assert commands == [
+        "members:perm",
+        "members:kick",
+        "members:perm",
+        "members:kick",
+        "group:back",
+    ]
+
+
+@pytest.mark.anyio
+async def test_member_kick_confirm_removes_member(fake_bot, backend):
+    calls, _ = backend
+
+    await dispatch_callback(
+        fake_bot,
+        callback(
+            "members:kick",
+            payload={"platform": "tg", "user_id": 3003, "page": 0},
+        ),
+    )
+    assert "Удалить участника Пётр из группы?" in fake_bot.edits[-1]["text"]
+
+    result = await dispatch_callback(
+        fake_bot,
+        callback(
+            "members:kick_confirm",
+            payload={"platform": "tg", "user_id": 3003, "page": 0},
+        ),
+    )
+
+    assert calls["remove_member"] == [(100, 3003, "vk", "telegram")]
+    assert result == {"type": "show_snackbar", "text": "Участник удалён"}
+    assert all(member.get("telegram_user_id") != 3003 for member in _state_members(backend))
+
+
+def _state_members(backend) -> list[dict]:
+    return backend[1]["members"]
+
+
+@pytest.mark.anyio
+async def test_owner_transfer_confirm_updates_card(fake_bot, backend):
+    calls, state = backend
+
+    await dispatch_callback(fake_bot, callback("settings:owner"))
+    assert "Выберите участника" in fake_bot.edits[-1]["text"]
+
+    await dispatch_callback(
+        fake_bot,
+        callback(
+            "settings:owner_pick",
+            payload={"platform": "tg", "user_id": 3003, "page": 0},
+        ),
+    )
+    assert "Передать владение" in fake_bot.edits[-1]["text"]
+
+    result = await dispatch_callback(
+        fake_bot,
+        callback(
+            "settings:owner_confirm",
+            payload={"platform": "tg", "user_id": 3003, "page": 0},
+        ),
+    )
+
+    assert calls["transfer_owner"] == [(100, 3003, "vk", "telegram")]
+    assert state["status"]["is_owner"] is False
+    assert result == {"type": "show_snackbar", "text": "Владение передано"}
+    assert "участник" in fake_bot.edits[-1]["text"]
 
 
 @pytest.mark.anyio
@@ -375,7 +476,7 @@ async def test_permission_grant_notifies_vk_member(fake_bot, backend):
     notifications = [
         item
         for item in fake_bot.sent
-        if item["text"] == "Владелец разрешил вам добавлять задания"
+        if item["text"] == "Владелец разрешил вам вести ДЗ группы"
     ]
     assert notifications[-1]["peer_id"] == 2002
 
@@ -391,7 +492,7 @@ async def test_permission_grant_does_not_notify_telegram_member(fake_bot, backen
     )
 
     assert all(
-        item["text"] != "Владелец разрешил вам добавлять задания"
+        item["text"] != "Владелец разрешил вам вести ДЗ группы"
         for item in fake_bot.sent
     )
 
@@ -457,8 +558,9 @@ async def test_leave_confirmation_returns_to_onboarding(fake_bot, backend):
 
     await dispatch_callback(fake_bot, callback("group:leave"))
     assert "Вы больше не будете видеть" in fake_bot.sent[-1]["text"]
-    # Владельцу честно предупреждаем: группа может остаться без владельца.
-    assert "без активного владельца" in fake_bot.sent[-1]["text"]
+    # Владельцу честно предупреждаем: владение перейдёт или группа удалится.
+    assert "владение перейдёт случайному участнику" in fake_bot.sent[-1]["text"]
+    assert "группа удалится" in fake_bot.sent[-1]["text"]
 
     await dispatch_callback(fake_bot, callback("leave:confirm"))
 

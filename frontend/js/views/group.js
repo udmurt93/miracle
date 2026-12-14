@@ -2,8 +2,9 @@
  * Вкладка «Группа» и под-экран «Настройки группы».
  *
  * Объединённый экран показывает всё про группу сразу: аватар, код и ссылку
- * приглашения, QR, политику публикации и участников. Отдельный под-экран
- * (только владельцу) меняет права публикации и режим расписания.
+ * приглашения, QR, политику публикации и участников. Владелец здесь же
+ * управляет правами и удаляет участников. Отдельный под-экран (только
+ * владельцу) меняет права всех сразу, передаёт владение и режим расписания.
  *
  * Имена/коды выводятся через textContent — данные приходят из Telegram/VK и
  * не должны интерпретироваться как HTML.
@@ -13,11 +14,6 @@ import * as icons from '../icons.js';
 import { copyText, haptic, inviteLinkFor } from '../platform.js';
 import { el, icon, initials } from '../ui.js';
 import * as notificationsView from './notifications.js';
-
-const POLICY_LABELS = {
-  owner_only: 'Только владелец',
-  everyone: 'Все участники',
-};
 
 const POLICY_SHORT = {
   owner_only: 'только владелец',
@@ -139,12 +135,45 @@ function modalShell(title, body, footer, onClose = null) {
   return overlay;
 }
 
-function memberCard(member) {
+function openConfirm(
+  ctx,
+  { title, text, confirmLabel = 'Подтвердить', danger = false, onConfirm },
+) {
+  const confirmButton = el('button', {
+    class: `btn ${danger ? 'btn-danger' : 'btn-primary'} btn-block`,
+    type: 'button',
+    text: confirmLabel,
+  });
+  const overlay = modalShell(
+    title,
+    el('p', { class: 'modal-text', text }),
+    confirmButton,
+  );
+  confirmButton.addEventListener('click', async () => {
+    confirmButton.disabled = true;
+    const label = confirmButton.textContent;
+    confirmButton.textContent = 'Сохраняем…';
+    try {
+      await onConfirm();
+      haptic('success');
+      closeOverlay(overlay);
+    } catch (e) {
+      haptic('error');
+      ctx.toast(e.detail || 'Не удалось выполнить действие');
+      confirmButton.disabled = false;
+      confirmButton.textContent = label;
+    }
+  });
+  document.getElementById('overlay-root').append(overlay);
+  requestAnimationFrame(() => overlay.classList.add('is-open'));
+}
+
+function memberCard(member, actions = []) {
   const role = member.is_owner
     ? 'Владелец'
     : member.can_post
-      ? 'Может добавлять ДЗ'
-      : 'Участник';
+      ? 'Ведёт ДЗ группы'
+      : 'Только чтение';
   const roleClass = member.is_owner
     ? 'role-badge role-badge--owner'
     : member.can_post
@@ -171,6 +200,9 @@ function memberCard(member) {
       member.is_owner ? icon(icons.crown(13)) : null,
       el('span', { text: role }),
     ),
+    actions.length
+      ? el('div', { class: 'member-actions' }, ...actions)
+      : null,
   );
 }
 
@@ -268,7 +300,9 @@ function confirmLeave(ctx) {
     'Покинуть группу?',
     el('p', {
       class: 'modal-text',
-      text: 'Вы перестанете видеть задания и расписание этой группы. Вернуться можно будет по коду приглашения.',
+      text: ctx.state.group?.is_owner
+        ? 'Вы владелец. После выхода владение перейдёт случайному участнику; если вы последний — группа удалится вместе с заданиями и расписанием.'
+        : 'Вы перестанете видеть задания и расписание этой группы. Вернуться можно будет по коду приглашения.',
     }),
     leaveButton,
   );
@@ -294,6 +328,64 @@ function renderGroupMain(container, ctx, group, members) {
   );
 
   const actions = [];
+  const refreshMembers = async () => {
+    await ctx.refreshGroup();
+    await renderGroup(container, ctx);
+  };
+
+  const memberActions = (member) => {
+    if (!isOwner || member.is_owner) {
+      return [];
+    }
+    return [
+      el('button', {
+        class: 'btn btn-secondary btn-small',
+        type: 'button',
+        text: member.can_post ? 'Забрать права' : 'Выдать права',
+        onClick: async () => {
+          try {
+            await ctx.api.setMemberPermission(
+              member.telegram_user_id,
+              !member.can_post,
+              member.vk_user_id,
+            );
+            haptic('success');
+            ctx.toast(
+              member.can_post
+                ? 'Право вести ДЗ группы забрано'
+                : 'Право вести ДЗ группы выдано',
+            );
+            await refreshMembers();
+          } catch (e) {
+            haptic('error');
+            ctx.toast(e.detail || 'Не удалось изменить право');
+          }
+        },
+      }),
+      el('button', {
+        class: 'btn btn-danger btn-small',
+        type: 'button',
+        text: 'Удалить',
+        onClick: () => {
+          openConfirm(ctx, {
+            title: 'Удалить участника?',
+            text: `${memberPrimary(member)} будет удалён из группы. Его личные задания исчезнут, групповые останутся. Вернуться можно по коду приглашения.`,
+            confirmLabel: 'Удалить',
+            danger: true,
+            onConfirm: async () => {
+              await ctx.api.removeMember(
+                member.telegram_user_id,
+                member.vk_user_id,
+              );
+              await refreshMembers();
+              ctx.toast('Участник удалён');
+            },
+          });
+        },
+      }),
+    ];
+  };
+
   if (isOwner) {
     actions.push(
       el('button', {
@@ -306,15 +398,16 @@ function renderGroupMain(container, ctx, group, members) {
         },
       }),
     );
+  } else {
+    actions.push(
+      el('button', {
+        class: 'btn btn-danger btn-block',
+        type: 'button',
+        text: 'Покинуть группу',
+        onClick: () => confirmLeave(ctx),
+      }),
+    );
   }
-  actions.push(
-    el('button', {
-      class: 'btn btn-danger btn-block',
-      type: 'button',
-      text: 'Покинуть группу',
-      onClick: () => confirmLeave(ctx),
-    }),
-  );
 
   container.replaceChildren(
     el(
@@ -357,7 +450,7 @@ function renderGroupMain(container, ctx, group, members) {
         'div',
         { class: 'group-policy' },
         icon(icons.users(17)),
-        el('span', { text: `Кто может добавлять ДЗ: ${policy}` }),
+        el('span', { text: `Кто ведёт ДЗ группы: ${policy}` }),
       ),
       // Переход в настройки уведомлений доступен ЛЮБОМУ участнику,
       // включая владельца: это личные настройки, а не группы.
@@ -386,7 +479,7 @@ function renderGroupMain(container, ctx, group, members) {
           'div',
           { class: 'member-list' },
           ...(members.length
-            ? members.map((member) => memberCard(member))
+            ? members.map((member) => memberCard(member, memberActions(member)))
             : [el('p', { class: 'muted', text: 'Участники не загрузились' })]),
         ),
       ),
@@ -421,25 +514,31 @@ function renderGroupSettings(container, ctx, group, members) {
   const paint = (dataGroup = group, dataMembers = members) => {
     const isBiweekly = dataGroup.schedule_mode === 'biweekly';
     const parity = dataGroup.current_week_parity;
-    const policy = dataGroup.posting_policy || 'owner_only';
+    const nonOwnerMembers = dataMembers.filter((member) => !member.is_owner);
+    const allHave =
+      nonOwnerMembers.length > 0 &&
+      nonOwnerMembers.every((member) => Boolean(member.can_post));
+    const massLabel = allHave ? 'Забрать права у всех' : 'Выдать права всем';
 
     const rerender = async () => {
       await ctx.refreshGroup();
       await renderGroup(container, ctx);
     };
 
-    const changePolicy = async (nextPolicy) => {
-      if (nextPolicy === policy) {
-        return;
-      }
+    const changeAllPermissions = async () => {
+      const nextPolicy = allHave ? 'owner_only' : 'everyone';
       try {
         await ctx.api.updatePublishPolicy(nextPolicy);
         haptic('success');
-        ctx.toast('Политика публикации обновлена');
+        ctx.toast(
+          nextPolicy === 'everyone'
+            ? 'Права выданы всем участникам'
+            : 'Права забраны у всех участников',
+        );
         await rerender();
       } catch (e) {
         haptic('error');
-        ctx.toast(e.detail || 'Не удалось изменить политику');
+        ctx.toast(e.detail || 'Не удалось изменить права');
       }
     };
 
@@ -459,40 +558,10 @@ function renderGroupSettings(container, ctx, group, members) {
       }
     };
 
-    const membersWithPermission = dataMembers.filter((member) => !member.is_owner);
-    const memberSwitches = membersWithPermission.map((member) => {
-      const toggle = el('input', {
-        type: 'checkbox',
-        class: 'switch-input switch-input--compact',
-        'aria-label': `Право добавлять ДЗ: ${member.full_name || memberPrimary(member)}`,
-      });
-      toggle.checked = Boolean(member.can_post);
-      toggle.addEventListener('change', async () => {
-        toggle.disabled = true;
-        try {
-          await ctx.api.setMemberPermission(
-            member.telegram_user_id,
-            toggle.checked,
-            member.vk_user_id,
-          );
-          haptic('success');
-          ctx.toast(
-            toggle.checked ? 'Право добавления ДЗ выдано' : 'Право добавления ДЗ отозвано',
-          );
-          await rerender();
-        } catch (e) {
-          toggle.checked = !toggle.checked;
-          toggle.disabled = false;
-          haptic('error');
-          ctx.toast(e.detail || 'Не удалось изменить право');
-        }
-      });
-
+    const transferRows = nonOwnerMembers.map((member) => {
       const secondary = memberSecondary(member);
-      const roleText = member.can_post ? 'Может добавлять ДЗ' : 'Только чтение';
-
       return el(
-        'label',
+        'div',
         { class: 'settings-member' },
         el('div', { class: 'member-avatar', text: memberInitial(member) }),
         el(
@@ -504,10 +573,30 @@ function renderGroupSettings(container, ctx, group, members) {
             : null,
           el('div', {
             class: 'member-role',
-            text: roleText,
+            text: member.can_post ? 'Ведёт ДЗ группы' : 'Только чтение',
           }),
         ),
-        toggle,
+        el('button', {
+          class: 'btn btn-secondary btn-small',
+          type: 'button',
+          text: 'Передать',
+          onClick: () => {
+            openConfirm(ctx, {
+              title: 'Передать владение?',
+              text: `${memberPrimary(member)} станет владельцем группы, а вы обычным участником. Вернуть владение сможет только новый владелец.`,
+              confirmLabel: 'Передать владение',
+              onConfirm: async () => {
+                await ctx.api.transferOwner(
+                  member.telegram_user_id,
+                  member.vk_user_id,
+                );
+                ctx.state.groupScreen = 'main';
+                await rerender();
+                ctx.toast('Владение передано');
+              },
+            });
+          },
+        }),
       );
     });
 
@@ -601,26 +690,34 @@ function renderGroupSettings(container, ctx, group, members) {
           el('h1', { class: 'subpage-title', text: 'Настройки группы' }),
         ),
         settingsBlock(
-          'Права публикации',
-          el(
-            'div',
-            { class: 'pill-switch' },
-            pillButton(POLICY_LABELS.owner_only, policy === 'owner_only', () =>
-              changePolicy('owner_only'),
-            ),
-            pillButton(POLICY_LABELS.everyone, policy === 'everyone', () =>
-              changePolicy('everyone'),
-            ),
-          ),
+          'Права на групповые ДЗ',
+          el('button', {
+            class: 'btn btn-primary btn-block',
+            type: 'button',
+            text: massLabel,
+            onClick: changeAllPermissions,
+          }),
           el('p', {
             class: 'settings-hint',
-            text: 'Политика для новых участников: кого допускать к добавлению ДЗ.',
+            text: 'Это право создавать, изменять и удалять любые групповые ДЗ. Кнопка действует на всех текущих участников, и это же правило получают новые.',
           }),
-          membersWithPermission.length
-            ? el('div', { class: 'settings-members' }, ...memberSwitches)
+        ),
+        settingsBlock(
+          'Передача владения',
+          transferRows.length
+            ? el('div', { class: 'settings-members' }, ...transferRows)
             : el('p', { class: 'muted', text: 'В группе пока один владелец' }),
         ),
         settingsBlock('Режим расписания', ...modeChildren),
+        settingsBlock(
+          'Выход из группы',
+          el('button', {
+            class: 'btn btn-danger btn-block',
+            type: 'button',
+            text: 'Покинуть группу',
+            onClick: () => confirmLeave(ctx),
+          }),
+        ),
       ),
     );
   };

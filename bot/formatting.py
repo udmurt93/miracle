@@ -150,20 +150,19 @@ GROUP_SCREEN_HEADER = "👥 <b>Группа</b>"
 GROUP_NAME_FALLBACK = "без названия"
 GROUP_MEMBERS_HEADER_TEMPLATE = "<b>Участники ({count}):</b>"
 GROUP_ROLE_OWNER = "👑 владелец"
-GROUP_ROLE_CAN_POST = "✏️ может добавлять ДЗ"
-GROUP_ROLE_MEMBER = "участник"
+GROUP_ROLE_CAN_POST = "✏️ ведёт ДЗ группы"
+GROUP_ROLE_MEMBER = "👀 только чтение"
 GROUP_SETTINGS_HEADER = "⚙️ <b>Настройки группы</b>"
 GROUP_SETTINGS_PAGE_SIZE = 4
-GROUP_DANGER_ZONE_TEXT = "Опасная зона: выход из группы."
 LEAVE_CONFIRM_TEXT = (
     "Выйти из группы? Вы больше не будете видеть её задания и расписание."
 )
 LEAVE_OWNER_WARNING = (
-    "Вы владелец. Пока передача владения не поддерживается, после выхода "
-    "группа может остаться без активного владельца."
+    "Вы владелец. После выхода владение перейдёт случайному участнику; "
+    "если вы последний — группа удалится вместе с заданиями и расписанием."
 )
 GROUP_SETTINGS_HINT = (
-    "Право публикации участников и политика для новых участников."
+    "Права на групповые ДЗ, передача владения и выход из группы."
 )
 
 # Предпросмотр черновика ДЗ.
@@ -1540,10 +1539,10 @@ def group_invite_link(status: dict, bot_username: str = "") -> str:
 
 
 def _posting_policy_text(posting_policy: str) -> str:
-    """Человеческое описание политики публикации (общее для всех экранов)."""
+    """Человеческое описание прав на групповые ДЗ (общее для всех экранов)."""
     if posting_policy == POSTING_POLICY_EVERYONE:
-        return "публиковать могут все участники"
-    return "публикует только владелец"
+        return "ведут ДЗ все участники"
+    return "ДЗ ведёт только владелец"
 
 
 def format_group_status(status: dict, bot_username: str = "") -> str:
@@ -1557,8 +1556,8 @@ def format_group_status(status: dict, bot_username: str = "") -> str:
         "Ваша группа",
         f"Код приглашения: <code>{_escape(str(status['invite_code']))}</code>",
         f"Ваша роль: {role}",
-        f"Политика публикации: {policy}",
-        f"Можете публиковать ДЗ: {can_post}",
+        f"Права на ДЗ: {policy}",
+        f"Можете вести ДЗ группы: {can_post}",
     ]
     if link:
         lines.append(f"Ссылка-приглашение: {link}")
@@ -1575,25 +1574,192 @@ def format_group_qr_caption(status: dict, bot_username: str = "") -> str:
     )
 
 
+def _member_target(member: dict) -> tuple[str, int] | None:
+    """Платформа и id участника для callback-кнопок (Telegram приоритетнее)."""
+    if member.get("telegram_user_id") is not None:
+        return "t", int(member["telegram_user_id"])
+    if member.get("vk_user_id") is not None:
+        return "v", int(member["vk_user_id"])
+    return None
+
+
 def format_members(
     members: list[dict],
     posting_policy: str | None = None,
     limit: int | None = None,
+    *,
+    is_owner: bool = False,
+    page: int = 0,
 ) -> tuple[str, InlineKeyboardMarkup]:
-    """Информационный состав группы: имена и роли, без управления правами.
+    """Состав группы; владельцу — кнопки прав и удаления на каждого участника.
 
-    `posting_policy` и `limit` оставлены в сигнатуре для совместимости со
-    старыми вызовами: экран состава больше не меняет права и показывает всех.
+    Участнику экран остаётся информационным: роли и честные подписи
+    («ведёт ДЗ группы» / «только чтение»). Постранично по 4 человека только
+    для владельца: на каждого нужна пара кнопок, иначе экран превращается в
+    стену.
     """
     from bot.keyboards import group_back_keyboard
+
+    page_size = GROUP_SETTINGS_PAGE_SIZE
+    total = len(members)
+    pages = max(1, (total + page_size - 1) // page_size) if is_owner else 1
+    page = max(0, min(int(page), pages - 1))
+    start = page * page_size if is_owner else 0
+    end = min(start + page_size, total) if is_owner else total
+    page_members = members[start:end]
 
     lines: list[str] = [f"<b>{MEMBER_LIST_HEADER}</b>"]
     if not members:
         lines.append("В группе пока только вы.")
-    for number, member in enumerate(members, start=1):
+    elif is_owner and pages > 1:
+        lines.append(f"<b>Участники ({start + 1}–{end} из {total}):</b>")
+    for number, member in enumerate(page_members, start=start + 1):
         name = format_member_name(member, escape_html=True)
         lines.append(f"{number}. {name} — {_member_role_mark(member)}")
-    return "\n".join(lines), group_back_keyboard()
+    if is_owner:
+        lines.extend(
+            [
+                "",
+                "✅/🚫 — выдать или забрать право вести ДЗ группы, "
+                "🗑 — удалить участника.",
+            ]
+        )
+
+    rows: list[list[InlineKeyboardButton]] = []
+    if is_owner:
+        for member in page_members:
+            if member.get("is_owner"):
+                continue
+            target = _member_target(member)
+            if target is None:
+                continue
+            platform, user_id = target
+            can_post = bool(member.get("can_post"))
+            marker = "✅" if can_post else "🚫"
+            button_name = _truncate(
+                format_member_name(member), MEMBER_NAME_BUTTON_LIMIT
+            )
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        text=f"{marker} {button_name}",
+                        callback_data=(
+                            f"mperm:{platform}:{user_id}:"
+                            f"{0 if can_post else 1}:{page}"
+                        ),
+                    ),
+                    InlineKeyboardButton(
+                        text="🗑 Удалить",
+                        callback_data=f"mkick:{platform}:{user_id}:{page}",
+                    ),
+                ]
+            )
+        if pages > 1:
+            nav: list[InlineKeyboardButton] = []
+            if page > 0:
+                nav.append(
+                    InlineKeyboardButton(
+                        text="◀",
+                        callback_data=f"grp:members:{page - 1}",
+                    )
+                )
+            if page + 1 < pages:
+                nav.append(
+                    InlineKeyboardButton(
+                        text="▶",
+                        callback_data=f"grp:members:{page + 1}",
+                    )
+                )
+            rows.append(nav)
+    rows.append(list(group_back_keyboard().inline_keyboard[0]))
+    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def format_owner_selection(
+    members: list[dict], page: int = 0
+) -> tuple[str, InlineKeyboardMarkup]:
+    """Выбор участника, которому передаётся владение группой."""
+    candidates = [member for member in members if not member.get("is_owner")]
+    page_size = GROUP_SETTINGS_PAGE_SIZE
+    pages = max(1, (len(candidates) + page_size - 1) // page_size)
+    page = max(0, min(int(page), pages - 1))
+    start = page * page_size
+    page_members = candidates[start : start + page_size]
+
+    lines = [
+        "👑 <b>Передача владения</b>",
+        "Выберите участника — он станет владельцем группы, а вы обычным "
+        "участником.",
+    ]
+    rows: list[list[InlineKeyboardButton]] = []
+    for member in page_members:
+        target = _member_target(member)
+        if target is None:
+            continue
+        platform, user_id = target
+        button_name = _truncate(format_member_name(member), MEMBER_NAME_BUTTON_LIMIT)
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text=f"👑 {button_name}",
+                    callback_data=f"sowner:pick:{platform}:{user_id}:{page}",
+                )
+            ]
+        )
+    if not candidates:
+        lines.append("В группе нет других участников.")
+    if pages > 1:
+        nav: list[InlineKeyboardButton] = []
+        if page > 0:
+            nav.append(
+                InlineKeyboardButton(
+                    text="◀",
+                    callback_data=f"sowner:list:{page - 1}",
+                )
+            )
+        if page + 1 < pages:
+            nav.append(
+                InlineKeyboardButton(
+                    text="▶",
+                    callback_data=f"sowner:list:{page + 1}",
+                )
+            )
+        rows.append(nav)
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text="◀️ Назад",
+                callback_data="grp:settings:0",
+            )
+        ]
+    )
+    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def format_owner_confirmation(member: dict, page: int = 0) -> tuple[str, InlineKeyboardMarkup]:
+    """Подтверждение передачи владения выбранному участнику."""
+    name = format_member_name(member, escape_html=True)
+    text = (
+        f"Передать владение группой участнику {name}?\n\n"
+        "Вы станете обычным участником и потеряете управление группой."
+    )
+    target = _member_target(member)
+    rows: list[list[InlineKeyboardButton]] = []
+    if target is not None:
+        platform, user_id = target
+        rows.append(
+            [
+                InlineKeyboardButton(
+                    text="👑 Передать",
+                    callback_data=f"sowner:yes:{platform}:{user_id}:{page}",
+                ),
+                InlineKeyboardButton(
+                    text="Отмена",
+                    callback_data=f"sowner:list:{page}",
+                ),
+            ]
+        )
+    return text, InlineKeyboardMarkup(inline_keyboard=rows)
 
 
 def format_member_name(member: dict, *, escape_html: bool = False) -> str:
@@ -1653,7 +1819,7 @@ def format_group_screen(
         f"Название: {_escape(name)}",
         f"Ваша роль: {role}",
         f"Участников: {len(members)}",
-        f"Политика публикации: {_posting_policy_text(status.get('posting_policy', ''))}",
+        f"Права на ДЗ: {_posting_policy_text(status.get('posting_policy', ''))}",
         f"Код приглашения: <code>{_escape(str(status.get('invite_code', '')))}</code>",
     ]
     if link:
@@ -1690,70 +1856,55 @@ def format_group_settings(
     page: int = 0,
     limit: int | None = None,
 ) -> tuple[str, InlineKeyboardMarkup, int, int]:
-    """Экран «⚙️ Настройки группы»: политика, права по страницам и выход.
+    """Экран «⚙️ Настройки группы»: массовые права, передача владения и выход.
 
-    Возвращает текст, клавиатуру и фактическую страницу/число страниц, чтобы
-    хендлер мог сохранить позицию после переключения права.
+    Права каждого участника и кик живут на экране «Участники»: там на каждого
+    есть своя пара кнопок. Здесь — только действия над всей группой.
     """
-    page_members, page, pages, start, end = _group_settings_page(members, page)
     total = len(members)
-    can_add = "да" if posting_policy == POSTING_POLICY_EVERYONE else "нет"
-
-    if pages > 1:
-        members_header = (
-            f"<b>Права участников ({start + 1}–{end} из {total}):</b>"
-        )
-    else:
-        members_header = "<b>Права участников:</b>"
+    can_post_count = sum(
+        1
+        for member in members
+        if member.get("is_owner") or member.get("can_post")
+    )
+    all_have = total > 0 and can_post_count == total
+    new_members = (
+        "✏️ ведут ДЗ группы"
+        if posting_policy == POSTING_POLICY_EVERYONE
+        else "👀 только чтение"
+    )
 
     lines = [
         GROUP_SETTINGS_HEADER,
         GROUP_SETTINGS_HINT,
         "",
-        f"Политика публикации: {_posting_policy_text(posting_policy)}",
-        f"Новые участники сразу могут добавлять задания: {can_add}",
+        f"Ведут ДЗ группы: {can_post_count} из {total}",
+        f"Новые участники: {new_members}",
         "",
-        members_header,
-    ]
-    for number, member in enumerate(page_members, start=start + 1):
-        name = format_member_name(member, escape_html=True)
-        lines.append(f"{number}. {name} — {_member_role_mark(member)}")
-    lines.extend(["", GROUP_DANGER_ZONE_TEXT])
-
-    permission_buttons: list[InlineKeyboardButton] = []
-    for member in page_members:
-        if member.get("is_owner"):
-            # Право владельца снять нельзя — кнопки для него нет.
-            continue
-        can_post = bool(member.get("can_post"))
-        marker = "✅" if can_post else "🚫"
-        button_name = _truncate(format_member_name(member), MEMBER_NAME_BUTTON_LIMIT)
-        permission_buttons.append(
-            InlineKeyboardButton(
-                text=f"{marker} {button_name}",
-                callback_data=(
-                    f"sperm:{member['telegram_user_id']}:"
-                    f"{0 if can_post else 1}:{page}"
-                ),
-            )
-        )
-
-    rows: list[list[InlineKeyboardButton]] = [
-        permission_buttons[index : index + 2]
-        for index in range(0, len(permission_buttons), 2)
+        "Передача владения доступна только владельцу; после неё он станет "
+        "обычным участником.",
     ]
 
-    if posting_policy == POSTING_POLICY_EVERYONE:
-        policy_text = "Новым участникам: запретить"
-        policy_value = POSTING_POLICY_OWNER_ONLY
+    rows: list[list[InlineKeyboardButton]] = []
+    if all_have:
+        mass_text = "🚫 Забрать права у всех"
+        mass_policy = POSTING_POLICY_OWNER_ONLY
     else:
-        policy_text = "Новым участникам: разрешить добавлять"
-        policy_value = POSTING_POLICY_EVERYONE
+        mass_text = "✅ Выдать права всем"
+        mass_policy = POSTING_POLICY_EVERYONE
     rows.append(
         [
             InlineKeyboardButton(
-                text=policy_text,
-                callback_data=f"spolicy:{policy_value}:{page}",
+                text=mass_text,
+                callback_data=f"spolicy:{mass_policy}:0",
+            )
+        ]
+    )
+    rows.append(
+        [
+            InlineKeyboardButton(
+                text="👑 Передать владение",
+                callback_data="sowner:list:0",
             )
         ]
     )
@@ -1765,19 +1916,6 @@ def format_group_settings(
             )
         ]
     )
-    if pages > 1:
-        rows.append(
-            [
-                InlineKeyboardButton(
-                    text="◀",
-                    callback_data=f"grp:settings:{max(0, page - 1)}",
-                ),
-                InlineKeyboardButton(
-                    text="▶",
-                    callback_data=f"grp:settings:{min(pages - 1, page + 1)}",
-                ),
-            ]
-        )
     rows.append(
         [
             InlineKeyboardButton(
@@ -1787,7 +1925,7 @@ def format_group_settings(
         ]
     )
 
-    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows), page, pages
+    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows), 0, 1
 
 
 def _weekday_name(weekday: object) -> str:
@@ -3153,17 +3291,21 @@ def format_notification_digest(due: dict) -> str:
     return text
 
 
-def _notification_days_text(days: list[int]) -> str:
-    """Горизонты на русском: «В день сдачи, За 1 день» или «Не выбраны»."""
-    if not days:
-        return NOTIFICATION_DAYS_EMPTY
-    return ", ".join(
-        NOTIFICATION_DAY_LABELS.get(day, f"За {day} дн.") for day in days
-    )
+def _notification_lead_days_text(days: int) -> str:
+    """Окно ежедневных напоминаний: «в день сдачи», «за 7 дней»."""
+    if days == 0:
+        return "в день сдачи"
+    if days % 10 == 1 and days % 100 != 11:
+        word = "день"
+    elif 2 <= days % 10 <= 4 and not 12 <= days % 100 <= 14:
+        word = "дня"
+    else:
+        word = "дней"
+    return f"за {days} {word} до сдачи"
 
 
 def format_notification_settings(settings: dict) -> str:
-    """Экран настроек уведомлений: статус, время, горизонты, пояс."""
+    """Экран настроек уведомлений: статус, время, окно, пояс."""
     enabled = bool(settings.get("enabled"))
     overdue = bool(settings.get("include_overdue"))
     offset = settings.get("timezone_offset_minutes")
@@ -3175,12 +3317,18 @@ def format_notification_settings(settings: dict) -> str:
         else NOTIFICATION_TIMEZONE_AUTO
     )
     notify_time = settings.get("notify_time") or "19:00"
+    lead_days = settings.get("lead_days")
+    if not isinstance(lead_days, int):
+        lead_days = 1
 
     lines = [
         NOTIFICATION_SETTINGS_HEADER,
         f"Статус: {NOTIFICATION_ENABLED_ON if enabled else NOTIFICATION_ENABLED_OFF}",
         f"Время отправки: ⏰ {notify_time}",
-        f"Напоминания: {_notification_days_text(settings.get('days_before') or [])}",
+        (
+            "Напоминания: каждый день "
+            f"{_notification_lead_days_text(lead_days)}"
+        ),
         (
             "Просроченные: "
             f"{NOTIFICATION_OVERDUE_ON if overdue else NOTIFICATION_OVERDUE_OFF}"

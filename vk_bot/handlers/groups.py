@@ -18,6 +18,8 @@ from vk_bot.keyboards import (
     group_screen_keyboard,
     leave_confirmation_keyboard,
     onboarding_keyboard,
+    owner_confirmation_keyboard,
+    owner_selection_keyboard,
     settings_keyboard,
 )
 
@@ -157,10 +159,6 @@ async def handle_settings_policy(bot, callback) -> dict | None:
     if policy not in ("everyone", "owner_only"):
         return {"type": "show_snackbar", "text": formatting.GENERIC_ERROR_TEXT}
     try:
-        page = int(callback.payload.get("page") or 0)
-    except (TypeError, ValueError):
-        page = 0
-    try:
         await api_client.set_policy(
             callback.user_id,
             policy,
@@ -177,7 +175,16 @@ async def handle_settings_policy(bot, callback) -> dict | None:
             "type": "show_snackbar",
             "text": formatting.SERVICE_UNAVAILABLE_TEXT,
         }
-    return await _refresh_settings(bot, callback, POLICY_CHANGED_TEXT, page=page)
+    return await _refresh_settings(
+        bot,
+        callback,
+        (
+            "Права выданы всем участникам"
+            if policy == "everyone"
+            else "Права забраны у всех участников"
+        ),
+        page=0,
+    )
 
 
 async def handle_settings_permission(bot, callback) -> dict | None:
@@ -221,6 +228,108 @@ async def handle_settings_permission(bot, callback) -> dict | None:
     return await _refresh_settings(
         bot, callback, PERMISSION_CHANGED_TEXT, page=page
     )
+
+
+def _find_member(
+    members: list[dict], platform: str, user_id: int
+) -> dict | None:
+    key = "vk_user_id" if platform == "vk" else "telegram_user_id"
+    return next(
+        (member for member in members if member.get(key) == user_id),
+        None,
+    )
+
+
+async def handle_settings_owner(bot, callback) -> dict | None:
+    """Показать список участников для передачи владения."""
+    try:
+        page = int(callback.payload.get("page") or 0)
+    except (TypeError, ValueError):
+        page = 0
+    try:
+        loaded = await _load_screen(bot, callback.user_id)
+    except (ApiError, httpx.HTTPError) as error:
+        return {"type": "show_snackbar", "text": _error_text(error)}
+    if loaded is None:
+        return {"type": "show_snackbar", "text": formatting.NOT_IN_GROUP_TEXT}
+    status, members = loaded
+    if not status.get("is_owner"):
+        return {"type": "show_snackbar", "text": formatting.NOT_OWNER_TEXT}
+    text, page, _ = formatting.format_owner_selection(members, page=page)
+    await bot.edit(callback, text, owner_selection_keyboard(members, page))
+    return None
+
+
+async def handle_settings_owner_pick(bot, callback) -> dict | None:
+    """Подтверждение передачи владения выбранному участнику."""
+    payload = callback.payload
+    target_platform = "vk" if payload.get("platform") == "vk" else "telegram"
+    target_id = payload.get("user_id")
+    try:
+        page = int(payload.get("page") or 0)
+    except (TypeError, ValueError):
+        page = 0
+    if target_id is None:
+        return {"type": "show_snackbar", "text": formatting.GENERIC_ERROR_TEXT}
+    try:
+        loaded = await _load_screen(bot, callback.user_id)
+    except (ApiError, httpx.HTTPError) as error:
+        return {"type": "show_snackbar", "text": _error_text(error)}
+    if loaded is None:
+        return {"type": "show_snackbar", "text": formatting.NOT_IN_GROUP_TEXT}
+    status, members = loaded
+    if not status.get("is_owner"):
+        return {"type": "show_snackbar", "text": formatting.NOT_OWNER_TEXT}
+    member = _find_member(members, target_platform, int(target_id))
+    if member is None:
+        return {"type": "show_snackbar", "text": "Участник не найден"}
+    await bot.edit(
+        callback,
+        formatting.format_owner_confirmation(member),
+        owner_confirmation_keyboard(member, page),
+    )
+    return None
+
+
+async def handle_settings_owner_confirm(bot, callback) -> dict | None:
+    """Передать владение и показать старом владельцу карточку как участнику."""
+    payload = callback.payload
+    target_platform = "vk" if payload.get("platform") == "vk" else "telegram"
+    target_id = payload.get("user_id")
+    if target_id is None:
+        return {"type": "show_snackbar", "text": formatting.GENERIC_ERROR_TEXT}
+    try:
+        await api_client.transfer_owner(
+            callback.user_id,
+            int(target_id),
+            platform="vk",
+            target_platform=target_platform,
+        )
+    except ApiError as error:
+        if error.status_code == 403:
+            return {"type": "show_snackbar", "text": formatting.NOT_OWNER_TEXT}
+        logger.warning("VK transfer_owner failed: %s", error)
+        return {"type": "show_snackbar", "text": _error_text(error)}
+    except httpx.HTTPError as error:
+        logger.warning("Backend unavailable on VK transfer_owner: %s", error)
+        return {
+            "type": "show_snackbar",
+            "text": formatting.SERVICE_UNAVAILABLE_TEXT,
+        }
+
+    try:
+        loaded = await _load_screen(bot, callback.user_id)
+    except (ApiError, httpx.HTTPError) as error:
+        return {"type": "show_snackbar", "text": _error_text(error)}
+    if loaded is None:
+        return {"type": "show_snackbar", "text": formatting.NOT_IN_GROUP_TEXT}
+    status, members = loaded
+    await bot.edit(
+        callback,
+        formatting.format_group_card(status, members, bot.vk_app_id),
+        group_screen_keyboard(False),
+    )
+    return {"type": "show_snackbar", "text": "Владение передано"}
 
 
 async def handle_group_leave_prompt(bot, callback) -> dict | None:
@@ -357,4 +466,7 @@ __all__ = [
     "handle_leave_confirm",
     "handle_settings_permission",
     "handle_settings_policy",
+    "handle_settings_owner",
+    "handle_settings_owner_confirm",
+    "handle_settings_owner_pick",
 ]

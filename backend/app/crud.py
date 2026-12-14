@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import random
 import re
 import secrets
 from dataclasses import dataclass
@@ -274,27 +275,12 @@ def can_edit_homework(
     return user_can_post(session, user)
 
 
-def leave_group(
-    session: Session,
-    telegram_user_id: int | None = None,
-    *,
-    vk_user_id: int | None = None,
-) -> bool:
-    """Выйти из текущей группы.
+def _delete_personal_homework(session: Session, user: User, group_id: int) -> None:
+    """Удалить личные задания участника в группе вместе с файлами вложений.
 
-    False, если пользователя нет или он и так не в группе.
-    Выход владельца разрешён: группа не удаляется и не теряет owner_user_id,
-    она может остаться «осиротевшей» — для MVP это ожидаемо, не усложняем.
-
-    Личные задания участника в этой группе удаляются вместе с файлами их
-    вложений на диске: они принадлежали только ему и после выхода стали бы
-    недоступным мусором. Групповые задания, созданные им, остаются в группе.
+    Общий шаг выхода из группы и кика: личные задания принадлежат только
+    участнику и после потери членства стали бы недоступным мусором.
     """
-    user = _find_user_by_platform_id(session, telegram_user_id, vk_user_id)
-    if user is None or user.group_id is None:
-        return False
-
-    group_id = user.group_id
     personal_items = list(
         session.scalars(
             select(HomeworkItem)
@@ -321,11 +307,115 @@ def leave_group(
     _delete_unused_subjects(session, group_id, subject_ids)
 
     # Файлы убираем после flush: если транзакция откатится, роутер повторит
-    # выход, а «битые» пути в БД уже не останутся. Отсутствие файла не ломает
-    # выход (delete_attachment_file молча пропускает).
+    # выход, а «битые» пути в БД уже не останутся.
     base_dir = Path(get_settings().attachments_dir)
     for storage_path in storage_paths:
         storage.delete_attachment_file(base_dir, storage_path)
+
+
+def _delete_group_with_data(session: Session, group: Group, user: User) -> None:
+    """Удалить группу, оставшуюся без участников, вместе с её данными.
+
+    Используется только при выходе последнего участника (он же владелец):
+    удалять группу с живыми участниками нельзя. Файлы вложений удаляются
+    после того, как строки уже удалены из сессии, — как и при выходе.
+    """
+    group_id = group.id
+    storage_paths = list(
+        session.scalars(
+            select(Attachment.storage_path)
+            .join(HomeworkItem, Attachment.homework_item_id == HomeworkItem.id)
+            .where(
+                HomeworkItem.group_id == group_id,
+                Attachment.storage_path.is_not(None),
+            )
+        ).all()
+    )
+    homework_ids = select(HomeworkItem.id).where(
+        HomeworkItem.group_id == group_id
+    )
+    session.execute(
+        delete(Completion).where(Completion.homework_item_id.in_(homework_ids))
+    )
+    session.execute(
+        delete(Attachment).where(Attachment.homework_item_id.in_(homework_ids))
+    )
+    session.execute(
+        delete(HomeworkItem).where(HomeworkItem.group_id == group_id)
+    )
+    session.execute(
+        delete(ScheduleEntry).where(ScheduleEntry.group_id == group_id)
+    )
+    session.execute(delete(Subject).where(Subject.group_id == group_id))
+
+    user.group_id = None
+    user.can_post = False
+    session.flush()
+    session.execute(delete(Group).where(Group.id == group_id))
+    # Без expunge объект остался бы в identity map, и `session.get(Group, ...)`
+    # вернул бы уже удалённую группу из кэша.
+    session.expunge(group)
+
+    base_dir = Path(get_settings().attachments_dir)
+    for storage_path in storage_paths:
+        storage.delete_attachment_file(base_dir, storage_path)
+
+
+def _transfer_ownership_or_delete_group(
+    session: Session, group: Group, leaving_owner: User
+) -> None:
+    """Передать владение случайному участнику; если никого нет — удалить группу."""
+    candidates = list(
+        session.scalars(
+            select(User).where(
+                User.group_id == group.id,
+                User.id != leaving_owner.id,
+            )
+        ).all()
+    )
+    if not candidates:
+        _delete_group_with_data(session, group, leaving_owner)
+        return
+
+    new_owner = random.choice(candidates)
+    group.owner_user_id = new_owner.id
+    new_owner.can_post = True
+    leaving_owner.can_post = False
+    session.flush()
+
+
+def leave_group(
+    session: Session,
+    telegram_user_id: int | None = None,
+    *,
+    vk_user_id: int | None = None,
+) -> bool:
+    """Выйти из текущей группы.
+
+    False, если пользователя нет или он и так не в группе.
+    Выход владельца разрешён: владение переходит случайному участнику, а если
+    группа осталась пустой — она удаляется вместе с заданиями и расписанием.
+
+    Личные задания участника в этой группе удаляются вместе с файлами их
+    вложений на диске: они принадлежали только ему и после выхода стали бы
+    недоступным мусором. Групповые задания, созданные им, остаются в группе.
+    """
+    user = _find_user_by_platform_id(session, telegram_user_id, vk_user_id)
+    if user is None or user.group_id is None:
+        return False
+
+    group = session.get(Group, user.group_id)
+    if group is None:
+        # Строка группы исчезла (например, гонка с удалением) — просто выходим.
+        user.group_id = None
+        user.can_post = False
+        session.flush()
+        return True
+
+    _delete_personal_homework(session, user, group.id)
+
+    if group.owner_user_id == user.id:
+        _transfer_ownership_or_delete_group(session, group, user)
 
     user.group_id = None
     user.can_post = False
@@ -400,6 +490,56 @@ def grant_can_post_to_all_members(session: Session, group_id: int) -> None:
         update(User).where(User.group_id == group_id).values(can_post=True)
     )
     session.flush()
+
+
+def revoke_can_post_from_all_members(
+    session: Session, group_id: int, owner_user_id: int
+) -> None:
+    """Забрать право публикации у всех участников, кроме владельца.
+
+    Владелец публикует всегда через `user_can_post`, поэтому его собственный
+    флаг не трогаем: иначе после «забрать у всех» он остался бы с выключенным
+    флагом и в UI выглядел бы обычным участником.
+    """
+    session.execute(
+        update(User)
+        .where(User.group_id == group_id, User.id != owner_user_id)
+        .values(can_post=False)
+    )
+    session.flush()
+
+
+def remove_group_member(session: Session, group: Group, target: User) -> bool:
+    """Кикнуть участника из группы (владельца кикнуть нельзя).
+
+    Поведение то же, что при самостоятельном выходе: личные задания и их файлы
+    удаляются, групповые задания остаются. Вернуться можно по инвайт-коду.
+    """
+    if target.group_id != group.id or target.id == group.owner_user_id:
+        return False
+    _delete_personal_homework(session, target, group.id)
+    target.group_id = None
+    target.can_post = False
+    session.flush()
+    return True
+
+
+def transfer_group_owner(session: Session, group: Group, target: User) -> bool:
+    """Передать владение участнику группы.
+
+    Старый владелец остаётся обычным участником: его флаг публикации
+    сбрасывается, чтобы «передать роль» означало именно передачу, а не
+    дублирование прав. Новый владелец публикует всегда (`user_can_post`).
+    """
+    if target.group_id != group.id or target.id == group.owner_user_id:
+        return False
+    previous_owner = session.get(User, group.owner_user_id)
+    group.owner_user_id = target.id
+    target.can_post = True
+    if previous_owner is not None:
+        previous_owner.can_post = False
+    session.flush()
+    return True
 
 
 def _week_monday(value: date) -> date:

@@ -23,17 +23,16 @@ from bot.api_client import ApiError
 from bot.formatting import TEXT_EXPECTED_HINT
 from vk_bot import formatting
 from vk_bot.keyboards import (
-    NOTIF_DAYS_BEFORE,
     notification_settings_keyboard,
     notification_time_cancel_keyboard,
-    notification_time_keyboard,
     notification_timezone_keyboard,
 )
 
 logger = logging.getLogger("miracle.vk_bot.notifications")
 
 STATE_TIME_INPUT = "notif_time_input"
-NOTIFICATION_STATES = frozenset({STATE_TIME_INPUT})
+STATE_LEAD_DAYS_INPUT = "notif_lead_days_input"
+NOTIFICATION_STATES = frozenset({STATE_TIME_INPUT, STATE_LEAD_DAYS_INPUT})
 
 SERVICE_UNAVAILABLE_TEXT = formatting.SERVICE_UNAVAILABLE_TEXT
 GENERIC_ERROR_TEXT = formatting.GENERIC_ERROR_TEXT
@@ -43,7 +42,14 @@ TIME_PROMPT = (
     "Напишите время в формате HH:MM, например 19:30."
 )
 TIME_INVALID_TEXT = "Не понял время. Напишите в формате HH:MM, например 19:30."
-TIME_MENU_TEXT = "⏰ Время отправки\nВыберите время:"
+LEAD_DAYS_PROMPT = (
+    "📆 За сколько дней до сдачи начинать напоминать?\n"
+    "Напишите число от 0 до 30. Например, 7 — и сводка будет приходить "
+    "каждый день в выбранное время, пока до сдачи не останется неделя."
+)
+LEAD_DAYS_INVALID_TEXT = (
+    "Не понял число. Напишите целое число от 0 до 30, например 7."
+)
 TIMEZONE_PROMPT_TEXT = "🌍 Часовой пояс\nВыберите свой пояс:"
 
 # «19:30» или «9:30», ровно как `parse_time_input` Telegram-бота.
@@ -96,6 +102,17 @@ def parse_time_input(text: str) -> str | None:
     if not (0 <= hours <= 23 and 0 <= minutes <= 59):
         return None
     return f"{hours:02d}:{minutes:02d}"
+
+
+def parse_lead_days_input(text: str) -> int | None:
+    """Число дней 0..30 из текста; мусор и выход за границы — None."""
+    match = re.match(r"^\s*(\d{1,2})\s*$", text or "")
+    if match is None:
+        return None
+    value = int(match.group(1))
+    if not 0 <= value <= 30:
+        return None
+    return value
 
 
 async def _load_settings(user_id: int) -> dict:
@@ -198,30 +215,21 @@ async def handle_callback(bot, callback) -> dict | None:
             ),
         )
 
-    if command == "notif:day":
-        settings = await _read_for_toggle(bot, callback)
-        if settings is None:
-            return _toggle_failed()
-        try:
-            day = int(payload.get("day"))
-        except (TypeError, ValueError):
-            return _toggle_failed()
-        if day not in NOTIF_DAYS_BEFORE:
-            return _toggle_failed()
-        days = set(settings.get("days_before") or [])
-        if day in days:
-            days.discard(day)
-        else:
-            days.add(day)
-        return await _patch(
+    if command == "notif:time":
+        bot.fsm.clear(user_id)
+        bot.fsm.set_state(user_id, STATE_TIME_INPUT)
+        await _show(bot, callback, TIME_PROMPT, notification_time_cancel_keyboard())
+        return None
+
+    if command == "notif:lead_days":
+        bot.fsm.clear(user_id)
+        bot.fsm.set_state(user_id, STATE_LEAD_DAYS_INPUT)
+        await _show(
             bot,
             callback,
-            {"days_before": sorted(days)},
-            "Напоминание добавлено" if day in days else "Напоминание убрано",
+            LEAD_DAYS_PROMPT,
+            notification_time_cancel_keyboard(),
         )
-
-    if command == "notif:time":
-        await _show(bot, callback, TIME_MENU_TEXT, notification_time_keyboard())
         return None
 
     if command == "notif:time_set":
@@ -267,23 +275,39 @@ async def handle_callback(bot, callback) -> dict | None:
 
 
 async def handle_state_text(bot, message) -> bool:
-    """Ручной ввод времени отправки."""
+    """Ручной ввод времени отправки или числа дней до сдачи."""
     user_id = _user_id(message)
-    if bot.fsm.get_state(user_id) != STATE_TIME_INPUT:
+    state = bot.fsm.get_state(user_id)
+    if state not in NOTIFICATION_STATES:
         return False
-    parsed = parse_time_input(message.text or "")
-    if parsed is None:
-        await _show(
-            bot,
-            message,
-            TIME_INVALID_TEXT,
-            notification_time_cancel_keyboard(),
-        )
-        return True
+
+    if state == STATE_TIME_INPUT:
+        parsed = parse_time_input(message.text or "")
+        if parsed is None:
+            await _show(
+                bot,
+                message,
+                TIME_INVALID_TEXT,
+                notification_time_cancel_keyboard(),
+            )
+            return True
+        fields = {"notify_time": parsed}
+    else:
+        parsed = parse_lead_days_input(message.text or "")
+        if parsed is None:
+            await _show(
+                bot,
+                message,
+                LEAD_DAYS_INVALID_TEXT,
+                notification_time_cancel_keyboard(),
+            )
+            return True
+        fields = {"lead_days": parsed}
+
     bot.fsm.clear(user_id)
     try:
         settings = await api_client.update_notification_settings(
-            user_id, {"notify_time": parsed}, platform="vk"
+            user_id, fields, platform="vk"
         )
     except ApiError as error:
         _log_error(error, "update_notification_settings")
@@ -298,8 +322,8 @@ async def handle_state_text(bot, message) -> bool:
 
 
 async def handle_state_media(bot, message) -> bool:
-    """Медиа вместо времени: просим текст, состояние сохраняем (как в TG)."""
-    if bot.fsm.get_state(_user_id(message)) != STATE_TIME_INPUT:
+    """Медиа вместо текста: просим текст, состояние сохраняем (как в TG)."""
+    if bot.fsm.get_state(_user_id(message)) not in NOTIFICATION_STATES:
         return False
     await _show(bot, message, TEXT_EXPECTED_HINT, notification_time_cancel_keyboard())
     return True
@@ -307,8 +331,11 @@ async def handle_state_media(bot, message) -> bool:
 
 __all__ = [
     "GENERIC_ERROR_TEXT",
+    "LEAD_DAYS_INVALID_TEXT",
+    "LEAD_DAYS_PROMPT",
     "NOTIFICATION_STATES",
     "SERVICE_UNAVAILABLE_TEXT",
+    "STATE_LEAD_DAYS_INPUT",
     "STATE_TIME_INPUT",
     "TIME_INVALID_TEXT",
     "TIME_PROMPT",
@@ -316,5 +343,6 @@ __all__ = [
     "handle_notifications",
     "handle_state_media",
     "handle_state_text",
+    "parse_lead_days_input",
     "parse_time_input",
 ]

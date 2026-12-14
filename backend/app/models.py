@@ -309,9 +309,9 @@ class NotificationSettings(Base):
     notify_time: Mapped[str] = mapped_column(
         String(5), nullable=False, default="19:00", server_default="19:00"
     )
-    # Отсортированный CSV горизонтов из {0, 1, 2, 3, 7}: "1" или "0,1,3".
-    days_before: Mapped[str] = mapped_column(
-        String(50), nullable=False, default="1", server_default="1"
+    # За сколько дней до сдачи начинать ежедневные напоминания: 0..30.
+    lead_days: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1, server_default="1"
     )
     include_overdue: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=True, server_default=text("true")

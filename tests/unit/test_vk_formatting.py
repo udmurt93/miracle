@@ -64,7 +64,7 @@ def test_group_card_contains_code_policy_and_member_count():
     assert "Участников: 2" in text
     assert "ABC1234" in text
     assert "https://vk.com/app777#join_ABC1234" in text
-    assert "публикует только владелец" in text
+    assert "Права на ДЗ: ДЗ ведёт только владелец" in text
     # Состав — на отдельном экране group.members.
     assert "Иван" not in text
     assert "<b>" not in text and "<a " not in text
@@ -85,7 +85,7 @@ def test_members_screen_shows_roles_and_pagination():
 
     assert "Участники группы" in text
     assert "1. Иван — 👑 владелец" in text
-    assert "2. Пётр (@petr) — участник" in text
+    assert "2. Пётр (@petr) — 👀 только чтение" in text
     assert page == 0
     assert pages == 1
     assert "Права" not in text
@@ -121,20 +121,22 @@ def test_group_card_shows_member_count_without_list():
 def test_group_settings_shows_policy_and_permissions():
     text, page, pages = formatting.format_group_settings(MEMBERS, "everyone")
 
-    assert "публиковать могут все участники" in text
-    assert "Новые участники сразу могут добавлять задания: да" in text
+    assert "Ведут ДЗ группы: 1 из 2" in text
+    assert "Новые участники: ✏️ ведут ДЗ группы" in text
+    assert "Передача владения" in text
     assert page == 0
     assert pages == 1
 
 
-def test_group_settings_paginates_permission_list():
+def test_group_settings_owner_only_counts_and_pages():
     members = [{"vk_user_id": number} for number in range(1, 21)]
     text, page, pages = formatting.format_group_settings(members, "owner_only")
 
-    assert text.count("VK #") == formatting.GROUP_SETTINGS_PAGE_SIZE
-    assert "Права участников (1–5 из 20):" in text
+    assert "Ведут ДЗ группы: 0 из 20" in text
+    assert "Новые участники: 👀 только чтение" in text
+    assert "VK #" not in text
     assert page == 0
-    assert pages == 4
+    assert pages == 1
 
 
 def test_qr_caption_contains_code_and_vk_link():
@@ -289,7 +291,7 @@ def test_notification_settings_and_digest_are_plain_text():
     settings = {
         "enabled": True,
         "include_overdue": True,
-        "days_before": [1, 2],
+        "lead_days": 2,
         "notify_time": "19:00",
         "timezone_offset_minutes": 180,
         "timezone_is_manual": True,
@@ -327,7 +329,7 @@ def test_notification_settings_and_digest_are_plain_text():
 
     assert "19:00" in settings_text
     assert "UTC+3 (МСК)" in settings_text
-    assert "За 1 день" in settings_text
+    assert "каждый день за 2 дня до сдачи" in settings_text
     assert "<b>" not in settings_text
     assert "Просрочено:" in digest_text
     assert "На завтра (09.12.2026):" in digest_text

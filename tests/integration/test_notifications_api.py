@@ -75,7 +75,7 @@ def test_get_default_settings(client: TestClient) -> None:
     assert response.json() == {
         "enabled": True,
         "notify_time": "19:00",
-        "days_before": [1],
+        "lead_days": 1,
         "include_overdue": True,
         "timezone_offset_minutes": 180,
         "timezone_is_manual": False,
@@ -90,7 +90,7 @@ def test_patch_settings_updates_fields(client: TestClient) -> None:
         json={
             "enabled": False,
             "notify_time": "08:30",
-            "days_before": [3, 1, 1],
+            "lead_days": 3,
             "include_overdue": False,
             "timezone_offset_minutes": 300,
         },
@@ -101,7 +101,7 @@ def test_patch_settings_updates_fields(client: TestClient) -> None:
     body = response.json()
     assert body["enabled"] is False
     assert body["notify_time"] == "08:30"
-    assert body["days_before"] == [1, 3]
+    assert body["lead_days"] == 3
     assert body["include_overdue"] is False
     assert body["timezone_offset_minutes"] == 300
     # Ручная установка пояса включает флаг ручного режима.
@@ -122,7 +122,7 @@ def test_patch_rejects_invalid_values(client: TestClient) -> None:
     assert (
         client.patch(
             "/notifications/settings",
-            json={"days_before": [5]},
+            json={"lead_days": 31},
             headers=headers,
         ).status_code
         == 422
@@ -165,7 +165,7 @@ def test_due_mark_sent_then_silence(
     _create_homework(client, headers, TRIGGER.replace(day=11))
     client.patch(
         "/notifications/settings",
-        json={"notify_time": "19:00", "days_before": [1], "include_overdue": True},
+        json={"notify_time": "19:00", "lead_days": 1, "include_overdue": True},
         headers=headers,
     )
     monkeypatch.setattr(notifications_router, "_utc_now", lambda: NOW_UTC)

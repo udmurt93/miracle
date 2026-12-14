@@ -23,7 +23,12 @@ from bot.formatting import (
     format_notification_settings,
     format_timezone_label,
 )
-from bot.handlers.notifications import TIME_INVALID_TEXT, parse_time_input
+from bot.handlers.notifications import (
+    LEAD_DAYS_INVALID_TEXT,
+    TIME_INVALID_TEXT,
+    parse_lead_days_input,
+    parse_time_input,
+)
 from bot.scheduler import (
     process_due_notifications_once,
     run_notification_scheduler,
@@ -169,7 +174,7 @@ def _settings(**overrides) -> dict:
     data = {
         "enabled": True,
         "notify_time": "19:00",
-        "days_before": [0, 1, 7],
+        "lead_days": 1,
         "include_overdue": True,
         "timezone_offset_minutes": 180,
         "timezone_is_manual": False,
@@ -183,20 +188,17 @@ def test_format_notification_settings_shows_all_fields() -> None:
 
     assert "✅ Включены" in text
     assert "⏰ 19:00" in text
-    assert "В день сдачи" in text
-    assert "За 1 день" in text
-    assert "За неделю" in text
-    assert "✅ Включены" in text
+    assert "каждый день за 1 день до сдачи" in text
     assert "UTC+3 (МСК)" in text
     assert "(авто)" in text
 
 
-def test_format_notification_settings_disabled_manual_and_empty_days() -> None:
+def test_format_notification_settings_disabled_manual_and_zero_days() -> None:
     text = format_notification_settings(
         _settings(
             enabled=False,
             include_overdue=False,
-            days_before=[],
+            lead_days=0,
             timezone_offset_minutes=240,
             timezone_is_manual=True,
         )
@@ -204,9 +206,21 @@ def test_format_notification_settings_disabled_manual_and_empty_days() -> None:
 
     assert "🔕 Выключены" in text
     assert "❌ Скрыты" in text
-    assert "Не выбраны" in text
+    assert "каждый день в день сдачи" in text
     assert "UTC+4" in text
     assert "(вручную)" in text
+
+
+@pytest.mark.parametrize(
+    ("days", "expected"),
+    [(0, "в день сдачи"), (1, "за 1 день"), (3, "за 3 дня"), (7, "за 7 дней")],
+)
+def test_format_notification_settings_lead_days_plural(
+    days: int, expected: str
+) -> None:
+    text = format_notification_settings(_settings(lead_days=days))
+
+    assert expected in text
 
 
 # --- Планировщик ---
@@ -377,9 +391,9 @@ async def test_notifications_command_shows_settings_screen(
     assert "notif:toggle_enabled" in callbacks
     assert "notif:toggle_overdue" in callbacks
     assert "notif:time" in callbacks
+    assert "notif:lead_days" in callbacks
     assert "notif:tz" in callbacks
-    assert "notif:day:0" in callbacks
-    assert "notif:day:7" in callbacks
+    assert "notif:day:0" not in callbacks
 
 
 def test_group_screen_has_notifications_button_for_member() -> None:
@@ -448,45 +462,68 @@ async def test_toggle_overdue_patches_and_redraws(
 
 
 @pytest.mark.anyio
-async def test_toggle_day_adds_and_removes_horizon(
+async def test_lead_days_menu_and_custom_input(
     dp, bot, session_fake, monkeypatch
 ) -> None:
     calls: list[dict] = []
 
+    state = {"lead_days": 1}
+
     async def fake_get(user_id: int) -> dict:
-        return _settings(days_before=[1])
+        return _settings(**state)
 
     async def fake_update(user_id: int, fields: dict) -> dict:
         calls.append(fields)
-        return _settings(days_before=fields.get("days_before", []))
+        state.update(fields)
+        return _settings(**state)
 
     _patch_settings(monkeypatch, get_settings=fake_get, update_settings=fake_update)
 
-    await feed_callback(dp, bot, "notif:day:3", 3001)
-    await feed_callback(dp, bot, "notif:day:1", 3001)
+    await feed_callback(dp, bot, "notif:lead_days", 3001)
+    context = dp.fsm.get_context(bot=bot, chat_id=3001, user_id=3001)
+    assert await context.get_state() == NotificationStates.waiting_for_lead_days.state
+    assert "За сколько дней" in session_fake.edits[-1]["text"]
 
-    assert calls == [{"days_before": [1, 3]}, {"days_before": []}]
+    await feed_message(dp, bot, "7", 3001)
+
+    assert calls == [{"lead_days": 7}]
+    assert await context.get_state() is None
+    assert "каждый день за 7 дней до сдачи" in session_fake.sent[-1]["text"]
 
 
 @pytest.mark.anyio
-async def test_time_menu_and_preset(dp, bot, session_fake, monkeypatch) -> None:
+async def test_lead_days_invalid_input_keeps_state(
+    dp, bot, session_fake, monkeypatch
+) -> None:
     calls: list[dict] = []
 
     async def fake_update(user_id: int, fields: dict) -> dict:
         calls.append(fields)
-        return _settings(notify_time=fields["notify_time"])
+        return _settings()
 
     _patch_settings(monkeypatch, update_settings=fake_update)
 
-    await feed_callback(dp, bot, "notif:time", 3001)
-    assert "Время отправки" in session_fake.edits[-1]["text"]
-    callbacks = _callbacks(session_fake.edits[-1]["reply_markup"])
-    assert "notif:time_custom" in callbacks
-    assert "notif:set_time:08:00" in callbacks
+    await feed_callback(dp, bot, "notif:lead_days", 3001)
+    context = dp.fsm.get_context(bot=bot, chat_id=3001, user_id=3001)
 
-    await feed_callback(dp, bot, "notif:set_time:08:00", 3001)
-    assert calls == [{"notify_time": "08:00"}]
-    assert "⏰ 08:00" in session_fake.edits[-1]["text"]
+    await feed_message(dp, bot, "31", 3001)
+
+    assert calls == []
+    assert LEAD_DAYS_INVALID_TEXT in session_fake.sent[-1]["text"]
+    assert await context.get_state() == NotificationStates.waiting_for_lead_days.state
+
+
+@pytest.mark.anyio
+async def test_time_menu_prompts_manual_input(
+    dp, bot, session_fake, monkeypatch
+) -> None:
+    await feed_callback(dp, bot, "notif:time", 3001)
+    context = dp.fsm.get_context(bot=bot, chat_id=3001, user_id=3001)
+
+    assert "Во сколько присылать" in session_fake.edits[-1]["text"]
+    assert await context.get_state() == NotificationStates.waiting_for_time.state
+    callbacks = _callbacks(session_fake.edits[-1]["reply_markup"])
+    assert callbacks == ["notif:open"]
 
 
 @pytest.mark.anyio
@@ -546,6 +583,14 @@ async def test_custom_time_invalid_input_keeps_state(
 )
 def test_parse_time_input(raw: str, expected: str | None) -> None:
     assert parse_time_input(raw) == expected
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [("0", 0), ("7", 7), ("30", 30), (" 12 ", 12), ("-1", None), ("31", None), ("x", None)],
+)
+def test_parse_lead_days_input(raw: str, expected: int | None) -> None:
+    assert parse_lead_days_input(raw) == expected
 
 
 @pytest.mark.anyio

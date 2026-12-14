@@ -172,6 +172,16 @@ async def dispatch_callback(bot, callback) -> dict | None:
         return await members.handle_members_policy(bot, callback)
     if command == "members:perm":
         return await members.handle_members_permission(bot, callback)
+    if command == "members:kick":
+        return await members.handle_members_kick(bot, callback)
+    if command == "members:kick_confirm":
+        return await members.handle_members_kick_confirm(bot, callback)
+    if command == "settings:owner":
+        return await groups.handle_settings_owner(bot, callback)
+    if command == "settings:owner_pick":
+        return await groups.handle_settings_owner_pick(bot, callback)
+    if command == "settings:owner_confirm":
+        return await groups.handle_settings_owner_confirm(bot, callback)
 
     if command.startswith("hw:"):
         return await homework.handle_callback(bot, callback)

@@ -375,6 +375,180 @@ def test_set_policy_invalid_value_returns_400(client) -> None:
     assert response.status_code == 400
 
 
+def test_set_policy_owner_only_revokes_rights_from_all_members(client) -> None:
+    """«Забрать у всех» — массовое действие, а не только правило для новых."""
+    group = _create_group(client, 1001)
+    _join(client, group["invite_code"], 1002, "Пётр")
+    _join(client, group["invite_code"], 1003, "Аня")
+
+    for member_tg_id in (1002, 1003):
+        granted = client.post(
+            "/groups/members/permission",
+            json={
+                "requester_telegram_user_id": 1001,
+                "target_telegram_user_id": member_tg_id,
+                "can_post": True,
+            },
+        )
+        assert granted.status_code == 200, granted.text
+
+    response = client.post(
+        "/groups/policy",
+        json={"requester_telegram_user_id": 1001, "policy": "owner_only"},
+    )
+    assert response.status_code == 200, response.text
+
+    for member_tg_id in (1002, 1003):
+        member = client.get("/groups/me", params={"telegram_user_id": member_tg_id})
+        assert member.json()["posting_policy"] == "owner_only"
+        assert member.json()["can_post"] is False
+
+    owner = client.get("/groups/me", params={"telegram_user_id": 1001})
+    assert owner.json()["can_post"] is True
+
+
+def test_new_member_after_mass_grant_gets_permission(client) -> None:
+    """Массовая выдача задаёт правило и для будущих участников."""
+    group = _create_group(client, 1001)
+    _join(client, group["invite_code"], 1002, "Пётр")
+
+    client.post(
+        "/groups/policy",
+        json={"requester_telegram_user_id": 1001, "policy": "everyone"},
+    )
+    joined = _join(client, group["invite_code"], 1003, "Аня")
+    assert joined.status_code == 200, joined.text
+
+    late = client.get("/groups/me", params={"telegram_user_id": 1003})
+    assert late.json()["can_post"] is True
+
+
+def test_owner_removes_member(client) -> None:
+    group = _create_group(client, 1001)
+    _join(client, group["invite_code"], 1002, "Пётр")
+
+    response = client.post(
+        "/groups/members/remove",
+        json={
+            "requester_telegram_user_id": 1001,
+            "target_telegram_user_id": 1002,
+        },
+    )
+    assert response.status_code == 200, response.text
+    assert response.json() == {"removed": True}
+
+    kicked = client.get("/groups/me", params={"telegram_user_id": 1002})
+    assert kicked.status_code == 404
+    members = client.get("/groups/members", params={"telegram_user_id": 1001})
+    assert [item["telegram_user_id"] for item in members.json()] == [1001]
+
+
+def test_non_owner_cannot_remove_member(client) -> None:
+    group = _create_group(client, 1001)
+    _join(client, group["invite_code"], 1002, "Пётр")
+    _join(client, group["invite_code"], 1003, "Аня")
+
+    response = client.post(
+        "/groups/members/remove",
+        json={
+            "requester_telegram_user_id": 1002,
+            "target_telegram_user_id": 1003,
+        },
+    )
+    assert response.status_code == 403
+
+
+def test_remove_unknown_member_returns_404(client) -> None:
+    _create_group(client, 1001)
+    response = client.post(
+        "/groups/members/remove",
+        json={
+            "requester_telegram_user_id": 1001,
+            "target_telegram_user_id": 999999,
+        },
+    )
+    assert response.status_code == 404
+
+
+def test_owner_cannot_remove_themselves(client) -> None:
+    _create_group(client, 1001)
+    response = client.post(
+        "/groups/members/remove",
+        json={
+            "requester_telegram_user_id": 1001,
+            "target_telegram_user_id": 1001,
+        },
+    )
+    assert response.status_code == 400
+
+
+def test_owner_transfers_group_to_member(client) -> None:
+    group = _create_group(client, 1001)
+    _join(client, group["invite_code"], 1002, "Пётр")
+
+    response = client.post(
+        "/groups/owner",
+        json={
+            "requester_telegram_user_id": 1001,
+            "target_telegram_user_id": 1002,
+        },
+    )
+    assert response.status_code == 200, response.text
+    assert response.json() == {"transferred": True}
+
+    new_owner = client.get("/groups/me", params={"telegram_user_id": 1002})
+    assert new_owner.json()["is_owner"] is True
+    assert new_owner.json()["can_post"] is True
+
+    previous = client.get("/groups/me", params={"telegram_user_id": 1001})
+    assert previous.json()["is_owner"] is False
+    assert previous.json()["can_post"] is False
+
+
+def test_non_owner_cannot_transfer_group(client) -> None:
+    group = _create_group(client, 1001)
+    _join(client, group["invite_code"], 1002, "Пётр")
+    _join(client, group["invite_code"], 1003, "Аня")
+
+    response = client.post(
+        "/groups/owner",
+        json={
+            "requester_telegram_user_id": 1002,
+            "target_telegram_user_id": 1003,
+        },
+    )
+    assert response.status_code == 403
+
+
+def test_owner_leave_transfers_group_to_remaining_member(client) -> None:
+    group = _create_group(client, 1001)
+    _join(client, group["invite_code"], 1002, "Пётр")
+
+    left = client.post("/groups/leave", json={"telegram_user_id": 1001})
+    assert left.status_code == 200, left.text
+
+    # Группа жива, владелец — оставшийся участник.
+    new_owner = client.get("/groups/me", params={"telegram_user_id": 1002})
+    assert new_owner.status_code == 200, new_owner.text
+    assert new_owner.json()["id"] == group["id"]
+    assert new_owner.json()["is_owner"] is True
+    assert new_owner.json()["can_post"] is True
+
+
+def test_last_owner_leave_deletes_group(client) -> None:
+    group = _create_group(client, 1001)
+
+    left = client.post("/groups/leave", json={"telegram_user_id": 1001})
+    assert left.status_code == 200, left.text
+
+    assert (
+        client.get("/groups/me", params={"telegram_user_id": 1001}).status_code
+        == 404
+    )
+    # Инвайт-код удалённой группы больше не работает.
+    assert _join(client, group["invite_code"], 1002).status_code == 404
+
+
 def test_register_user_returns_basics_without_group(client) -> None:
     response = client.post(
         "/users/register", json={"telegram_user_id": 2001, "full_name": "Аня"}

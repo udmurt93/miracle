@@ -104,6 +104,12 @@ MAX_INLINE_ROWS = 6
 MAX_MEMBER_BUTTONS = 8
 PERMISSION_BUTTONS_PER_ROW = 2
 GROUP_SETTINGS_PAGE_SIZE = 5
+# Владелец видит на каждого участника две кнопки (право + кик). VK разрешает
+# максимум 10 кнопок и 6 рядов, поэтому таких участников на странице три:
+# 6 кнопок + пагинация (2) + «Назад» = 9 кнопок и 5 рядов.
+MEMBER_ACTIONS_PAGE_SIZE = 3
+# Передача владения: 4 кандидата + пагинация + «Назад» = 6 рядов.
+OWNER_SELECTION_PAGE_SIZE = 4
 # Состав группы — обычный текст без кнопок на участника, поэтому в лимит
 # клавиатуры он не упирается. Показываем до 30 человек, как в Telegram.
 MEMBERS_PAGE_SIZE = 30
@@ -214,9 +220,55 @@ def group_screen_keyboard(is_owner: bool) -> dict:
     return keyboard(rows, inline=True)
 
 
-def members_keyboard(page: int = 0, pages: int = 1) -> dict:
-    """Информационный состав: только пагинация (если нужна) и «Назад»."""
+def members_keyboard(
+    members: list[dict] | None = None,
+    page: int = 0,
+    pages: int = 1,
+    *,
+    is_owner: bool = False,
+) -> dict:
+    """Состав: пагинация и «Назад»; владельцу — права и кик на участника.
+
+    На каждого участника две кнопки, поэтому на странице их три: иначе VK
+    упрётся в лимит 10 кнопок / 6 рядов.
+    """
+    members = members or []
+    page_size = MEMBER_ACTIONS_PAGE_SIZE if is_owner else MEMBERS_PAGE_SIZE
+    pages = max(1, pages)
+    page = max(0, min(page, pages - 1))
+    start = page * page_size
+    page_members = members[start : start + page_size]
+
     rows: list[list[dict]] = []
+    if is_owner:
+        for member in page_members:
+            if member.get("is_owner"):
+                continue
+            target = _member_platform(member)
+            if target is None:
+                continue
+            platform, user_id = target
+            can_post = bool(member.get("can_post"))
+            marker = "✅" if can_post else "🚫"
+            rows.append(
+                [
+                    callback_button(
+                        f"{marker} {_member_label(member)}",
+                        "members:perm",
+                        platform=platform,
+                        user_id=user_id,
+                        can_post=not can_post,
+                        page=page,
+                    ),
+                    callback_button(
+                        "🗑 Удалить",
+                        "members:kick",
+                        platform=platform,
+                        user_id=user_id,
+                        page=page,
+                    ),
+                ]
+            )
     if pages > 1:
         rows.append(_nav_row("group:members", page, pages))
     rows.append([callback_button(BTN_BACK, "group:back")])
@@ -247,69 +299,113 @@ def _member_platform(member: dict) -> tuple[str, int] | None:
 def settings_keyboard(
     members: list[dict], posting_policy: str, page: int = 0
 ) -> dict:
-    """Экран настроек: права по 5 на страницу, политика, выход и «Назад».
+    """Настройки: массовые права, передача владения, выход и «Назад».
 
-    VK разрешает не больше 10 кнопок и 6 рядов: до 3 рядов прав + политика +
-    пагинация + ряд «Выйти/Назад» = максимум 6 рядов и 10 кнопок.
+    Права каждого участника и кик переехали на экран «Участники»: там на
+    каждого есть своя пара кнопок, а здесь остаются действия над всей группой.
     """
+    total = len(members)
+    can_post_count = sum(
+        1
+        for member in members
+        if member.get("is_owner") or member.get("can_post")
+    )
+    all_have = total > 0 and can_post_count == total
+    if all_have:
+        mass_label = "🚫 Забрать права у всех"
+        mass_policy = POLICY_OWNER_ONLY
+    else:
+        mass_label = "✅ Выдать права всем"
+        mass_policy = POLICY_EVERYONE
+
+    rows = [
+        [
+            callback_button(
+                mass_label,
+                "settings:policy",
+                policy=mass_policy,
+                page=0,
+            )
+        ],
+        [callback_button("👑 Передать владение", "settings:owner", page=0)],
+        [callback_button(BTN_LEAVE_GROUP, "group:leave")],
+        [callback_button(BTN_BACK, "group:back")],
+    ]
+    return keyboard(rows, inline=True)
+
+
+def member_kick_keyboard(platform: str, user_id: int, page: int = 0) -> dict:
+    """Подтверждение удаления участника из группы."""
+    return keyboard(
+        [
+            [
+                callback_button(
+                    "🗑 Удалить",
+                    "members:kick_confirm",
+                    platform=platform,
+                    user_id=user_id,
+                    page=page,
+                ),
+                callback_button(BTN_CANCEL, "group:members", page=page),
+            ]
+        ],
+        inline=True,
+    )
+
+
+def owner_selection_keyboard(members: list[dict], page: int = 0) -> dict:
+    """Кнопки выбора нового владельца: по одной на участника + пагинация."""
+    candidates = [member for member in members if not member.get("is_owner")]
     pages = max(
-        1, (len(members) + GROUP_SETTINGS_PAGE_SIZE - 1) // GROUP_SETTINGS_PAGE_SIZE
+        1,
+        (len(candidates) + OWNER_SELECTION_PAGE_SIZE - 1)
+        // OWNER_SELECTION_PAGE_SIZE,
     )
     page = max(0, min(page, pages - 1))
-    start = page * GROUP_SETTINGS_PAGE_SIZE
-    page_members = members[start : start + GROUP_SETTINGS_PAGE_SIZE]
+    start = page * OWNER_SELECTION_PAGE_SIZE
+    page_members = candidates[start : start + OWNER_SELECTION_PAGE_SIZE]
 
-    buttons: list[dict] = []
+    rows: list[list[dict]] = []
     for member in page_members:
-        if member.get("is_owner"):
-            continue
         target = _member_platform(member)
         if target is None:
             continue
         platform, user_id = target
-        can_post = bool(member.get("can_post"))
-        marker = "✅" if can_post else "🚫"
-        buttons.append(
-            callback_button(
-                f"{marker} {_member_label(member)}",
-                "settings:perm",
-                platform=platform,
-                user_id=user_id,
-                can_post=not can_post,
-                page=page,
-            )
+        rows.append(
+            [
+                callback_button(
+                    f"👑 {_member_label(member)}",
+                    "settings:owner_pick",
+                    platform=platform,
+                    user_id=user_id,
+                    page=page,
+                )
+            ]
         )
-
-    rows = [
-        buttons[index : index + PERMISSION_BUTTONS_PER_ROW]
-        for index in range(0, len(buttons), PERMISSION_BUTTONS_PER_ROW)
-    ]
-
-    if posting_policy == POLICY_EVERYONE:
-        policy_label = "Новым участникам: запретить"
-        policy_value = POLICY_OWNER_ONLY
-    else:
-        policy_label = "Новым участникам: разрешить добавлять"
-        policy_value = POLICY_EVERYONE
-    rows.append(
-        [
-            callback_button(
-                policy_label,
-                "settings:policy",
-                policy=policy_value,
-                page=page,
-            )
-        ]
-    )
     if pages > 1:
-        rows.append(_nav_row("group:settings", page, pages))
-    # Выход и «Назад» делят ряд: иначе пять прав не укладываются в 6 рядов.
-    rows.append(
-        [
-            callback_button(BTN_LEAVE_GROUP, "group:leave"),
-            callback_button(BTN_BACK, "group:back"),
-        ]
-    )
+        rows.append(_nav_row("settings:owner", page, pages))
+    rows.append([callback_button(BTN_BACK, "group:settings")])
+    return keyboard(rows, inline=True)
+
+
+def owner_confirmation_keyboard(member: dict, page: int = 0) -> dict:
+    """«Передать / Отмена» для выбранного нового владельца."""
+    target = _member_platform(member)
+    rows: list[list[dict]] = []
+    if target is not None:
+        platform, user_id = target
+        rows.append(
+            [
+                callback_button(
+                    "👑 Передать",
+                    "settings:owner_confirm",
+                    platform=platform,
+                    user_id=user_id,
+                    page=page,
+                ),
+                callback_button(BTN_CANCEL, "settings:owner", page=page),
+            ]
+        )
     return keyboard(rows, inline=True)
 
 
@@ -1570,20 +1666,30 @@ def schedule_import_discard_keyboard() -> dict:
     )
 
 
+def _lead_days_label(days: int) -> str:
+    """«за 1 день», «за 3 дня», «за 7 дней»."""
+    if days == 0:
+        return "в день сдачи"
+    if days % 10 == 1 and days % 100 != 11:
+        word = "день"
+    elif 2 <= days % 10 <= 4 and not 12 <= days % 100 <= 14:
+        word = "дня"
+    else:
+        word = "дней"
+    return f"за {days} {word}"
+
+
 def notification_settings_keyboard(settings: dict) -> dict:
-    """Настройки уведомлений: 6 рядов, 9 кнопок — ровно в лимите VK."""
+    """Настройки уведомлений: 4 ряда, 6 кнопок — с запасом в лимите VK."""
     enabled = bool(settings.get("enabled"))
     overdue = bool(settings.get("include_overdue"))
-    days = set(settings.get("days_before") or [])
+    lead_days = settings.get("lead_days")
+    if not isinstance(lead_days, int):
+        lead_days = 1
     notify_time = settings.get("notify_time") or "19:00"
     offset = settings.get("timezone_offset_minutes")
     if not isinstance(offset, int):
         offset = 0
-
-    def day_button(day: int) -> dict:
-        mark = "✅" if day in days else "⬜"
-        label = NOTIF_DAY_LABELS.get(day, f"За {day} дн.")
-        return callback_button(f"{mark} {label}", "notif:day", day=day)
 
     return keyboard(
         [
@@ -1604,12 +1710,16 @@ def notification_settings_keyboard(settings: dict) -> dict:
             [
                 callback_button(f"⏰ Время: {notify_time}", "notif:time"),
                 callback_button(
-                    f"🌍 Пояс: {format_timezone_label(offset)}",
-                    "notif:tz",
+                    f"📆 Начинать {_lead_days_label(lead_days)}",
+                    "notif:lead_days",
                 ),
             ],
-            [day_button(day) for day in NOTIF_DAYS_BEFORE[:3]],
-            [day_button(day) for day in NOTIF_DAYS_BEFORE[3:]],
+            [
+                callback_button(
+                    f"🌍 Пояс: {format_timezone_label(offset)}",
+                    "notif:tz",
+                )
+            ],
             [callback_button(BTN_BACK, "group:back")],
         ],
         inline=True,
@@ -1650,9 +1760,9 @@ def notification_time_keyboard() -> dict:
 
 
 def notification_time_cancel_keyboard() -> dict:
-    """Отмена ручного ввода времени."""
+    """Отмена ручного ввода времени или числа дней."""
     return keyboard(
-        [[callback_button(BTN_CANCEL, "notif:time")]],
+        [[callback_button(BTN_CANCEL, "notif:open")]],
         inline=True,
     )
 

@@ -699,7 +699,7 @@ def notifications_backend(monkeypatch):
         "settings": {
             "enabled": True,
             "notify_time": "19:00",
-            "days_before": [1],
+            "lead_days": 1,
             "include_overdue": True,
             "timezone_offset_minutes": 180,
             "timezone_is_manual": False,
@@ -735,7 +735,7 @@ async def test_notifications_screen_shows_settings(fake_bot, notifications_backe
 
 
 @pytest.mark.anyio
-async def test_notifications_toggle_and_day_button(
+async def test_notifications_toggle_and_lead_days_input(
     fake_bot, notifications_backend
 ):
     calls, _ = notifications_backend
@@ -743,11 +743,15 @@ async def test_notifications_toggle_and_day_button(
     await dispatch_callback(fake_bot, callback("notif:toggle"))
     assert calls["update"][-1] == (USER, {"enabled": False}, "vk")
 
-    await dispatch_callback(fake_bot, callback("notif:day", {"day": 2}))
-    assert calls["update"][-1] == (USER, {"days_before": [1, 2]}, "vk")
+    await dispatch_callback(fake_bot, callback("notif:lead_days"))
+    assert fake_bot.fsm.get_state(USER) == (
+        notifications_module.STATE_LEAD_DAYS_INPUT
+    )
+    assert "0 до 30" in fake_bot.edits[-1]["text"]
 
-    await dispatch_callback(fake_bot, callback("notif:day", {"day": 1}))
-    assert calls["update"][-1] == (USER, {"days_before": [2]}, "vk")
+    await dispatch_message(fake_bot, message("7"))
+    assert calls["update"][-1] == (USER, {"lead_days": 7}, "vk")
+    assert fake_bot.fsm.get_state(USER) is None
 
 
 @pytest.mark.anyio

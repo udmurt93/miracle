@@ -329,6 +329,46 @@ async def set_member_permission(
     return response.json()
 
 
+async def remove_member(
+    requester_id: int,
+    target_id: int,
+    *,
+    platform: Platform = "telegram",
+    target_platform: Platform | None = None,
+) -> dict:
+    """POST /groups/members/remove — владелец удаляет участника из группы."""
+    target_platform = target_platform or platform
+    response = await _request(
+        "POST",
+        "/groups/members/remove",
+        json={
+            **_identity_body("requester_", requester_id, platform),
+            **_identity_body("target_", target_id, target_platform),
+        },
+    )
+    return response.json()
+
+
+async def transfer_owner(
+    requester_id: int,
+    target_id: int,
+    *,
+    platform: Platform = "telegram",
+    target_platform: Platform | None = None,
+) -> dict:
+    """POST /groups/owner — владелец передаёт группу выбранному участнику."""
+    target_platform = target_platform or platform
+    response = await _request(
+        "POST",
+        "/groups/owner",
+        json={
+            **_identity_body("requester_", requester_id, platform),
+            **_identity_body("target_", target_id, target_platform),
+        },
+    )
+    return response.json()
+
+
 async def set_policy(
     requester_id: int, policy: str, *, platform: Platform = "telegram"
 ) -> dict:

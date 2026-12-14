@@ -28,19 +28,17 @@ from backend.app.models import (
     User,
 )
 from backend.app.schemas import (
-    ALLOWED_NOTIFY_DAYS_BEFORE,
     DueNotificationOut,
     NotificationBucketOut,
     NotificationHomeworkOut,
     NotificationSettingsUpdateRequest,
-    normalize_days_before,
 )
 
 # Настройки по умолчанию: строка в БД может отсутствовать, и тогда пользователь
 # ведёт себя ровно так, как будто она есть с этими значениями.
 DEFAULT_ENABLED = True
 DEFAULT_NOTIFY_TIME = "19:00"
-DEFAULT_DAYS_BEFORE = "1"
+DEFAULT_LEAD_DAYS = 1
 DEFAULT_INCLUDE_OVERDUE = True
 # 180 минут = UTC+3 (МСК). Дефолт выбран под целевую аудиторию MVP.
 DEFAULT_TIMEZONE_OFFSET_MINUTES = 180
@@ -49,33 +47,6 @@ DEFAULT_TIMEZONE_IS_MANUAL = False
 # Окно догона: если контейнер поднялся/проснулся в пределах часа после
 # назначенного времени, сводка всё равно уйдёт (а не потеряется до завтра).
 NOTIFICATION_WINDOW_SECONDS = 3600
-
-
-def parse_days_before(value: str | None) -> list[int]:
-    """CSV горизонтов → отсортированный список допустимых целых.
-
-    Мусор и значения вне `{0,1,2,3,7}` молча отбрасываются: строка в БД уже
-    прошла валидацию схемы, а ручная правка не должна ронять рассылку.
-    """
-    if not value:
-        return []
-    days: list[int] = []
-    for chunk in value.split(","):
-        chunk = chunk.strip()
-        if not chunk:
-            continue
-        try:
-            number = int(chunk)
-        except ValueError:
-            continue
-        if number in ALLOWED_NOTIFY_DAYS_BEFORE:
-            days.append(number)
-    return sorted(set(days))
-
-
-def format_days_before(days: list[int]) -> str:
-    """Отсортированный список горизонтов → CSV для хранения."""
-    return ",".join(str(day) for day in sorted(set(days)))
 
 
 def _parse_notify_time(value: str | None) -> tuple[int, int]:
@@ -97,7 +68,7 @@ class SettingsSnapshot:
 
     enabled: bool
     notify_time: str
-    days_before: list[int]
+    lead_days: int
     include_overdue: bool
     timezone_offset_minutes: int
     timezone_is_manual: bool
@@ -108,7 +79,7 @@ def _snapshot(row: NotificationSettings) -> SettingsSnapshot:
     return SettingsSnapshot(
         enabled=row.enabled,
         notify_time=row.notify_time,
-        days_before=parse_days_before(row.days_before),
+        lead_days=row.lead_days,
         include_overdue=row.include_overdue,
         timezone_offset_minutes=row.timezone_offset_minutes,
         timezone_is_manual=row.timezone_is_manual,
@@ -120,7 +91,7 @@ def _default_snapshot() -> SettingsSnapshot:
     return SettingsSnapshot(
         enabled=DEFAULT_ENABLED,
         notify_time=DEFAULT_NOTIFY_TIME,
-        days_before=parse_days_before(DEFAULT_DAYS_BEFORE),
+        lead_days=DEFAULT_LEAD_DAYS,
         include_overdue=DEFAULT_INCLUDE_OVERDUE,
         timezone_offset_minutes=DEFAULT_TIMEZONE_OFFSET_MINUTES,
         timezone_is_manual=DEFAULT_TIMEZONE_IS_MANUAL,
@@ -149,7 +120,7 @@ def get_or_create_notification_settings(
         user_id=user_id,
         enabled=DEFAULT_ENABLED,
         notify_time=DEFAULT_NOTIFY_TIME,
-        days_before=DEFAULT_DAYS_BEFORE,
+        lead_days=DEFAULT_LEAD_DAYS,
         include_overdue=DEFAULT_INCLUDE_OVERDUE,
         timezone_offset_minutes=DEFAULT_TIMEZONE_OFFSET_MINUTES,
         timezone_is_manual=DEFAULT_TIMEZONE_IS_MANUAL,
@@ -181,10 +152,8 @@ def update_notification_settings(
         row.enabled = payload.enabled
     if "notify_time" in fields and payload.notify_time is not None:
         row.notify_time = payload.notify_time
-    if "days_before" in fields and payload.days_before is not None:
-        row.days_before = format_days_before(
-            normalize_days_before(payload.days_before)
-        )
+    if "lead_days" in fields and payload.lead_days is not None:
+        row.lead_days = payload.lead_days
     if "include_overdue" in fields and payload.include_overdue is not None:
         row.include_overdue = payload.include_overdue
 
@@ -353,8 +322,6 @@ def collect_due_notifications(
         )
         if not snapshot.enabled:
             continue
-        if not snapshot.include_overdue and not snapshot.days_before:
-            continue
 
         trigger_date = _trigger_date_for(snapshot, now_utc)
         if trigger_date is None:
@@ -363,16 +330,14 @@ def collect_due_notifications(
         items = _collect_user_homework(session, user, trigger_date)
 
         overdue: list[tuple[HomeworkItem, date]] = []
-        buckets: dict[int, list[tuple[HomeworkItem, date]]] = {
-            day: [] for day in snapshot.days_before
-        }
+        buckets: dict[int, list[tuple[HomeworkItem, date]]] = {}
         for item, resolved in items:
             diff = (resolved - trigger_date).days
             if diff < 0:
                 if snapshot.include_overdue:
                     overdue.append((item, resolved))
-            elif diff in buckets:
-                buckets[diff].append((item, resolved))
+            elif diff <= snapshot.lead_days:
+                buckets.setdefault(diff, []).append((item, resolved))
 
         overdue.sort(key=lambda pair: (pair[1], pair[0].id))
         overdue_out = [
@@ -381,7 +346,7 @@ def collect_due_notifications(
         ]
 
         upcoming: list[NotificationBucketOut] = []
-        for day in snapshot.days_before:
+        for day in sorted(buckets):
             bucket = buckets[day]
             if not bucket:
                 continue
@@ -407,6 +372,7 @@ def collect_due_notifications(
                 vk_user_id=user.vk_user_id,
                 local_date=trigger_date,
                 timezone_offset_minutes=snapshot.timezone_offset_minutes,
+                lead_days=snapshot.lead_days,
                 overdue=overdue_out,
                 upcoming=upcoming,
             )

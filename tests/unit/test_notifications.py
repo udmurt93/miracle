@@ -42,7 +42,7 @@ def _settings(session: Session, user: User, **overrides) -> NotificationSettings
         "user_id": user.id,
         "enabled": True,
         "notify_time": "19:00",
-        "days_before": "1",
+        "lead_days": 1,
         "include_overdue": True,
         "timezone_offset_minutes": 180,
         "timezone_is_manual": False,
@@ -104,14 +104,16 @@ def test_notify_time_rejects_invalid(value: str) -> None:
         NotificationSettingsUpdateRequest(notify_time=value)
 
 
-def test_days_before_is_normalized() -> None:
-    payload = NotificationSettingsUpdateRequest(days_before=[3, 1, 1])
-    assert payload.days_before == [1, 3]
+@pytest.mark.parametrize("value", [0, 1, 7, 30])
+def test_lead_days_accepts_range(value: int) -> None:
+    payload = NotificationSettingsUpdateRequest(lead_days=value)
+    assert payload.lead_days == value
 
 
-def test_days_before_rejects_unknown_horizon() -> None:
+@pytest.mark.parametrize("value", [-1, 31])
+def test_lead_days_rejects_out_of_range(value) -> None:
     with pytest.raises(ValidationError):
-        NotificationSettingsUpdateRequest(days_before=[5])
+        NotificationSettingsUpdateRequest(lead_days=value)
 
 
 @pytest.mark.parametrize("offset", [-720, 0, 180, 840])
@@ -214,16 +216,17 @@ def test_disabled_user_is_skipped(session: Session) -> None:
 # --- гибкие горизонты, просрочка и тишина ---
 
 
-def test_flexible_horizons_and_overdue(session: Session) -> None:
+def test_daily_window_and_overdue(session: Session) -> None:
     group, user = _group(session)
-    _settings(session, user, days_before="0,1,3", include_overdue=True)
+    _settings(session, user, lead_days=3, include_overdue=True)
 
     overdue = _homework(session, group, user, TRIGGER - timedelta(days=2))
     today = _homework(session, group, user, TRIGGER)
     tomorrow = _homework(session, group, user, TRIGGER + timedelta(days=1))
+    in_two = _homework(session, group, user, TRIGGER + timedelta(days=2))
     in_three = _homework(session, group, user, TRIGGER + timedelta(days=3))
-    # Горизонт 2 не выбран — задание не попадает ни в одну корзину.
-    _homework(session, group, user, TRIGGER + timedelta(days=2))
+    # Дальше окна lead_days задание не попадает в сводку.
+    _homework(session, group, user, TRIGGER + timedelta(days=4))
     # Без срока и выполненное задание в сводку не попадают.
     _homework(session, group, user, None)
     done = _homework(session, group, user, TRIGGER + timedelta(days=1))
@@ -234,18 +237,20 @@ def test_flexible_horizons_and_overdue(session: Session) -> None:
 
     assert len(due) == 1
     summary = due[0]
+    assert summary.lead_days == 3
     assert [item.id for item in summary.overdue] == [overdue.id]
-    assert [bucket.days_before for bucket in summary.upcoming] == [0, 1, 3]
+    assert [bucket.days_before for bucket in summary.upcoming] == [0, 1, 2, 3]
     by_day = {bucket.days_before: bucket for bucket in summary.upcoming}
     assert [item.id for item in by_day[0].items] == [today.id]
     assert [item.id for item in by_day[1].items] == [tomorrow.id]
+    assert [item.id for item in by_day[2].items] == [in_two.id]
     assert [item.id for item in by_day[3].items] == [in_three.id]
     assert by_day[3].target_date == TRIGGER + timedelta(days=3)
 
 
 def test_overdue_can_be_disabled(session: Session) -> None:
     group, user = _group(session)
-    _settings(session, user, days_before="0", include_overdue=False)
+    _settings(session, user, lead_days=0, include_overdue=False)
     _homework(session, group, user, TRIGGER - timedelta(days=1))
     _homework(session, group, user, TRIGGER)
 
@@ -258,7 +263,7 @@ def test_overdue_can_be_disabled(session: Session) -> None:
 
 def test_user_is_silent_when_nothing_matches(session: Session) -> None:
     group, user = _group(session)
-    _settings(session, user, days_before="1", include_overdue=False)
+    _settings(session, user, lead_days=1, include_overdue=False)
     _homework(session, group, user, TRIGGER + timedelta(days=5))
 
     assert notifications.collect_due_notifications(
@@ -274,6 +279,7 @@ def test_user_without_settings_row_uses_defaults(session: Session) -> None:
 
     assert len(due) == 1
     assert due[0].timezone_offset_minutes == 180
+    assert due[0].lead_days == 1
     assert [bucket.days_before for bucket in due[0].upcoming] == [1]
 
 
@@ -345,11 +351,11 @@ def test_personal_schedule_changes_floating_deadline(session: Session) -> None:
         created_at=datetime(2026, 1, 5, 10, 0),
     )
 
-    _settings(session, owner, days_before="1", include_overdue=True)
+    _settings(session, owner, lead_days=1, include_overdue=True)
     _settings(
         session,
         member,
-        days_before="2",
+        lead_days=2,
         include_overdue=False,
     )
 
@@ -375,13 +381,13 @@ def test_update_settings_applies_only_provided_fields(session: Session) -> None:
         session,
         user.id,
         NotificationSettingsUpdateRequest(
-            enabled=False, notify_time="08:30", days_before=[3, 1, 1]
+            enabled=False, notify_time="08:30", lead_days=3
         ),
     )
 
     assert row.enabled is False
     assert row.notify_time == "08:30"
-    assert row.days_before == "1,3"
+    assert row.lead_days == 3
     # Не переданные поля остались дефолтными.
     assert row.include_overdue is True
     assert row.timezone_offset_minutes == 180

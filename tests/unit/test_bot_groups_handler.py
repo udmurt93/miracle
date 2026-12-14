@@ -79,7 +79,7 @@ async def test_group_shows_invite_and_members_with_owner_buttons(
     last = session_fake.sent[-1]
     assert "ABC1234" in last["text"]
     assert "https://t.me/miracle_bot?start=join_ABC1234" in last["text"]
-    assert "Политика публикации" in last["text"]
+    assert "Права на ДЗ" in last["text"]
     assert "Название: без названия" in last["text"]
     assert "Ваша роль: владелец" in last["text"]
     assert "Участников: 2" in last["text"]
@@ -131,10 +131,11 @@ async def test_group_settings_owner_sees_permissions_and_policy(
 
     edit = session_fake.edits[-1]
     assert "⚙️ <b>Настройки группы</b>" in edit["text"]
-    assert "право публикации" in edit["text"].lower()
+    assert "ведут дз группы" in edit["text"].lower()
+    assert "передача владения" in edit["text"].lower()
     assert _callbacks(edit["reply_markup"]) == [
-        "sperm:3003:1:0",
         "spolicy:everyone:0",
+        "sowner:list:0",
         "grp:leave",
         "grp:back",
     ]
@@ -161,49 +162,120 @@ async def test_group_settings_member_gets_alert(
 
 
 @pytest.mark.anyio
-async def test_group_settings_permission_toggle_refreshes_screen(
+async def test_member_kick_confirm_removes_and_refreshes(
     dp, bot, session_fake, monkeypatch
 ) -> None:
-    granted: list[tuple] = []
+    calls: list[tuple] = []
 
-    async def fake_get(*args, **kwargs):
+    async def fake_status(user_id: int) -> dict:
         return STATUS
 
-    granted_state = {"value": False}
+    async def fake_members(user_id: int) -> list[dict]:
+        return [MEMBERS[0]]
 
-    async def fake_members(*args, **kwargs):
-        return [
-            {
-                "telegram_user_id": 3002,
-                "full_name": "Иван",
-                "is_owner": True,
-                "can_post": True,
-            },
-            {
-                "telegram_user_id": 3003,
-                "full_name": "Пётр",
-                "is_owner": False,
-                "can_post": granted_state["value"],
-            },
-        ]
+    async def fake_remove(requester_id, target_id, **kwargs) -> dict:
+        calls.append((requester_id, target_id, kwargs))
+        return {"removed": True}
 
-    async def fake_permission(requester_id: int, target_id: int, can_post: bool):
-        granted.append((requester_id, target_id, can_post))
-        granted_state["value"] = can_post
-        return {"can_post": can_post}
+    _patch(
+        monkeypatch,
+        get_my_group=fake_status,
+        list_members=fake_members,
+        remove_member=fake_remove,
+    )
+
+    await feed_callback(dp, bot, "mkick:y:t:3003:0", 3002)
+
+    assert calls == [(3002, 3003, {"target_platform": "telegram"})]
+    assert session_fake.answered[-1]["text"] == "Участник удалён"
+    assert "Участники группы" in session_fake.edits[-1]["text"]
+
+
+@pytest.mark.anyio
+async def test_member_kick_prompt_requires_confirmation(
+    dp, bot, session_fake, monkeypatch
+) -> None:
+    async def fake_status(user_id: int) -> dict:
+        return STATUS
+
+    async def fake_members(user_id: int) -> list[dict]:
+        return MEMBERS
+
+    _patch(monkeypatch, get_my_group=fake_status, list_members=fake_members)
+
+    await feed_callback(dp, bot, "mkick:t:3003:0", 3002)
+
+    edit = session_fake.edits[-1]
+    assert "Удалить участника Пётр из группы?" in edit["text"]
+    assert [b.callback_data for b in edit["reply_markup"].inline_keyboard[0]] == [
+        "mkick:y:t:3003:0",
+        "mkick:n:0",
+    ]
+
+
+@pytest.mark.anyio
+async def test_owner_transfer_confirm_calls_backend(
+    dp, bot, session_fake, monkeypatch
+) -> None:
+    calls: list[tuple] = []
+
+    async def fake_members(user_id: int) -> list[dict]:
+        return [MEMBERS[0], {**MEMBERS[1], "is_owner": True}]
+
+    async def fake_transfer(requester_id, target_id, **kwargs) -> dict:
+        calls.append((requester_id, target_id, kwargs))
+        return {"transferred": True}
+
+    # Передача читает группу как владелец, а после — уже как участник.
+    status_calls = {"count": 0}
+
+    async def fake_get(user_id: int) -> dict:
+        status_calls["count"] += 1
+        if status_calls["count"] == 1:
+            return STATUS
+        return {**STATUS, "is_owner": False, "can_post": False}
 
     _patch(
         monkeypatch,
         get_my_group=fake_get,
         list_members=fake_members,
-        set_member_permission=fake_permission,
+        transfer_owner=fake_transfer,
     )
 
-    await feed_callback(dp, bot, "sperm:3003:1", 3002)
+    await feed_callback(dp, bot, "sowner:yes:t:3003:0", 3002)
 
-    assert granted == [(3002, 3003, True)]
-    # Экран настроек перерисован, кнопка теперь снимает право.
-    assert "sperm:3003:0:0" in _callbacks(session_fake.edits[-1]["reply_markup"])
+    assert calls == [(3002, 3003, {"target_platform": "telegram"})]
+    assert session_fake.answered[-1]["text"] == "Владение передано"
+    assert "Ваша роль: участник" in session_fake.edits[-1]["text"]
+
+
+@pytest.mark.anyio
+async def test_group_settings_mass_policy_refreshes_screen(
+    dp, bot, session_fake, monkeypatch
+) -> None:
+    calls: list[tuple] = []
+
+    async def fake_get(*args, **kwargs):
+        return STATUS
+
+    async def fake_members(*args, **kwargs):
+        return MEMBERS
+
+    async def fake_policy(requester_id: int, policy: str):
+        calls.append((requester_id, policy))
+        return {"posting_policy": policy}
+
+    _patch(
+        monkeypatch,
+        get_my_group=fake_get,
+        list_members=fake_members,
+        set_policy=fake_policy,
+    )
+
+    await feed_callback(dp, bot, "spolicy:everyone:0", 3002)
+
+    assert calls == [(3002, "everyone")]
+    assert "Права выданы всем участникам" in session_fake.answered[-1]["text"]
     assert "grp:back" in _callbacks(session_fake.edits[-1]["reply_markup"])
 
 

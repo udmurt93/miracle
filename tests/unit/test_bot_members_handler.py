@@ -65,9 +65,16 @@ async def test_owner_sees_members_list(dp, bot, session_fake, monkeypatch) -> No
     assert last["parse_mode"] == "HTML"
     assert "Участники группы" in last["text"]
     assert "1. Иван — 👑 владелец" in last["text"]
-    assert "2. Пётр — участник" in last["text"]
-    assert [b.callback_data for b in last["reply_markup"].inline_keyboard[0]] == [
-        "grp:back"
+    assert "2. Пётр — 👀 только чтение" in last["text"]
+    callbacks = [
+        button.callback_data
+        for row in last["reply_markup"].inline_keyboard
+        for button in row
+    ]
+    assert callbacks == [
+        "mperm:t:1002:1:0",
+        "mkick:t:1002:0",
+        "grp:back",
     ]
 
 
@@ -154,10 +161,10 @@ async def test_perm_callback_grants_and_notifies_member(
     assert calls == [(1001, 1002, True)]
     # Участнику ушло уведомление в личку.
     assert session_fake.sent[-1]["chat_id"] == 1002
-    assert session_fake.sent[-1]["text"] == "Владелец разрешил вам добавлять задания"
+    assert session_fake.sent[-1]["text"] == "Владелец разрешил вам вести ДЗ группы"
     # Сообщение перерисовано как информационный состав с новой ролью.
     assert session_fake.edits[-1]["parse_mode"] == "HTML"
-    assert "Пётр — ✏️ может добавлять ДЗ" in session_fake.edits[-1]["text"]
+    assert "Пётр — ✏️ ведёт ДЗ группы" in session_fake.edits[-1]["text"]
     assert session_fake.answered[-1]["text"] is None
 
 
@@ -265,7 +272,7 @@ async def test_policy_callback_sets_policy_and_redraws(
     assert calls == [(1001, "everyone")]
     edited = session_fake.edits[-1]
     assert "Участники группы" in edited["text"]
-    assert "2. Пётр — участник" in edited["text"]
+    assert "2. Пётр — 👀 только чтение" in edited["text"]
     back = edited["reply_markup"].inline_keyboard[-1][0]
     assert back.callback_data == "grp:back"
     assert session_fake.answered[-1]["text"] is None

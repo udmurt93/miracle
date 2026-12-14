@@ -10,12 +10,11 @@ from __future__ import annotations
 from datetime import date, datetime, timedelta
 
 from vk_bot.keyboards import (
-    GROUP_SETTINGS_PAGE_SIZE,
     HOMEWORK_PAGE_SIZE,
     MAX_MEMBER_BUTTONS,
+    MEMBER_ACTIONS_PAGE_SIZE,
     MEMBERS_PAGE_SIZE,
-    NOTIF_DAY_LABELS,
-    NOTIF_DAYS_BEFORE,
+    OWNER_SELECTION_PAGE_SIZE,
     POLICY_EVERYONE,
     SCHEDULE_PAGE_SIZE,
     format_timezone_label,
@@ -70,11 +69,10 @@ MEMBERS_HEADER_TEMPLATE = "Участники ({count}):"
 MEMBER_LIST_HEADER = "Участники группы"
 
 ROLE_OWNER = "👑 владелец"
-ROLE_CAN_POST = "✏️ может добавлять ДЗ"
-ROLE_MEMBER = "участник"
+ROLE_CAN_POST = "✏️ ведёт ДЗ группы"
+ROLE_MEMBER = "👀 только чтение"
 
-GROUP_SETTINGS_HINT = "Право публикации участников и политика для новых участников."
-GROUP_DANGER_ZONE_TEXT = "Опасная зона: выход из группы."
+GROUP_SETTINGS_HINT = "Права на групповые ДЗ, передача владения и выход из группы."
 LEAVE_CONFIRM_TEXT = (
     "Выйти из группы? Вы больше не будете видеть её задания и расписание."
 )
@@ -97,13 +95,13 @@ CANCELLED_TEXT = "Действие отменено."
 NOT_OWNER_TEXT = OWNER_ONLY_TEXT
 LEAVE_CANCELLED_TEXT = "Выход отменён."
 LEFT_GROUP_TEXT = "Вы вышли из группы."
-PERMISSION_GRANTED_TEXT = "Владелец разрешил вам добавлять задания"
+PERMISSION_GRANTED_TEXT = "Владелец разрешил вам вести ДЗ группы"
 
 
 def posting_policy_text(policy: str) -> str:
     if policy == POLICY_EVERYONE:
-        return "публиковать могут все участники"
-    return "публикует только владелец"
+        return "ведут ДЗ все участники"
+    return "ДЗ ведёт только владелец"
 
 
 def member_name(member: dict) -> str:
@@ -155,8 +153,8 @@ def format_group_status(status: dict, vk_app_id: int | None = None) -> str:
         "Ваша группа",
         f"Код приглашения: {status.get('invite_code', '')}",
         f"Ваша роль: {role}",
-        f"Политика публикации: {posting_policy_text(status.get('posting_policy', ''))}",
-        f"Можете публиковать ДЗ: {can_post}",
+        f"Права на ДЗ: {posting_policy_text(status.get('posting_policy', ''))}",
+        f"Можете вести ДЗ группы: {can_post}",
     ]
     if link:
         lines.append(f"Ссылка-приглашение: {link}")
@@ -178,7 +176,7 @@ def format_group_card(
         f"Название: {group_name(status)}",
         f"Ваша роль: {role}",
         f"Участников: {len(members)}",
-        f"Политика публикации: {posting_policy_text(status.get('posting_policy', ''))}",
+        f"Права на ДЗ: {posting_policy_text(status.get('posting_policy', ''))}",
         f"Код приглашения: {status.get('invite_code', '')}",
     ]
     if link:
@@ -198,25 +196,39 @@ def format_members_screen(
     members: list[dict],
     page: int = 0,
     limit: int | None = None,
+    *,
+    is_owner: bool = False,
 ) -> tuple[str, int, int]:
-    """Информационный состав группы: имя и роль, без управления правами.
+    """Состав группы; владельцу — по 4 человека на страницу под кнопки.
 
-    На участника нет отдельной кнопки, поэтому VK показывает до 30 человек
-    одним сообщением (как Telegram). Страницы остаются только для больших
-    групп; возвращает фактическую страницу и число страниц.
+    Участнику экран остаётся информационным: роли подписаны честно
+    («ведёт ДЗ группы» / «только чтение»), без управления.
     """
     total = len(members)
-    pages = max(1, (total + MEMBERS_PAGE_SIZE - 1) // MEMBERS_PAGE_SIZE)
+    page_size = MEMBER_ACTIONS_PAGE_SIZE if is_owner else MEMBERS_PAGE_SIZE
+    pages = max(1, (total + page_size - 1) // page_size)
     page = max(0, min(int(page), pages - 1))
-    start = page * MEMBERS_PAGE_SIZE
-    values = members[start : start + MEMBERS_PAGE_SIZE]
+    start = page * page_size
+    values = members[start : start + page_size]
 
     lines: list[str] = [MEMBER_LIST_HEADER]
     if not members:
         lines.append("В группе пока только вы.")
+    elif is_owner and pages > 1:
+        lines.append(
+            f"Участники ({start + 1}–{min(start + page_size, total)} из {total}):"
+        )
     for number, member in enumerate(values, start=start + 1):
         lines.append(f"{number}. {member_name(member)} — {member_role(member)}")
-    if pages > 1:
+    if is_owner:
+        lines.extend(
+            [
+                "",
+                "✅/🚫 — выдать или забрать право вести ДЗ группы, "
+                "🗑 — удалить участника.",
+            ]
+        )
+    if pages > 1 and not is_owner:
         lines.extend(["", f"Страница {page + 1} из {pages}"])
     return "\n".join(lines), page, pages
 
@@ -227,34 +239,67 @@ def format_group_settings(
     page: int = 0,
     limit: int | None = None,
 ) -> tuple[str, int, int]:
-    """Настройки группы: политика, права по 4 участника на страницу, выход."""
+    """Настройки группы: массовые права, передача владения и выход.
+
+    Права каждого участника и кик — на экране «Участники», чтобы здесь не
+    дублировать столько же кнопок. Возвращает page/pages для совместимости:
+    экран больше не листается.
+    """
     total = len(members)
-    pages = max(
-        1, (total + GROUP_SETTINGS_PAGE_SIZE - 1) // GROUP_SETTINGS_PAGE_SIZE
+    can_post_count = sum(
+        1
+        for member in members
+        if member.get("is_owner") or member.get("can_post")
     )
-    page = max(0, min(int(page), pages - 1))
-    start = page * GROUP_SETTINGS_PAGE_SIZE
-    values = members[start : start + GROUP_SETTINGS_PAGE_SIZE]
-    can_add = "да" if posting_policy == POLICY_EVERYONE else "нет"
-
-    if pages > 1:
-        members_header = f"Права участников ({start + 1}–{min(start + GROUP_SETTINGS_PAGE_SIZE, total)} из {total}):"
-    else:
-        members_header = "Права участников:"
-
+    new_members = (
+        "✏️ ведут ДЗ группы"
+        if posting_policy == POLICY_EVERYONE
+        else "👀 только чтение"
+    )
     lines = [
         "⚙️ Настройки группы",
         GROUP_SETTINGS_HINT,
         "",
-        f"Политика публикации: {posting_policy_text(posting_policy)}",
-        f"Новые участники сразу могут добавлять задания: {can_add}",
+        f"Ведут ДЗ группы: {can_post_count} из {total}",
+        f"Новые участники: {new_members}",
         "",
-        members_header,
+        "Передача владения доступна только владельцу; после неё он станет "
+        "обычным участником.",
     ]
-    for number, member in enumerate(values, start=start + 1):
-        lines.append(f"{number}. {member_name(member)} — {member_role(member)}")
-    lines.extend(["", GROUP_DANGER_ZONE_TEXT])
+    return "\n".join(lines), 0, 1
+
+
+def format_owner_selection(
+    members: list[dict], page: int = 0
+) -> tuple[str, int, int]:
+    """Текст выбора нового владельца; кнопки собирает keyboards."""
+    candidates = [member for member in members if not member.get("is_owner")]
+    page_size = OWNER_SELECTION_PAGE_SIZE
+    pages = max(1, (len(candidates) + page_size - 1) // page_size)
+    page = max(0, min(int(page), pages - 1))
+    start = page * page_size
+    values = candidates[start : start + page_size]
+
+    lines = [
+        "👑 Передача владения",
+        "Выберите участника — он станет владельцем группы, а вы обычным "
+        "участником.",
+    ]
+    if not candidates:
+        lines.append("В группе нет других участников.")
+    for member in values:
+        lines.append(f"• {member_name(member)} — {member_role(member)}")
+    if pages > 1:
+        lines.append(f"Страница {page + 1} из {pages}")
     return "\n".join(lines), page, pages
+
+
+def format_owner_confirmation(member: dict) -> str:
+    """Подтверждение передачи владения выбранному участнику."""
+    return (
+        f"Передать владение группой участнику {member_name(member)}?\n\n"
+        "Вы станете обычным участником и потеряете управление группой."
+    )
 
 
 def format_qr_caption(status: dict, vk_app_id: int | None = None) -> str:
@@ -1041,10 +1086,17 @@ def format_schedule_draft(draft: dict, scope: str) -> str:
 # --- Уведомления ---
 
 
-def _notification_days_text(days: list[int]) -> str:
-    if not days:
-        return NOTIFICATION_DAYS_EMPTY
-    return ", ".join(NOTIF_DAY_LABELS.get(day, f"За {day} дн.") for day in days)
+def _notification_lead_days_text(days: int) -> str:
+    """Окно ежедневных напоминаний: «в день сдачи», «за 7 дней»."""
+    if days == 0:
+        return "в день сдачи"
+    if days % 10 == 1 and days % 100 != 11:
+        word = "день"
+    elif 2 <= days % 10 <= 4 and not 12 <= days % 100 <= 14:
+        word = "дня"
+    else:
+        word = "дней"
+    return f"за {days} {word} до сдачи"
 
 
 def format_notification_settings(settings: dict) -> str:
@@ -1055,12 +1107,18 @@ def format_notification_settings(settings: dict) -> str:
         offset = 0
     tz_mode = "вручную" if settings.get("timezone_is_manual") else "авто"
     notify_time = settings.get("notify_time") or "19:00"
+    lead_days = settings.get("lead_days")
+    if not isinstance(lead_days, int):
+        lead_days = 1
 
     lines = [
         NOTIFICATION_SETTINGS_HEADER,
         f"Статус: {'✅ Включены' if enabled else '🔕 Выключены'}",
         f"Время отправки: ⏰ {notify_time}",
-        f"Напоминания: {_notification_days_text(settings.get('days_before') or [])}",
+        (
+            "Напоминания: каждый день "
+            f"{_notification_lead_days_text(lead_days)}"
+        ),
         f"Просроченные: {'✅ Включены' if overdue else '❌ Скрыты'}",
         f"Часовой пояс: {format_timezone_label(offset)} ({tz_mode})",
     ]

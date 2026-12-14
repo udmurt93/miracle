@@ -179,6 +179,24 @@ class SetPolicyRequest(BaseModel):
     policy: str
 
 
+class RemoveMemberRequest(BaseModel):
+    """Владелец удаляет участника из группы."""
+
+    requester_telegram_user_id: int | None = None
+    requester_vk_user_id: int | None = None
+    target_telegram_user_id: int | None = None
+    target_vk_user_id: int | None = None
+
+
+class TransferOwnerRequest(BaseModel):
+    """Владелец передаёт группу выбранному участнику."""
+
+    requester_telegram_user_id: int | None = None
+    requester_vk_user_id: int | None = None
+    target_telegram_user_id: int | None = None
+    target_vk_user_id: int | None = None
+
+
 class SubjectOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -633,9 +651,10 @@ class HomeworkEditDraftOut(BaseModel):
 
 # --- Гибкие уведомления о дедлайнах (Шаг 24.1) ---
 
-# Допустимые горизонты напоминания в днях до срока:
-# 0 — в день сдачи, 1 — за день, 2 — за два, 3 — за три, 7 — за неделю.
-ALLOWED_NOTIFY_DAYS_BEFORE = (0, 1, 2, 3, 7)
+# Ежедневные напоминания начинаются за N дней до сдачи: 0 — в день сдачи,
+# 30 — за месяц. В этом окне сводка приходит каждый день.
+MIN_LEAD_DAYS = 0
+MAX_LEAD_DAYS = 30
 
 # Смещение часового пояса от UTC в минутах: -12:00 … +14:00.
 MIN_TIMEZONE_OFFSET_MINUTES = -720
@@ -652,30 +671,13 @@ def parse_notify_time(value: str) -> str:
     return value
 
 
-def normalize_days_before(value: list[int]) -> list[int]:
-    """Оставить допустимые горизонты, убрать повторы и отсортировать."""
-    if not isinstance(value, list):
-        raise ValueError("days_before must be a list of integers")
-    normalized: list[int] = []
-    for item in value:
-        if isinstance(item, bool) or not isinstance(item, int):
-            raise ValueError("days_before must contain integers")
-        if item not in ALLOWED_NOTIFY_DAYS_BEFORE:
-            raise ValueError(
-                "days_before must contain only "
-                f"{sorted(ALLOWED_NOTIFY_DAYS_BEFORE)}"
-            )
-        normalized.append(item)
-    return sorted(set(normalized))
-
-
 class NotificationSettingsOut(BaseModel):
     """Действующие настройки напоминаний пользователя."""
 
     enabled: bool
     notify_time: str
-    # Отсортированный список уникальных горизонтов, например [1, 3].
-    days_before: list[int]
+    # За сколько дней до сдачи начинать ежедневные напоминания.
+    lead_days: int
     include_overdue: bool
     timezone_offset_minutes: int
     timezone_is_manual: bool
@@ -692,7 +694,9 @@ class NotificationSettingsUpdateRequest(BaseModel):
 
     enabled: bool | None = None
     notify_time: str | None = None
-    days_before: list[int] | None = None
+    lead_days: int | None = Field(
+        default=None, ge=MIN_LEAD_DAYS, le=MAX_LEAD_DAYS
+    )
     include_overdue: bool | None = None
     timezone_offset_minutes: int | None = Field(
         default=None,
@@ -712,13 +716,6 @@ class NotificationSettingsUpdateRequest(BaseModel):
         if value is None:
             return None
         return parse_notify_time(value)
-
-    @field_validator("days_before")
-    @classmethod
-    def _days_before_valid(cls, value: list[int] | None) -> list[int] | None:
-        if value is None:
-            return None
-        return normalize_days_before(value)
 
 
 class NotificationHomeworkOut(BaseModel):
@@ -748,6 +745,7 @@ class DueNotificationOut(BaseModel):
     vk_user_id: int | None = None
     local_date: date
     timezone_offset_minutes: int
+    lead_days: int = 1
     overdue: list[NotificationHomeworkOut]
     upcoming: list[NotificationBucketOut]
 

@@ -25,8 +25,10 @@ from backend.app.schemas import (
     MemberOut,
     RegisterUserRequest,
     RegenerateInviteCodeRequest,
+    RemoveMemberRequest,
     SetMemberPermissionRequest,
     SetPolicyRequest,
+    TransferOwnerRequest,
     UserOut,
     UserProfileOut,
     UserProfileUpdateRequest,
@@ -356,9 +358,105 @@ def set_policy_endpoint(
 
     if payload.policy == crud.POSTING_POLICY_EVERYONE:
         crud.grant_can_post_to_all_members(session, group.id)
+    else:
+        # «Забрать права у всех» — массовое действие, а не только правило для
+        # новых участников: флаги текущих участников тоже сбрасываются.
+        crud.revoke_can_post_from_all_members(
+            session, group.id, group.owner_user_id
+        )
 
     session.commit()
     return {"posting_policy": payload.policy}
+
+
+def _get_target_member(
+    session: Session,
+    group: Group,
+    telegram_user_id: int | None,
+    vk_user_id: int | None,
+) -> User:
+    """Участник группы по платформенному id: 404, если его нет в этой группе."""
+    target = crud.find_user_by_identity(
+        session,
+        UserIdentity(telegram_user_id=telegram_user_id, vk_user_id=vk_user_id),
+    )
+    if target is None or target.group_id != group.id:
+        raise HTTPException(status_code=404, detail="Member not found")
+    return target
+
+
+@router.post("/groups/members/remove")
+def remove_member_endpoint(
+    payload: RemoveMemberRequest,
+    session: Session = Depends(get_db),
+    bearer: BearerIdentity = None,
+) -> dict[str, bool]:
+    """Удалить участника из группы (только владелец).
+
+    Владелец удаляет себя не здесь: для этого есть `/groups/leave`, где
+    владение передаётся или группа удаляется. Удаление участника ведёт себя
+    как его самостоятельный выход: личные задания и файлы уходят, групповые
+    остаются, вернуться можно по инвайт-коду.
+    """
+    requester_identity = resolve_user_identity(
+        payload.requester_telegram_user_id,
+        payload.requester_vk_user_id,
+        bearer,
+    )
+    requester = _get_user_or_404(session, requester_identity)
+    group = _require_owner(session, requester)
+
+    target = _get_target_member(
+        session,
+        group,
+        payload.target_telegram_user_id,
+        payload.target_vk_user_id,
+    )
+    if target.id == group.owner_user_id:
+        raise HTTPException(
+            status_code=400,
+            detail="The group owner cannot be removed",
+        )
+
+    crud.remove_group_member(session, group, target)
+    session.commit()
+    return {"removed": True}
+
+
+@router.post("/groups/owner")
+def transfer_owner_endpoint(
+    payload: TransferOwnerRequest,
+    session: Session = Depends(get_db),
+    bearer: BearerIdentity = None,
+) -> dict[str, bool]:
+    """Передать владение выбранному участнику группы (только владелец).
+
+    Старый владелец становится обычным участником и теряет флаг публикации;
+    новый владелец получает полные права автоматически.
+    """
+    requester_identity = resolve_user_identity(
+        payload.requester_telegram_user_id,
+        payload.requester_vk_user_id,
+        bearer,
+    )
+    requester = _get_user_or_404(session, requester_identity)
+    group = _require_owner(session, requester)
+
+    target = _get_target_member(
+        session,
+        group,
+        payload.target_telegram_user_id,
+        payload.target_vk_user_id,
+    )
+    if target.id == group.owner_user_id:
+        raise HTTPException(
+            status_code=400,
+            detail="Member is already the group owner",
+        )
+
+    crud.transfer_group_owner(session, group, target)
+    session.commit()
+    return {"transferred": True}
 
 
 @router.patch("/users/me", response_model=UserProfileOut)

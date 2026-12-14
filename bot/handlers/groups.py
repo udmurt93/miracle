@@ -35,6 +35,8 @@ from bot.formatting import (
     format_group_screen,
     format_group_settings,
     format_leave_confirmation,
+    format_owner_confirmation,
+    format_owner_selection,
 )
 from bot.keyboards import leave_confirmation_keyboard, onboarding_keyboard
 from bot_shared.texts import (
@@ -49,9 +51,9 @@ logger = logging.getLogger("miracle.bot.groups")
 
 router = Router(name="groups")
 
-PERMISSION_GRANTED_TEXT = "Владелец разрешил вам добавлять задания"
+PERMISSION_GRANTED_TEXT = "Владелец разрешил вам вести ДЗ группы"
 PERMISSION_CHANGED_TEXT = "Право обновлено"
-POLICY_CHANGED_TEXT = "Политика обновлена"
+POLICY_CHANGED_TEXT = "Права обновлены"
 
 
 def _error_text(error: ApiError) -> str:
@@ -284,7 +286,117 @@ async def handle_settings_policy(callback: CallbackQuery) -> None:
         await callback.answer(SERVICE_UNAVAILABLE_TEXT, show_alert=True)
         return
 
-    await _refresh_settings(callback, POLICY_CHANGED_TEXT, page=page)
+    await _refresh_settings(
+        callback,
+        (
+            "Права выданы всем участникам"
+            if policy == "everyone"
+            else "Права забраны у всех участников"
+        ),
+        page=page,
+    )
+
+
+@router.callback_query(F.data.startswith("sowner:"))
+async def handle_settings_owner(
+    callback: CallbackQuery, bot_username: str
+) -> None:
+    """Передача владения: список участников → подтверждение → передача."""
+    parts = callback.data.split(":")
+    action = parts[1] if len(parts) > 1 else ""
+    page = int(parts[-1]) if parts[-1].isdigit() else 0
+
+    try:
+        loaded = await _load_settings(callback.from_user.id)
+    except ApiError as error:
+        await callback.answer(_error_text(error), show_alert=True)
+        return
+    except (httpx.ConnectError, httpx.TimeoutException) as error:
+        logger.warning("Backend unavailable on sowner: %s", error)
+        await callback.answer(SERVICE_UNAVAILABLE_TEXT, show_alert=True)
+        return
+
+    if loaded is None:
+        await callback.answer(NOT_IN_GROUP_TEXT, show_alert=True)
+        return
+    status, members = loaded
+    if not status.get("is_owner"):
+        await callback.answer(OWNER_ONLY_TEXT, show_alert=True)
+        return
+
+    if action == "list":
+        text, keyboard = format_owner_selection(members, page=page)
+        await _edit(callback, text, keyboard)
+        await callback.answer()
+        return
+
+    if len(parts) < 5:
+        await callback.answer(GENERIC_ERROR_TEXT, show_alert=True)
+        return
+    platform_code, raw_user_id = parts[2], parts[3]
+    target_platform = "telegram" if platform_code == "t" else "vk"
+    target_id = int(raw_user_id)
+
+    member = next(
+        (
+            item
+            for item in members
+            if (
+                item.get("telegram_user_id")
+                if platform_code == "t"
+                else item.get("vk_user_id")
+            )
+            == target_id
+        ),
+        None,
+    )
+    if member is None:
+        await callback.answer("Участник не найден", show_alert=True)
+        return
+
+    if action == "pick":
+        text, keyboard = format_owner_confirmation(member, page=page)
+        await _edit(callback, text, keyboard)
+        await callback.answer()
+        return
+
+    if action != "yes":
+        await callback.answer(GENERIC_ERROR_TEXT, show_alert=True)
+        return
+
+    try:
+        await api_client.transfer_owner(
+            callback.from_user.id,
+            target_id,
+            target_platform=target_platform,
+        )
+    except ApiError as error:
+        if error.status_code == 403:
+            await callback.answer(OWNER_ONLY_TEXT, show_alert=True)
+            return
+        logger.warning(
+            "Backend returned %s on transfer_owner: %s",
+            error.status_code,
+            error.detail,
+        )
+        await callback.answer(_error_text(error), show_alert=True)
+        return
+    except (httpx.ConnectError, httpx.TimeoutException) as error:
+        logger.warning("Backend unavailable on transfer_owner: %s", error)
+        await callback.answer(SERVICE_UNAVAILABLE_TEXT, show_alert=True)
+        return
+
+    try:
+        rendered = await _load_screen(callback.from_user.id, bot_username)
+    except (ApiError, httpx.HTTPError) as error:
+        logger.warning("Cannot refresh group after transfer: %s", error)
+        await callback.answer("Владение передано", show_alert=True)
+        return
+    if rendered is None:
+        await callback.answer("Владение передано", show_alert=True)
+        return
+    await _edit(callback, *rendered)
+    await callback.answer("Владение передано")
 
 
 @router.callback_query(F.data == "grp:leave")

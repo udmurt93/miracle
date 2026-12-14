@@ -44,6 +44,8 @@ class ActionID(StrEnum):
     GROUP_SETTINGS_OPEN = "group.settings.open"
     GROUP_PERMISSION_TOGGLE = "group.permission.toggle"
     GROUP_POLICY_TOGGLE = "group.policy.toggle"
+    GROUP_MEMBER_KICK = "group.member.kick"
+    GROUP_OWNER_TRANSFER = "group.owner.transfer"
     GROUP_LEAVE_START = "group.leave.start"
     GROUP_LEAVE_CONFIRM = "group.leave.confirm"
     GROUP_LEAVE_CANCEL = "group.leave.cancel"

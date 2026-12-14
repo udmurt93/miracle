@@ -739,13 +739,12 @@ async def test_vk_notification_settings_and_scheduler_delivery(
         assert settings["enabled"] is False
 
         await bot.handle_callback(user_callback("notif:toggle"))
-        await bot.handle_callback(
-            user_callback("notif:day", payload={"day": 2})
-        )
+        await bot.handle_callback(user_callback("notif:lead_days"))
+        await bot.handle_message(user_message("5"))
         updated = await api_client.get_notification_settings(
             VK_USER, platform="vk"
         )
-        assert 2 in updated["days_before"]
+        assert updated["lead_days"] == 5
 
         await bot.handle_callback(
             user_callback("notif:time_set", payload={"time": "08:00"})
@@ -772,7 +771,7 @@ async def test_vk_notification_settings_and_scheduler_delivery(
             {
                 "enabled": True,
                 "notify_time": trigger_time,
-                "days_before": [1],
+                "lead_days": 1,
                 "include_overdue": False,
                 "timezone_offset_minutes": 0,
                 "timezone_is_manual": True,
