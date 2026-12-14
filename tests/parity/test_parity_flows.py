@@ -794,7 +794,8 @@ async def test_schedule_biweekly_labels_with_dates_identical(tg, vk, backend):
     sunday = monday + timedelta(days=6)
     contains(
         tg_screen,
-        f"текущая неделя: чётная ({monday:%d.%m}–{sunday:%d.%m})",
+        f"эта неделя · {monday:%d.%m} – {sunday:%d.%m}",
+        "чётная неделя",
     )
 
 

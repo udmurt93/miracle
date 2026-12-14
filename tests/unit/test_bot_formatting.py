@@ -203,7 +203,7 @@ def test_html_escaped_in_subject_and_description() -> None:
 
     text, keyboard = format_homework_list(items, telegram_user_id=100)
 
-    assert "<b>&lt;b&gt;&amp;x&lt;/b&gt;</b>" in text
+    assert "<b>&amp;x</b>" in text
     assert "5 &lt; 6 &amp; 7 &gt; 3" in text
     # Текст инлайн-кнопки Telegram не разбирает как HTML, поэтому подпись
     # получает сырое описание: иначе «&amp;» показывался бы буквально.
@@ -366,9 +366,10 @@ def test_draft_html_escaped_in_all_llm_fields() -> None:
     )
 
     assert "<b>Математика</b>" not in text
-    assert "&lt;b&gt;Математика&lt;/b&gt;" in text
+    assert "Математика" in text
     assert "5 &amp; 6" in text
-    assert "&lt;i&gt;что?&lt;/i&gt;" in text
+    assert "<i>что?</i>" not in text
+    assert "что?" in text
 
 
 def test_draft_long_description_is_truncated() -> None:
@@ -441,7 +442,8 @@ def test_manual_draft_html_escaped() -> None:
         _draft(subject="<b>Математика</b>", description="5 & 6")
     )
 
-    assert "&lt;b&gt;Математика&lt;/b&gt;" in text
+    assert "Математика" in text
+    assert "&lt;b&gt;" not in text
     assert "5 &amp; 6" in text
 
 
@@ -495,8 +497,9 @@ def test_members_html_escaped_in_text() -> None:
 
     text, _ = format_members(members)
 
-    assert "&lt;b&gt;Иван &amp; Co&lt;/b&gt;" in text
+    assert "Иван &amp; Co" in text
     assert "<b>Иван & Co</b>" not in text
+    assert "&lt;b&gt;" not in text
 
 
 def test_members_can_post_role_mark() -> None:
@@ -536,7 +539,7 @@ def test_schedule_week_groups_entries_by_weekday() -> None:
 
     text, keyboard = format_schedule_week(entries)
 
-    assert "📅 <b>Эта неделя</b>" in text
+    assert "📅 <b>Эта неделя · " in text
     assert "Показываю: 👥 Общее" in text
     assert "<b>Понедельник</b>" in text
     assert "<b>Среда</b>" in text
@@ -649,12 +652,13 @@ def test_schedule_week_has_no_delete_or_add_buttons() -> None:
     assert "sched_add:start" not in callbacks
 
 
-def test_schedule_week_html_escaped_in_text() -> None:
+def test_schedule_week_strips_accidental_html() -> None:
     entries = [_slot(1, 0, "A&B <b>")]
 
     text, _ = format_schedule_week(entries)
 
-    assert "• A&amp;B &lt;b&gt;" in text
+    assert "• A&amp;B" in text
+    assert "&lt;b&gt;" not in text
 
 
 def test_schedule_week_limit_truncates_and_shows_counter() -> None:
@@ -717,14 +721,10 @@ def test_schedule_biweekly_header_shows_week_parity(parity, word) -> None:
     )
 
     lines = text.split("\n")
-    assert "📅 <b>Эта неделя</b>" in lines
-    # Чётность подписана словом И периодом, без одинокого «чётная».
-    assert any(
-        line.startswith(f"Текущая неделя: {word} (")
-        and "–" in line
-        and line.endswith(")")
-        for line in lines
-    )
+    assert any(line.startswith("📅 <b>Эта неделя · ") for line in lines)
+    # Чётность — короткой строкой без повторения периода.
+    assert f"{word.capitalize()} неделя" in lines
+    assert not any(line.startswith("Текущая неделя:") for line in lines)
 
 
 def test_schedule_biweekly_shows_only_week_parity_without_tags() -> None:
@@ -761,8 +761,8 @@ def test_schedule_next_week_shows_opposite_parity() -> None:
         active="next_week",
     )
 
-    assert "📅 <b>Следующая неделя</b>" in text
-    assert "Следующая неделя: чётная (" in text
+    assert "📅 <b>Следующая неделя · " in text
+    assert "Чётная неделя" in text
     assert "• Химия" in text
     assert "• Математика" in text
     assert "Физкультура" not in text
@@ -1368,7 +1368,8 @@ def test_format_schedule_draft_escapes_html() -> None:
 
     text, _ = format_schedule_draft(draft, scope="group", has_existing=False)
 
-    assert "&lt;b&gt;Математика&lt;/b&gt; &amp; C++" in text
+    assert "Математика &amp; C++" in text
+    assert "&lt;b&gt;" not in text
 
 
 def test_format_schedule_draft_empty_area_offers_single_save() -> None:
@@ -1593,8 +1594,9 @@ def test_search_results_escapes_query_in_header() -> None:
         items, telegram_user_id=100, query="<b>&x"
     )
 
-    assert "&lt;b&gt;&amp;x" in text
+    assert "&amp;x" in text
     assert "<b>&x" not in text
+    assert "&lt;b&gt;" not in text
 
 
 def test_search_results_honour_limit() -> None:
@@ -2010,7 +2012,8 @@ def test_edit_menu_escapes_user_text() -> None:
     text, _ = format_homework_edit_menu(item)
 
     assert "<b>x</b>" not in text
-    assert "&lt;b&gt;x&lt;/b&gt;" in text
+    assert "&lt;b&gt;x&lt;/b&gt;" not in text
+    assert "x" in text
     assert "5 &lt; 6" in text
 
 
@@ -2136,7 +2139,7 @@ def test_format_member_name_escapes_html_when_asked() -> None:
 
     result = format_member_name(member, escape_html=True)
 
-    assert result == "&lt;b&gt;Иван &amp; Co&lt;/b&gt; (@iv&amp;an)"
+    assert result == "Иван &amp; Co (@iv&amp;an)"
 
 
 def test_members_screen_shows_first_name_and_username() -> None:
@@ -2236,8 +2239,10 @@ def test_homework_edit_preview_escapes_values_and_schedule_flag() -> None:
         }
     )
 
-    assert "&lt;b&gt;старое&lt;/b&gt;" in text
-    assert "&lt;i&gt;новое&lt;/i&gt;" in text
+    assert "старое" in text
+    assert "новое" in text
+    assert "&lt;b&gt;" not in text
+    assert "&lt;i&gt;" not in text
     assert "📅 Срок: по расписанию" in text
 
 

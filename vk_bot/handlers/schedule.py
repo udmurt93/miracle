@@ -17,9 +17,7 @@
 from __future__ import annotations
 
 import asyncio
-import html
 import logging
-import re
 from datetime import date, timedelta
 
 import httpx
@@ -67,6 +65,7 @@ from bot_shared.texts import (
     SCHEDULE_IMPORT_STALE_TEXT,
     SCHEDULE_SCOPE_GROUP_LABEL,
     SCHEDULE_SCOPE_PERSONAL_LABEL,
+    to_plain_text,
 )
 
 logger = logging.getLogger("miracle.vk_bot.schedule")
@@ -127,7 +126,7 @@ VK_TEXT_SAFE_LIMIT = 3900
 
 def _plain(text: str) -> str:
     """HTML-форматтер TG → обычный текст VK."""
-    return html.unescape(re.sub(r"<[^>]+>", "", text))
+    return to_plain_text(text)
 
 
 def _is_callback(event) -> bool:

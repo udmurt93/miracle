@@ -36,6 +36,16 @@ MEMBERS = [
 ]
 
 
+def test_to_plain_text_strips_telegram_markup_but_keeps_math():
+    assert (
+        formatting.to_plain_text("📅 <b>Эта неделя</b> &amp; 5 < 6 > 3")
+        == "📅 Эта неделя & 5 < 6 > 3"
+    )
+    # Экранированные и самозакрывающиеся теги тоже не должны доходить до VK.
+    assert formatting.to_plain_text("A &lt;b&gt;B&lt;/b&gt;") == "A B"
+    assert formatting.to_plain_text("<b/>Текст</b>") == "Текст"
+
+
 def test_member_name_prefers_first_name_and_username():
     assert formatting.member_name(MEMBERS[0]) == "Иван"
     assert formatting.member_name(MEMBERS[1]) == "Пётр (@petr)"

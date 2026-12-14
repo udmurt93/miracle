@@ -7,7 +7,28 @@
 
 from __future__ import annotations
 
+import html
+import re
 from collections.abc import Callable
+
+# Только известные теги Telegram: произвольное `<...>` может быть математикой
+# или текстом пользователя, его трогать нельзя.
+_TELEGRAM_HTML_TAG_RE = re.compile(
+    r"</?(?:b|strong|i|em|u|ins|s|strike|del|a|code|pre|blockquote|span|tg-spoiler)"
+    r"(?:\s[^>]*)?\s*/?>",
+    re.IGNORECASE,
+)
+
+
+def to_plain_text(text: str) -> str:
+    """Telegram HTML → plain text: раскрыть сущности и снять разметку.
+
+    Нужен VK-боту (он не умеет HTML) и TG-форматтерам: данные от
+    пользователя/LLM иногда приходят с `<b>` как символами. Снимаем только
+    известные теги, чтобы не испортить текст вида `5 < 6 > 3`.
+    """
+    value = html.unescape(str(text or ""))
+    return _TELEGRAM_HTML_TAG_RE.sub("", value)
 
 # Типизированные ошибки API (одинаковые в bot/ и vk_bot/).
 SERVICE_UNAVAILABLE_TEXT = "Сервис временно недоступен, попробуйте через минуту."

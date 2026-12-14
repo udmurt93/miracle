@@ -95,6 +95,7 @@ from bot_shared.texts import (
     SEARCH_EMPTY_RESULTS_TEXT,
     format_attachment_line,
     homework_edit_value_lines,
+    to_plain_text,
 )
 
 # Подпись для заданий без определённого предмета (LLM не смогла его найти).
@@ -374,7 +375,6 @@ SCHEDULE_WEEK_HEADERS = {
     SCHEDULE_NAV_NEXT_WEEK: "Следующая неделя",
 }
 # Заголовок недели в тексте: «📅 Эта неделя»; чётность — отдельной строкой.
-SCHEDULE_WEEK_HEADER_TEMPLATE = "📅 <b>{label}</b>"
 SCHEDULE_WEEK_EMPTY_TEXT = SCHEDULE_NO_LESSONS_TEXT
 # Пустая область просмотра: ни общего, ни личного расписания.
 SCHEDULE_VIEW_TITLE = "📅 <b>Расписание</b>"
@@ -469,8 +469,13 @@ def _truncate(text: str, limit: int) -> str:
 
 
 def _escape(text: str) -> str:
-    """Экранировать HTML во всём, что пришло от LLM или пользователя."""
-    return html.escape(text, quote=False)
+    """Экранировать HTML во всём, что пришло от LLM или пользователя.
+
+    Сначала снимаем случайную разметку (`<b>`, экранированные сущности):
+    иначе LLM-текст показывает пользователю теги буквально. Затем экранируем
+    остаток, чтобы Telegram не разобрал его как HTML.
+    """
+    return html.escape(to_plain_text(text), quote=False)
 
 
 def _deadline_as_date(value: object) -> date | None:
@@ -2854,18 +2859,19 @@ def _attach_week_homework(
     return attached, outside
 
 
-def _week_header(
-    active: str, schedule_mode: str, week_parity: str | None
-) -> str:
-    """Заголовок недели: «📅 Эта неделя».
+def _week_header(active: str, week_start: date, week_end: date) -> str:
+    """Заголовок недели: «📅 Эта неделя · 14.12 – 20.12».
 
-    Чётность живёт отдельной строкой с периодом (`_parity_period_line`),
-    чтобы её нельзя было прочитать без дат.
+    Период стоит ровно один раз — в заголовке; строка чётности ниже называет
+    только слово, чтобы не дублировать те же даты.
     """
     label = SCHEDULE_WEEK_HEADERS.get(
         active, SCHEDULE_WEEK_HEADERS[SCHEDULE_NAV_THIS_WEEK]
     )
-    return SCHEDULE_WEEK_HEADER_TEMPLATE.format(label=label)
+    return (
+        f"📅 <b>{label} · {_short_date(week_start)} – "
+        f"{_short_date(week_end)}</b>"
+    )
 
 
 def _render_schedule_text(
@@ -2895,21 +2901,13 @@ def _render_schedule_text(
     подписаны «Пар нет.». Если расписание не настроено, `empty_text` заменяет
     весь список, чтобы не писать «Пар нет.» на каждый день.
     """
-    lines: list[str] = [_week_header(active, schedule_mode, week_parity)]
+    lines: list[str] = [_week_header(active, week_start, week_end)]
     lines.append(_scope_line("personal" if is_personal else "group"))
-    lines.append(f"{_short_date(week_start)} – {_short_date(week_end)}")
     if (
         schedule_mode == SCHEDULE_MODE_BIWEEKLY
         and week_parity in SCHEDULE_PARITY_WEEK_LABELS
     ):
-        prefix = (
-            "Следующая неделя"
-            if active == SCHEDULE_NAV_NEXT_WEEK
-            else "Текущая неделя"
-        )
-        lines.append(
-            _parity_period_line(prefix, week_parity, week_start, week_end)
-        )
+        lines.append(f"{SCHEDULE_PARITY_WEEK_LABELS[week_parity].capitalize()} неделя")
 
     total = total_entries if total_entries is not None else len(entries)
     if empty_text is not None:

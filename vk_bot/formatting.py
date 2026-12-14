@@ -61,6 +61,7 @@ from bot_shared.texts import (
     format_attachment_line,
     format_file_size,
     homework_edit_value_lines,
+    to_plain_text,
 )
 
 GROUP_CARD_HEADER = "👥 Группа"
@@ -1232,6 +1233,7 @@ __all__ = [
     "member_name",
     "member_role",
     "parse_deadline_input",
+    "to_plain_text",
     "posting_policy_text",
     "split_text",
     "subject_label",

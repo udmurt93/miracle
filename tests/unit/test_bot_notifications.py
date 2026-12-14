@@ -142,7 +142,8 @@ def test_format_notification_digest_escapes_html() -> None:
 
     assert "<script>" not in text
     assert "&lt;script&gt;" in text
-    assert "A&lt;b&gt;B" in text
+    assert "A&lt;b&gt;B" not in text
+    assert "AB" in text
     assert "&amp; co" in text
 
 

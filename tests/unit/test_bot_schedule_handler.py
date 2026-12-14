@@ -1718,7 +1718,7 @@ async def test_import_save_append_uses_bulk_without_replace(
     assert session_fake.answered[-1]["text"] == "Сохранено"
     # После сохранения открывается «Эта неделя» выбранной области (6.6).
     edited = session_fake.edits[-1]
-    assert "<b>Эта неделя</b>" in edited["text"]
+    assert "<b>Эта неделя · " in edited["text"]
     assert "Математика" in edited["text"]
 
 
@@ -1790,7 +1790,7 @@ async def test_import_save_replace_passes_replace_flag(
         dp, bot, "sched_imp:replace:ok", 1002, message_id=preview_id, update_id=10
     )
     assert bulk_calls == [(1002, NORMALIZED_SLOTS, "personal", True)]
-    assert "<b>Эта неделя</b>" in session_fake.edits[-1]["text"]
+    assert "<b>Эта неделя · " in session_fake.edits[-1]["text"]
     assert session_fake.answered[-1]["text"] == "Сохранено"
 
 

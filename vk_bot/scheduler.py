@@ -60,7 +60,9 @@ async def process_due_notifications_once(api, api_client) -> int:
             )
             continue
 
-        text = formatting.format_notification_digest(due)
+        text = formatting.to_plain_text(
+            formatting.format_notification_digest(due)
+        )
         parts = formatting.split_text(text)
         keyboard = notification_digest_keyboard()
         try:

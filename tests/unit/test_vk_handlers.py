@@ -14,6 +14,7 @@ import pytest
 from bot import api_client
 from bot.api_client import ApiError
 from vk_bot import formatting
+from vk_bot.bot import VkBot
 from vk_bot.fsm import Fsm
 from vk_bot.handlers import dispatch_callback, dispatch_message
 from vk_bot.keyboards import BTN_GROUP
@@ -1053,3 +1054,31 @@ async def test_vk_edit_clarification_round(
     await dispatch_message(fake_bot, message("на пятницу"))
     assert "Предпросмотр изменений" in fake_bot.sent[-1]["text"]
     assert calls["draft_edit"][-1] == (100, 7, "перенеси срок", ["на пятницу"])
+
+
+class RecordingApi:
+    """VK API, который запоминает отправленные и отредактированные тексты."""
+
+    def __init__(self) -> None:
+        self.sent: list[str] = []
+        self.edits: list[str] = []
+
+    async def send_message(self, peer_id, text, **kwargs):
+        self.sent.append(text)
+        return {"conversation_message_id": 1}
+
+    async def edit_message(self, peer_id, *, text, **kwargs):
+        self.edits.append(text)
+        return {}
+
+
+@pytest.mark.anyio
+async def test_vk_bot_strips_telegram_markup_on_send_and_edit():
+    api = RecordingApi()
+    bot = VkBot(api=api, fsm=Fsm(), profiles=FakeProfiles())
+
+    await bot.send(100, "📅 <b>Эта неделя</b> &amp; 5 < 6 > 3")
+    await bot.edit(callback("noop"), "A &lt;b&gt;B&lt;/b&gt; <i>C</i>")
+
+    assert api.sent == ["📅 Эта неделя & 5 < 6 > 3"]
+    assert api.edits == ["A B C"]

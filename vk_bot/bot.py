@@ -37,6 +37,9 @@ class VkBot:
         keyboard: dict | None = None,
         attachment: str | list[str] | None = None,
     ):
+        # VK не умеет HTML/Markdown: любой текст из TG-форматтеров или данных
+        # приходит сюда, поэтому разметку снимаем в одной точке отправки.
+        text = formatting.to_plain_text(text)
         return await self.api.send_message(
             peer_id,
             text,
@@ -60,6 +63,7 @@ class VkBot:
         Клавиатура и вложение крепятся к последней/первой части: иначе они
         повторились бы под каждой частью.
         """
+        text = formatting.to_plain_text(text)
         parts = formatting.split_text(text)
         for index, part in enumerate(parts):
             is_last = index == len(parts) - 1
@@ -77,6 +81,7 @@ class VkBot:
         keyboard: dict | None = None,
     ) -> None:
         """Перерисовать сообщение callback-кнопки; при сбое — новое сообщение."""
+        text = formatting.to_plain_text(text)
         if len(text) > 4000:
             # VK не примет такой текст в edit: отправляем новыми сообщениями,
             # старое останется выше с неактуальными кнопками.
